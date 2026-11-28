@@ -24,6 +24,13 @@
  * with every build. frexpf, ldexpf and scalbnf work on the bits, or in
  * double, on both arches.
  *
+ * A lightc built with clang takes the same code but where clang's builtin
+ * gives another result than GCC's, as <lightc/math.h> says: on aarch64,
+ * fmin and fmax compare, as on x86_64, since clang's minnum and maxnum may
+ * give either zero of -0 and +0 and the number for a signalling NaN, and
+ * lrintf tests the range, since clang's lrint of a float out of range is
+ * no particular value.
+ *
  * configure builds every source with -fno-math-errno, so that sqrtf is
  * sqrtss alone and never calls itself for a negative argument, and with
  * -ffp-contract=off, so that GCC fuses no a * b + c on aarch64 that it
@@ -248,9 +255,9 @@ double rint(double x) {
 
 /* Saturated, as <lightc/math.h> says lc_lrintf is: fcvtzs does that on
  * aarch64, and on x86_64 cvtss2si gives LONG_MIN for each value out of
- * range, so the range is tested first there. */
+ * range, so the range is tested first there, and under clang on both. */
 long lrintf(float x) {
-#if !defined(__aarch64__)
+#if !defined(__aarch64__) || defined(__clang__)
     uint32_t magnitude = lc_float_to_bits(x) & ~F_SIGN;
     if (magnitude >= 0x5f000000u) {             /* 2^63 or more, or a NaN */
         if (magnitude > F_INFINITY) return 0;
@@ -486,7 +493,7 @@ double fma(double x, double y, double z) {
 
 /* --- Minimum and maximum --- */
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__clang__)
 
 float fminf(float x, float y) { return __builtin_fminf(x, y); }
 double fmin(double x, double y) { return __builtin_fmin(x, y); }
@@ -496,10 +503,11 @@ double fmax(double x, double y) { return __builtin_fmax(x, y); }
 #else
 
 /*
- * As fminnm and fmaxnm do on aarch64: a signalling NaN gives itself,
- * quieted, the first one when both are; else a quiet NaN gives the other
- * operand, and two give the first. Of two zeros fmin gives -0 if either
- * is, fmax +0 if either is. The rest compare as numbers.
+ * As fminnm and fmaxnm do on aarch64, and as these do on x86_64 and in a
+ * lightc built with clang: a signalling NaN gives itself, quieted, the
+ * first one when both are; else a quiet NaN gives the other operand, and
+ * two give the first. Of two zeros fmin gives -0 if either is, fmax +0 if
+ * either is. The rest compare as numbers.
  */
 
 float fminf(float x, float y) {

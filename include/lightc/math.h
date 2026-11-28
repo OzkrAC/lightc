@@ -68,13 +68,23 @@ static inline double lc_double_from_bits(uint64_t bits) {
  * not compile.
  *
  * They test the bits of `x`, not with __builtin_isnan and the like, so
- * that GCC's flags do not change their answers. Under -ffinite-math-only,
- * which -ffast-math sets, GCC folds __builtin_isnan and __builtin_isinf to
- * false and __builtin_isfinite to true, and under -fno-signed-zeros, which
- * -ffast-math sets too, it folds __builtin_signbit(x) to x < 0, which is
- * false for -0 and for every NaN. These still give the class of the value
- * that `x` holds, at every optimization level, with or without
- * -ffast-math. That is checked with GCC, not with clang. Under
+ * that the compiler's flags do not change their answers. Under
+ * -ffinite-math-only, which -ffast-math sets, GCC folds __builtin_isnan
+ * and __builtin_isinf to false and __builtin_isfinite to true, and under
+ * -fno-signed-zeros, which -ffast-math sets too, it folds
+ * __builtin_signbit(x) to x < 0, which is false for -0 and for every NaN.
+ * clang under -ffinite-math-only goes further: LLVM takes every float
+ * argument and load to be neither a NaN nor an infinity, and folds a test
+ * of its bits by that too. So under clang with __FINITE_MATH_ONLY__, which
+ * -ffinite-math-only and -ffast-math define, each function below passes
+ * the bits through an empty asm statement, which LLVM cannot see through;
+ * it emits no instruction, but no test is then folded on a constant or
+ * vectorized in a loop. These give the class of the value that `x` holds,
+ * at every optimization level, with or without -ffast-math, with GCC and
+ * with clang, as test_math_fast checks with each. clang also takes
+ * -fno-honor-infinities and -fno-honor-nans alone, which define no macro:
+ * under either, without -ffinite-math-only, clang may still fold lc_isinf
+ * or lc_isnan. Under
  * -ffast-math, though, the compiler also rewrites arithmetic in ways
  * IEEE 754 does not allow, as when it folds x / x to 1 or fuses a * b - c
  * into one operation, so an expression that gives a NaN, an infinity or
@@ -93,49 +103,97 @@ static inline double lc_double_from_bits(uint64_t bits) {
 /* Whether `x` is a NaN: lc_isnan for a float. */
 [[gnu::const]]
 static inline bool lc_float_isnan(float x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint32_t bits = lc_float_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits & 0x7fffffffu) > 0x7f800000u;
+#else
     return (lc_float_to_bits(x) & 0x7fffffffu) > 0x7f800000u;
+#endif
 }
 
 /* Whether `x` is an infinity: lc_isinf for a float. */
 [[gnu::const]]
 static inline bool lc_float_isinf(float x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint32_t bits = lc_float_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits & 0x7fffffffu) == 0x7f800000u;
+#else
     return (lc_float_to_bits(x) & 0x7fffffffu) == 0x7f800000u;
+#endif
 }
 
 /* Whether `x` is neither a NaN nor an infinity: lc_isfinite for a float. */
 [[gnu::const]]
 static inline bool lc_float_isfinite(float x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint32_t bits = lc_float_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits & 0x7fffffffu) < 0x7f800000u;
+#else
     return (lc_float_to_bits(x) & 0x7fffffffu) < 0x7f800000u;
+#endif
 }
 
 /* Whether the sign bit of `x` is set: lc_signbit for a float. */
 [[gnu::const]]
 static inline bool lc_float_signbit(float x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint32_t bits = lc_float_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits >> 31) != 0;
+#else
     return (lc_float_to_bits(x) >> 31) != 0;
+#endif
 }
 
 /* Whether `x` is a NaN: lc_isnan for a double. */
 [[gnu::const]]
 static inline bool lc_double_isnan(double x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint64_t bits = lc_double_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits & 0x7fffffffffffffffu) > 0x7ff0000000000000u;
+#else
     return (lc_double_to_bits(x) & 0x7fffffffffffffffu) > 0x7ff0000000000000u;
+#endif
 }
 
 /* Whether `x` is an infinity: lc_isinf for a double. */
 [[gnu::const]]
 static inline bool lc_double_isinf(double x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint64_t bits = lc_double_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits & 0x7fffffffffffffffu) == 0x7ff0000000000000u;
+#else
     return (lc_double_to_bits(x) & 0x7fffffffffffffffu) == 0x7ff0000000000000u;
+#endif
 }
 
 /* Whether `x` is neither a NaN nor an infinity: lc_isfinite for a double. */
 [[gnu::const]]
 static inline bool lc_double_isfinite(double x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint64_t bits = lc_double_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits & 0x7fffffffffffffffu) < 0x7ff0000000000000u;
+#else
     return (lc_double_to_bits(x) & 0x7fffffffffffffffu) < 0x7ff0000000000000u;
+#endif
 }
 
 /* Whether the sign bit of `x` is set: lc_signbit for a double. */
 [[gnu::const]]
 static inline bool lc_double_signbit(double x) {
+#if defined(__clang__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    uint64_t bits = lc_double_to_bits(x);
+    __asm__("" : "+r"(bits));
+    return (bits >> 63) != 0;
+#else
     return (lc_double_to_bits(x) >> 63) != 0;
+#endif
 }
 
 /* --- Constants --- */
@@ -206,13 +264,29 @@ static inline bool lc_double_signbit(double x) {
  * baseline x86_64, the rounding functions, fma, fmin, fmax, frexp, ldexp
  * and scalbn are calls.
  *
+ * clang takes the same builtins, but not all of them to the same results.
+ * Its fmin and fmax are LLVM's minnum and maxnum, which may give either
+ * zero for -0 and +0, and give the number for a signalling NaN; its frexp,
+ * ldexp and scalbn are intrinsics that leave a NaN as it is and the
+ * exponent of an infinity unspecified, and may fold ldexp(x, 0) to `x`;
+ * and its lrint of a float out of range is no particular value. So under
+ * clang lc_fminf, lc_fmaxf, lc_fmin, lc_fmax, lc_frexpf, lc_ldexpf and
+ * lc_scalbnf call the library's function of the standard name, which a
+ * declaration inside each names by an asm label, and lc_lrintf tests the
+ * range on aarch64 too. A program built with clang must be built with
+ * -ffreestanding, as lightc.pc's Cflags give: without it clang would take
+ * the call for one to libm's, which it may turn back into its builtin. The
+ * other builtins give these results under clang too.
+ *
  * lc_sqrtf and lc_sqrt are one instruction under -fno-math-errno, which
  * lightc.pc's Cflags give. Without it GCC also tests for a negative
  * argument and then calls sqrtf, which gives the same result. Under
  * -ffast-math, though, GCC may rewrite these as it rewrites the program's
  * own arithmetic: it may give +0 for -0, or the other argument of lc_fminf
- * for a NaN. And when it folds a call on constants it takes a signalling
- * NaN for a quiet one.
+ * for a NaN. And when either compiler folds a call on constants, or
+ * otherwise sees that an argument is a signalling NaN, it may take it for
+ * a quiet one, or let it through unquieted: a signalling NaN comes out
+ * quiet from a call made at run time.
  */
 
 /* The square root of `x`, correctly rounded: -0 for -0, and a NaN for any
@@ -312,12 +386,13 @@ static inline double lc_nearbyint(double x) {
  * every float below -2^63; -2^63 itself is LONG_MIN, exactly. On x86_64
  * this is cvtss2si after a test of the range, as that instruction gives
  * LONG_MIN for each of those; aarch64's fcvtzs saturates as this does, so
- * the test there is only for a constant `x`, which GCC folds by its own
- * rules.
+ * under GCC the test there is only for a constant `x`, which GCC folds by
+ * its own rules. clang's lrint gives no particular value out of range, so
+ * under clang the test is made on both arches.
  */
 [[gnu::const]]
 static inline long lc_lrintf(float x) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__clang__)
     if (!__builtin_constant_p(x)) return __builtin_lrintf(x);
 #endif
     uint32_t magnitude = lc_float_to_bits(x) & 0x7fffffffu;
@@ -348,13 +423,23 @@ static inline double lc_fma(double x, double y, double z) {
  * signalling NaN. */
 [[gnu::const]]
 static inline float lc_fminf(float x, float y) {
+#if defined(__clang__)
+    [[gnu::const]] extern float lc_math_fminf_(float, float) __asm__("fminf");
+    return lc_math_fminf_(x, y);
+#else
     return __builtin_fminf(x, y);
+#endif
 }
 
 /* The smaller of `x` and `y`: lc_fminf for a double. */
 [[gnu::const]]
 static inline double lc_fmin(double x, double y) {
+#if defined(__clang__)
+    [[gnu::const]] extern double lc_math_fmin_(double, double) __asm__("fmin");
+    return lc_math_fmin_(x, y);
+#else
     return __builtin_fmin(x, y);
+#endif
 }
 
 /* The larger of `x` and `y`: the number when one is a NaN, +0 for -0 and
@@ -362,13 +447,23 @@ static inline double lc_fmin(double x, double y) {
  * signalling NaN. */
 [[gnu::const]]
 static inline float lc_fmaxf(float x, float y) {
+#if defined(__clang__)
+    [[gnu::const]] extern float lc_math_fmaxf_(float, float) __asm__("fmaxf");
+    return lc_math_fmaxf_(x, y);
+#else
     return __builtin_fmaxf(x, y);
+#endif
 }
 
 /* The larger of `x` and `y`: lc_fmaxf for a double. */
 [[gnu::const]]
 static inline double lc_fmax(double x, double y) {
+#if defined(__clang__)
+    [[gnu::const]] extern double lc_math_fmax_(double, double) __asm__("fmax");
+    return lc_math_fmax_(x, y);
+#else
     return __builtin_fmax(x, y);
+#endif
 }
 
 /* `x` with its sign bit clear: a NaN keeps its other bits, a signalling
@@ -393,7 +488,12 @@ static inline float lc_copysignf(float x, float y) {
  * each of them *exponent is 0.
  */
 static inline float lc_frexpf(float x, int *exponent) {
+#if defined(__clang__)
+    extern float lc_math_frexpf_(float, int *) __asm__("frexpf");
+    return lc_math_frexpf_(x, exponent);
+#else
     return __builtin_frexpf(x, exponent);
+#endif
 }
 
 /* `x` times 2 to the power `n`, rounded once: exact unless the result is
@@ -401,14 +501,24 @@ static inline float lc_frexpf(float x, int *exponent) {
  * large or too small for a float. Any int `n` is taken. */
 [[gnu::const]]
 static inline float lc_ldexpf(float x, int n) {
+#if defined(__clang__)
+    [[gnu::const]] extern float lc_math_ldexpf_(float, int) __asm__("ldexpf");
+    return lc_math_ldexpf_(x, n);
+#else
     return __builtin_ldexpf(x, n);
+#endif
 }
 
 /* `x` times 2 to the power `n`, rounded once: lc_ldexpf, as a float's
  * radix is 2. */
 [[gnu::const]]
 static inline float lc_scalbnf(float x, int n) {
+#if defined(__clang__)
+    [[gnu::const]] extern float lc_math_scalbnf_(float, int) __asm__("scalbnf");
+    return lc_math_scalbnf_(x, n);
+#else
     return __builtin_scalbnf(x, n);
+#endif
 }
 
 #endif /* LIGHTC_MATH_H */
