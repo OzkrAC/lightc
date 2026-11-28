@@ -400,6 +400,47 @@ static inline lc_sysret lc_kernel_clock_sleep(int32_t clock_id, int32_t flags,
     return lc_syscall4(SYS_clock_nanosleep, clock_id, flags, (int64_t)request, (int64_t)remaining);
 }
 
+/* timerfd_create's flags, O_CLOEXEC's and O_NONBLOCK's values */
+#define TFD_CLOEXEC   02000000
+#define TFD_NONBLOCK  04000
+
+/* timerfd_settime's flags: the time is a deadline on the timer's clock;
+ * and, with that on LC_CLOCK_REALTIME, a read fails with -ECANCELED once
+ * the clock is set, so the program can see its deadline moved */
+#define TFD_TIMER_ABSTIME        1
+#define TFD_TIMER_CANCEL_ON_SET  2
+
+/* The setting of a timer, the kernel's struct __kernel_itimerspec: it
+ * expires first at value, then every interval. An interval of zero expires
+ * once, and a value of zero disarms the timer. */
+typedef struct {
+    lc_timespec interval;
+    lc_timespec value;
+} lc_timer_spec;
+
+/*
+ * Create a timer descriptor on the clock clock_id, as timerfd_create does.
+ * Returns the fd, with its timer disarmed. A read of it gives a uint64_t,
+ * the number of expirations since the timer was set or last read, and
+ * waits for one unless flags has TFD_NONBLOCK. The clocks it takes are
+ * LC_CLOCK_REALTIME, LC_CLOCK_MONOTONIC, CLOCK_BOOTTIME (7), and the
+ * alarm clocks with CAP_WAKE_ALARM. <lightc/time.h>'s lc_timer_fd_create
+ * makes it close-on-exec unless asked not to.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_create_timer_fd(int32_t clock_id, int32_t flags) {
+    return lc_syscall2(SYS_timerfd_create, clock_id, flags);
+}
+
+/* Set the timer of the timer descriptor fd to *new_value, as
+ * timerfd_settime does, and write its setting before to *old_value unless
+ * it is NULL. With TFD_TIMER_ABSTIME in flags new_value->value is a time on
+ * the timer's clock, and without it a time from now. */
+[[nodiscard]] static inline lc_sysret lc_kernel_set_timer_fd(int32_t fd, int32_t flags,
+                                                            const lc_timer_spec *new_value,
+                                                            lc_timer_spec *old_value) {
+    return lc_syscall4(SYS_timerfd_settime, fd, flags, (int64_t)new_value, (int64_t)old_value);
+}
+
 /* --- Signals --- */
 
 /*
@@ -480,6 +521,65 @@ static inline lc_sysret lc_kernel_create_signal_fd(int32_t fd, const uint64_t *m
 /* Send a signal to a process. */
 static inline lc_sysret lc_kernel_send_signal(int32_t pid, int32_t signal) {
     return lc_syscall2(SYS_kill, pid, signal);
+}
+
+/* Send a signal to the thread tid of the process tgid, as tgkill does.
+ * The signal is pending for that thread alone: no other thread takes it,
+ * or reads it from a signalfd. Signal 0 sends none, and only checks that
+ * the thread is there: -ESRCH when it is not. */
+static inline lc_sysret lc_kernel_send_thread_signal(int32_t tgid, int32_t tid, int32_t signal) {
+    return lc_syscall3(SYS_tgkill, tgid, tid, signal);
+}
+
+/* sigaltstack's flags: in the stack it reads back, SS_ONSTACK says the
+ * thread runs on it now and SS_DISABLE that it has none; in a new stack,
+ * SS_DISABLE takes the thread's away */
+#define SS_ONSTACK  1
+#define SS_DISABLE  2
+
+/* An alternate signal stack, the kernel's stack_t: 24 bytes on both
+ * arches. base is its lowest address, and size its length in bytes. */
+typedef struct {
+    void    *base;
+    int32_t  flags;
+    size_t   size;
+} lc_signal_stack;
+
+/*
+ * Set the alternate signal stack of the calling thread to *new_stack, as
+ * sigaltstack does, and write the one before to *old_stack. Either may be
+ * NULL: NULL and &old only read it. A handler installed with SA_ONSTACK
+ * runs on that stack. One smaller than the arch's MINSIGSTKSZ, 2048 bytes
+ * on x86_64 and 5120 on aarch64, gives -ENOMEM, and a change while the
+ * thread runs on it -EPERM. A thread that clone makes with CLONE_VM, as
+ * lc_thread_create does, starts with none; a fork's child keeps its
+ * parent's, and an exec drops it.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_set_signal_stack(const lc_signal_stack *new_stack,
+                                                                lc_signal_stack *old_stack) {
+    return lc_syscall2(SYS_sigaltstack, (int64_t)new_stack, (int64_t)old_stack);
+}
+
+/* --- Event counters --- */
+
+/* eventfd2's flags: EFD_CLOEXEC and EFD_NONBLOCK have O_CLOEXEC's and
+ * O_NONBLOCK's values, and with EFD_SEMAPHORE a read takes 1 from the
+ * counter instead of all of it */
+#define EFD_SEMAPHORE  1
+#define EFD_CLOEXEC    02000000
+#define EFD_NONBLOCK   04000
+
+/*
+ * Create an event counter descriptor, with its counter at initial, as
+ * eventfd2 does. Returns the fd. A write of a uint64_t adds it to the
+ * counter, and a read of one takes the whole counter and sets it to 0, or
+ * with EFD_SEMAPHORE takes 1 from it and gives 1. A read waits while the
+ * counter is 0, and a write while the sum would pass UINT64_MAX - 1,
+ * unless flags has EFD_NONBLOCK. <lightc/event.h> has the lc_result
+ * forms, which make it close-on-exec unless asked not to.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_create_event_fd(uint32_t initial, int32_t flags) {
+    return lc_syscall2(SYS_eventfd2, initial, flags);
 }
 
 /* --- Filesystem --- */

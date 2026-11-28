@@ -250,3 +250,41 @@ void lc_time_sleep_microseconds(int64_t us) {
     if (us <= 0) return;
     lc_time_sleep_until(deadline_after(us, 1000));
 }
+
+/* ------------------------------------------------------------------ */
+/* timerfd                                                            */
+/* ------------------------------------------------------------------ */
+
+/* The kernel's flags for the flags of lc_timer_fd_create: TFD_CLOEXEC
+ * unless LC_TIMER_FD_INHERIT is there, which goes no further. */
+static int32_t kernel_timer_fd_flags(int32_t flags) {
+    if (flags & LC_TIMER_FD_INHERIT) return flags & ~LC_TIMER_FD_INHERIT;
+    return flags | TFD_CLOEXEC;
+}
+
+lc_result lc_timer_fd_create(int32_t clock_id, int32_t flags) {
+    return lc_result_from_sysret(lc_kernel_create_timer_fd(clock_id, kernel_timer_fd_flags(flags)));
+}
+
+/* A time of 0 or more nanoseconds as seconds and nanoseconds. */
+static lc_timespec timespec_of(int64_t ns) {
+    return (lc_timespec){ .seconds = ns / 1000000000LL, .nanoseconds = ns % 1000000000LL };
+}
+
+lc_result lc_timer_fd_set(int32_t fd, int64_t first_ns, int64_t interval_ns, int32_t flags) {
+    if (first_ns < 0 || interval_ns < 0) return lc_err(LC_ERR_INVAL);
+    lc_timer_spec spec = { .interval = timespec_of(interval_ns), .value = timespec_of(first_ns) };
+    return lc_result_from_sysret(lc_kernel_set_timer_fd(fd, flags, &spec, NULL));
+}
+
+/* A read of a timerfd gives 8 bytes, the uint64_t count, or none, so
+ * another count, from an fd that is no timerfd, is LC_ERR_IO. Only a count
+ * that TFD_IOC_SET_TICKS set could pass INT64_MAX, and it reads as that. */
+lc_result lc_timer_fd_read(int32_t fd) {
+    uint64_t expirations = 0;
+    lc_sysret n = lc_kernel_read_bytes(fd, &expirations, sizeof expirations);
+    if (n == -LC_ERR_AGAIN) return lc_ok(0);   /* non-blocking, and none yet */
+    if (n < 0) return lc_result_from_sysret(n);
+    if (n != (lc_sysret)sizeof expirations) return lc_err(LC_ERR_IO);
+    return lc_ok(expirations > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)expirations);
+}

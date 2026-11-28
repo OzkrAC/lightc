@@ -10,6 +10,7 @@
  * not this file, then run sh tools/gensyscalls.sh.
  */
 
+#define SYS_eventfd2          19   /* 2 args */
 #define SYS_dup3              24   /* 3 args */
 #define SYS_fcntl             25   /* 3 args */
 #define SYS_ioctl             29   /* 3 args */
@@ -34,6 +35,8 @@
 #define SYS_signalfd4         74   /* 4 args */
 #define SYS_readlinkat        78   /* 4 args */
 #define SYS_fstat             80   /* 2 args */
+#define SYS_timerfd_create    85   /* 2 args */
+#define SYS_timerfd_settime   86   /* 4 args */
 #define SYS_exit              93   /* 1 arg */
 #define SYS_exit_group        94   /* 1 arg */
 #define SYS_unshare           97   /* 1 arg */
@@ -44,6 +47,8 @@
 #define SYS_clock_nanosleep   115  /* 4 args */
 #define SYS_sched_yield       124  /* 0 args */
 #define SYS_kill              129  /* 2 args */
+#define SYS_tgkill            131  /* 3 args */
+#define SYS_sigaltstack       132  /* 2 args */
 #define SYS_rt_sigaction      134  /* 4 args */
 #define SYS_rt_sigprocmask    135  /* 4 args */
 #define SYS_setgid            144  /* 1 arg */

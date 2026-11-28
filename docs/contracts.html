@@ -67,6 +67,7 @@ A signal handler may call a clone-safe function when the objects it passes are n
 | `lc_kernel_read_retry`, `lc_kernel_read_all`, `lc_kernel_write_all` | go on: `lc_kernel_read_retry` reads again, and the other two go on from what they had read or written | `test_syscall`: `test_read_write_retry_eintr` |
 | `lc_print_*`, `lc_file_read_all`, `lc_file_write_all` | go on, as they read and write with the three above | `test_syscall`: `test_read_write_retry_eintr` |
 | `lc_socket_*` | returns `LC_ERR_INTR` | `test_signal`: `test_signal_handle_no_restart` |
+| `lc_event_fd_read`, `lc_event_fd_write`, `lc_signal_fd_read`, `lc_timer_fd_read` | return `LC_ERR_INTR`: the caller decides | `test_fd`: `test_waits_end_with_intr` |
 | `lc_reader` | its refill reads again: a signal is not the end of the stream | `test_io`: `test_io_reader_eintr` |
 | `lc_writer` | its flush goes on | `test_io`: `test_writer_flush_retries_eintr` |
 | `lc_log` | writes the rest of the line | `test_log`: `test_log_short_write_finishes_line` |
@@ -92,6 +93,7 @@ A `write(2)` to a pipe, or to a socket, whose reading end has closed still raise
 | Directories: the fd of `lc_directory_open`. | `test_io`: `test_directory_fd_close_on_exec` |
 | Plugins: the fd `lc_library_open` holds while it reads the file. | `regress/LIB-cloexec` |
 | Rings: the fd of `lc_async_ring_create`, as the kernel makes every io_uring fd. | `test_async`: `test_async_ring_fd_close_on_exec` |
+| Event counters, signals and timers: the fds of `lc_event_fd_create`, `lc_signal_fd_create` and `lc_timer_fd_create`. `LC_EVENT_FD_INHERIT`, `LC_SIGNAL_FD_INHERIT` and `LC_TIMER_FD_INHERIT` opt one out, as `LC_SOCK_INHERIT` does a socket. Each is blocking unless its `LC_*_FD_NONBLOCK` flag is given. | `test_fd`: `test_fds_close_on_exec_unless_inherit` |
 
 The `lc_kernel_*` wrappers pass the flags the caller gives, as the system call does: `lc_kernel_open_file(path, O_RDONLY, 0)` is not close-on-exec.
 

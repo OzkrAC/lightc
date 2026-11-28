@@ -146,4 +146,46 @@ typedef void (*lc_signal_action_handler)(int signo, const lc_signal_info *info, 
 [[nodiscard]] lc_result lc_signal_action(int signo, lc_signal_action_handler handler,
                                          lc_signal_set mask, uint32_t flags);
 
+/* --- Signals read from a descriptor: signalfd --- */
+
+/* Flags for lc_signal_fd_create. LC_SIGNAL_FD_NONBLOCK is the kernel's
+ * SFD_NONBLOCK. LC_SIGNAL_FD_INHERIT is lightc's own and never reaches the
+ * kernel: the fd is then not close-on-exec, for a program that hands it
+ * to one it execs. */
+#define LC_SIGNAL_FD_NONBLOCK  04000
+#define LC_SIGNAL_FD_INHERIT   0x40000000
+
+/*
+ * Create a signalfd, a descriptor that reads the signals of set, as
+ * signalfd4 does. value = fd. Each read takes pending signals of set and
+ * gives an lc_signal_info for each. It is close-on-exec unless flags has
+ * LC_SIGNAL_FD_INHERIT, and its reads wait for a signal unless flags has
+ * LC_SIGNAL_FD_NONBLOCK. Another flag gives LC_ERR_INVAL.
+ *
+ * A signal stays pending for the fd only while it is blocked: block set
+ * first, with lc_signal_block for each signal of it or with
+ * lc_kernel_set_signal_mask(LC_SIG_BLOCK, &set.bits, &old) for all of it.
+ * One that is not blocked goes to its handler or its default action
+ * instead, and the default of most ends the process. The mask is each
+ * thread's own, and a new thread starts with its creator's, so a program
+ * with threads blocks set before it makes them. A read gives the signals
+ * pending for the process, and those sent to the reading thread alone, as
+ * lc_kernel_send_thread_signal sends them, but no other thread's. The
+ * kernel leaves SIGKILL and SIGSTOP out of set.
+ */
+[[nodiscard]] lc_result lc_signal_fd_create(lc_signal_set set, int32_t flags);
+
+/*
+ * Read signals from the signalfd fd into infos, which has room for count
+ * records. value = the number of records read: as many signals as are
+ * pending, up to count, so fewer than count when fewer were pending. While
+ * none is pending the read waits, or on a non-blocking fd it gives 0 at
+ * once, so value is 0 only then. Each record is a whole lc_signal_info,
+ * whose fields <lightc/syscall.h> defines. A count of 0 gives
+ * LC_ERR_INVAL, with no system call made. A handler that interrupts the
+ * wait, unless lc_signal_action installed it with LC_SIGNAL_RESTART, ends
+ * it with LC_ERR_INTR, and the caller decides whether to wait again.
+ */
+[[nodiscard]] lc_result lc_signal_fd_read(int32_t fd, lc_signal_info *infos, size_t count);
+
 #endif

@@ -109,6 +109,15 @@ syscall rt_sigprocmask     14      135      4
 syscall kill               62      129      2
 syscall signalfd4          289     74       4
 
+# event counters, timers and signals as descriptors (<lightc/event.h>,
+# <lightc/time.h>, <lightc/signal.h>), a thread's signals and its
+# alternate signal stack
+syscall eventfd2           290     19       2
+syscall timerfd_create     283     85       2
+syscall timerfd_settime    286     86       4
+syscall tgkill             234     131      3
+syscall sigaltstack        131     132      2
+
 # filesystems
 syscall mount              165     40       5
 syscall umount2            166     39       2

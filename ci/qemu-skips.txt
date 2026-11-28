@@ -20,9 +20,9 @@ test_lightio    5
 test_syscall    2
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
-# function under one, so its eight tests that do skip. The ninth, that every
+# function under one, so its nine tests that do skip. The tenth, that every
 # covered function has a case, needs no filter and runs.
-test_index      8
+test_index      9
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'

@@ -109,4 +109,55 @@ void lc_time_sleep_milliseconds(int64_t ms);
  * ahead, as lc_time_sleep_until; 0 or less returns at once. */
 void lc_time_sleep_microseconds(int64_t us);
 
+/* --- Timers read from a descriptor: timerfd --- */
+
+/* Flags for lc_timer_fd_create. LC_TIMER_FD_NONBLOCK is the kernel's
+ * TFD_NONBLOCK. LC_TIMER_FD_INHERIT is lightc's own and never reaches the
+ * kernel: the fd is then not close-on-exec, for a program that hands it
+ * to one it execs. */
+#define LC_TIMER_FD_NONBLOCK  04000
+#define LC_TIMER_FD_INHERIT   0x40000000
+
+/* lc_timer_fd_set's flag: the first expiration is a time on the timer's
+ * clock, as lc_time_now_ns gives it, instead of a time from now. The
+ * kernel's TFD_TIMER_ABSTIME. */
+#define LC_TIMER_FD_ABSOLUTE  1
+
+/*
+ * Create a timer descriptor on the clock clock_id. value = fd. The clock
+ * is LC_CLOCK_MONOTONIC, for intervals, or LC_CLOCK_REALTIME, the wall
+ * clock, which <lightc/syscall.h> defines; the kernel also takes
+ * CLOCK_BOOTTIME (7), which goes on during a suspend. Its timer is
+ * disarmed until lc_timer_fd_set arms it. It is close-on-exec unless flags
+ * has LC_TIMER_FD_INHERIT, and its reads wait for an expiration unless
+ * flags has LC_TIMER_FD_NONBLOCK. Another clock or flag gives LC_ERR_INVAL.
+ */
+[[nodiscard]] lc_result lc_timer_fd_create(int32_t clock_id, int32_t flags);
+
+/*
+ * Arm the timer of the timer fd fd to expire first_ns nanoseconds from
+ * now, then every interval_ns. value = 0. With LC_TIMER_FD_ABSOLUTE in
+ * flags, first_ns is instead the time on the timer's clock at which it
+ * first expires. An interval_ns of 0 expires only once, and a first_ns of
+ * 0 disarms the timer, whatever interval_ns is; a time that has passed
+ * expires at once. Each call replaces the setting before and drops its
+ * expirations not yet read. A negative time gives LC_ERR_INVAL, with no
+ * system call made. With LC_TIMER_FD_ABSOLUTE on an LC_CLOCK_REALTIME
+ * timer, flags may also have <lightc/syscall.h>'s TFD_TIMER_CANCEL_ON_SET:
+ * a read then gives LC_ERR_CANCELED once the clock is set.
+ */
+[[nodiscard]] lc_result lc_timer_fd_set(int32_t fd, int64_t first_ns, int64_t interval_ns, int32_t flags);
+
+/*
+ * Read how many times the timer of the timer fd fd has expired since it
+ * was set or last read, and start that count again from 0. value = the
+ * count. While it is 0 the read waits, or on a non-blocking fd it gives 0
+ * at once, so value is 0 only then. A disarmed timer never expires, so a
+ * read of one waits until another thread arms it. A handler that
+ * interrupts the wait, unless lc_signal_action installed it with
+ * LC_SIGNAL_RESTART, ends it with LC_ERR_INTR, and the caller decides
+ * whether to wait again.
+ */
+[[nodiscard]] lc_result lc_timer_fd_read(int32_t fd);
+
 #endif /* LIGHTC_TIME_H */

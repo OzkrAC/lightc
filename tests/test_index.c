@@ -31,6 +31,7 @@
  */
 
 #include "test.h"
+#include <lightc/event.h>
 #include <lightc/heap.h>
 #include <lightc/io.h>
 #include <lightc/log.h>
@@ -495,6 +496,15 @@ static void case_lc_kernel_setresuid(void) { enter(); (void)lc_kernel_setresuid(
 static void case_lc_kernel_setresgid(void) { enter(); (void)lc_kernel_setresgid((uint32_t)-1, (uint32_t)-1, (uint32_t)-1); }
 static void case_lc_kernel_io_ring_setup(void) { uint8_t params[128] = {0}; enter(); (void)lc_kernel_io_ring_setup(0, params); }
 static void case_lc_kernel_io_ring_enter(void) { enter(); (void)lc_kernel_io_ring_enter(-1, 0, 0, 0); }
+static void case_lc_kernel_create_timer_fd(void) { enter(); (void)lc_kernel_create_timer_fd(LC_CLOCK_MONOTONIC, TFD_CLOEXEC); }
+static void case_lc_kernel_set_timer_fd(void) { lc_timer_spec t = { 0 }; enter(); (void)lc_kernel_set_timer_fd(-1, 0, &t, NULL); }
+static void case_lc_kernel_send_thread_signal(void) {
+    int32_t pid = lc_kernel_get_process_id(), tid = lc_kernel_get_thread_id();
+    enter();
+    (void)lc_kernel_send_thread_signal(pid, tid, 0);
+}
+static void case_lc_kernel_set_signal_stack(void) { lc_signal_stack old; enter(); (void)lc_kernel_set_signal_stack(NULL, &old); }
+static void case_lc_kernel_create_event_fd(void) { enter(); (void)lc_kernel_create_event_fd(0, EFD_CLOEXEC); }
 
 /* lightc/io.h */
 
@@ -621,6 +631,10 @@ static void case_lc_time_format_iso8601(void) { lc_date_time dt = lc_time_from_u
 static void case_lc_time_sleep_milliseconds(void) { enter(); lc_time_sleep_milliseconds(1); }
 static void case_lc_time_sleep_microseconds(void) { enter(); lc_time_sleep_microseconds(1); }
 static void case_lc_time_sleep_until(void) { enter(); lc_time_sleep_until(1); }
+static int32_t timer_fd(void) { return (int32_t)lc_timer_fd_create(LC_CLOCK_MONOTONIC, LC_TIMER_FD_NONBLOCK).value; }
+static void case_lc_timer_fd_create(void) { enter(); (void)lc_timer_fd_create(LC_CLOCK_MONOTONIC, LC_TIMER_FD_NONBLOCK); }
+static void case_lc_timer_fd_set(void) { int32_t fd = timer_fd(); enter(); (void)lc_timer_fd_set(fd, 1000000000, 0, 0); }
+static void case_lc_timer_fd_read(void) { int32_t fd = timer_fd(); enter(); (void)lc_timer_fd_read(fd); }
 
 /* lightc/signal.h */
 
@@ -646,6 +660,14 @@ static void case_lc_signal_set_full(void) { enter(); (void)lc_signal_set_full();
 static void case_lc_signal_set_add(void) { lc_signal_set set = { 0 }; enter(); (void)lc_signal_set_add(&set, LC_SIGQUIT); }
 static void case_lc_signal_set_remove(void) { lc_signal_set set = { 0 }; enter(); (void)lc_signal_set_remove(&set, LC_SIGQUIT); }
 static void case_lc_signal_set_has(void) { lc_signal_set set = { 0 }; enter(); (void)lc_signal_set_has(set, LC_SIGQUIT); }
+static void case_lc_signal_fd_create(void) { lc_signal_set set = { 0 }; enter(); (void)lc_signal_fd_create(set, LC_SIGNAL_FD_NONBLOCK); }
+static void case_lc_signal_fd_read(void) {
+    lc_signal_set set = { 0 };
+    int32_t fd = (int32_t)lc_signal_fd_create(set, LC_SIGNAL_FD_NONBLOCK).value;
+    lc_signal_info info;
+    enter();
+    (void)lc_signal_fd_read(fd, &info, 1);
+}
 
 /* lightc/print.h */
 
@@ -679,6 +701,13 @@ static void case_lc_probe_kernel(void) {
     for (int32_t f = LC_KFEAT_FCHMODAT2; f <= (int32_t)LC_KFEAT_IO_URING; f++)
         (void)lc_probe_kernel((lc_kernel_feature)f);
 }
+
+/* lightc/event.h */
+
+static int32_t event_fd(uint32_t initial) { return (int32_t)lc_event_fd_create(initial, LC_EVENT_FD_NONBLOCK).value; }
+static void case_lc_event_fd_create(void) { enter(); (void)lc_event_fd_create(0, 0); }
+static void case_lc_event_fd_write(void) { int32_t fd = event_fd(0); enter(); (void)lc_event_fd_write(fd, 1); }
+static void case_lc_event_fd_read(void) { int32_t fd = event_fd(1); uint64_t n; enter(); (void)lc_event_fd_read(fd, &n); }
 
 /* --- The table --- */
 
@@ -714,6 +743,8 @@ static const index_case cases[] = {
     CASE(lc_kernel_seccomp), CASE(lc_kernel_getuid), CASE(lc_kernel_setuid), CASE(lc_kernel_setgid),
     CASE(lc_kernel_setgroups), CASE(lc_kernel_io_ring_setup), CASE(lc_kernel_io_ring_enter),
     CASE(lc_kernel_setresuid), CASE(lc_kernel_setresgid),
+    CASE(lc_kernel_create_timer_fd), CASE(lc_kernel_set_timer_fd), CASE(lc_kernel_send_thread_signal),
+    CASE(lc_kernel_set_signal_stack), CASE(lc_kernel_create_event_fd),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -740,11 +771,13 @@ static const index_case cases[] = {
     CASE(lc_time_format_date), CASE(lc_time_format_time), CASE(lc_time_format_iso8601),
     CASE(lc_time_sleep_milliseconds), CASE(lc_time_sleep_microseconds), CASE(lc_time_now_ns),
     CASE(lc_time_sleep_until),
+    CASE(lc_timer_fd_create), CASE(lc_timer_fd_set), CASE(lc_timer_fd_read),
 
     CASE(lc_signal_handle), CASE(lc_signal_block), CASE(lc_signal_unblock), CASE(lc_on_crash),
     CASE(lc_on_shutdown), CASE(lc_signal_ignore), CASE(lc_signal_reset),
     CASE(lc_signal_action), CASE(lc_signal_set_empty), CASE(lc_signal_set_full),
     CASE(lc_signal_set_add), CASE(lc_signal_set_remove), CASE(lc_signal_set_has),
+    CASE(lc_signal_fd_create), CASE(lc_signal_fd_read),
 
     CASE(lc_print_char), CASE(lc_print_string), CASE(lc_print_line), CASE(lc_print_newline),
     CASE(lc_print_signed), CASE(lc_print_unsigned), CASE(lc_print_hex), CASE(lc_print_byte_hex),
@@ -754,6 +787,8 @@ static const index_case cases[] = {
     CASE(lc_log_string), CASE(lc_log_begin), CASE(lc_log_commit), CASE(lc_log_is_enabled),
 
     CASE(lc_probe_kernel),
+
+    CASE(lc_event_fd_create), CASE(lc_event_fd_write), CASE(lc_event_fd_read),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -763,6 +798,7 @@ static const char *const covered[] = {
     "lightc/syscall.h", "lightc/io.h", "lightc/socket.h", "lightc/time.h",
     "lightc/signal.h", "lightc/print.h", "lightc/log.h",
     "lightc/probe.h",
+    "lightc/event.h",
 };
 
 /* --- Running a case --- */
@@ -928,6 +964,7 @@ static void test_signal_h(void)   { check_header("lightc/signal.h"); }
 static void test_print_h(void)    { check_header("lightc/print.h"); }
 static void test_log_h(void)      { check_header("lightc/log.h"); }
 static void test_probe_h(void)    { check_header("lightc/probe.h"); }
+static void test_event_h(void)    { check_header("lightc/event.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -983,5 +1020,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_print_h);
     TEST_RUN(test_log_h);
     TEST_RUN(test_probe_h);
+    TEST_RUN(test_event_h);
     return test_main();
 }

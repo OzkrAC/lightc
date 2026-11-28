@@ -286,3 +286,32 @@ lc_result lc_signal_action(int signo, lc_signal_action_handler handler,
     }
     return r;
 }
+
+/* --- signalfd --- */
+
+/* The kernel's flags for the flags of lc_signal_fd_create: SFD_CLOEXEC
+ * unless LC_SIGNAL_FD_INHERIT is there, which goes no further. */
+static int32_t kernel_signal_fd_flags(int32_t flags) {
+    if (flags & LC_SIGNAL_FD_INHERIT) return flags & ~LC_SIGNAL_FD_INHERIT;
+    return flags | SFD_CLOEXEC;
+}
+
+lc_result lc_signal_fd_create(lc_signal_set set, int32_t flags) {
+    return lc_result_from_sysret(lc_kernel_create_signal_fd(-1, &set.bits, kernel_signal_fd_flags(flags)));
+}
+
+/*
+ * The kernel's signalfd_read gives whole records only: as many as are
+ * pending, up to the room, and EINVAL for room of less than one. So a
+ * count of bytes that is no whole number of records, from an fd that is
+ * no signalfd, is LC_ERR_IO.
+ */
+lc_result lc_signal_fd_read(int32_t fd, lc_signal_info *infos, size_t count) {
+    if (count == 0) return lc_err(LC_ERR_INVAL);
+    if (count > SIZE_MAX / sizeof *infos) count = SIZE_MAX / sizeof *infos;
+    lc_sysret n = lc_kernel_read_bytes(fd, infos, count * sizeof *infos);
+    if (n == -LC_ERR_AGAIN) return lc_ok(0);   /* non-blocking, and none pending */
+    if (n < 0) return lc_result_from_sysret(n);
+    if ((size_t)n % sizeof *infos != 0) return lc_err(LC_ERR_IO);
+    return lc_ok(n / (lc_sysret)sizeof *infos);
+}

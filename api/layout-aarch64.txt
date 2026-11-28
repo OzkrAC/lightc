@@ -205,6 +205,10 @@ lc_signal_info.arch offset 96 size 4: uint32_t
 lc_signal_info._pad offset 100 size 28: uint8_t[28]
 lc_signal_set size 8 align 8
 lc_signal_set.bits offset 0 size 8: uint64_t
+lc_signal_stack size 24 align 8
+lc_signal_stack.base offset 0 size 8: void *
+lc_signal_stack.flags offset 8 size 4: int32_t
+lc_signal_stack.size offset 16 size 8: size_t
 lc_socket_address size 16 align 4
 lc_socket_address.family offset 0 size 2: uint16_t
 lc_socket_address.port offset 2 size 2: uint16_t
@@ -223,6 +227,9 @@ lc_thread.tid offset 0 size 4: int32_t
 lc_thread.stack_base offset 8 size 8: void *
 lc_thread.stack_size offset 16 size 8: size_t
 lc_thread.alive offset 24 size 4: _Atomic(int32_t)
+lc_timer_spec size 32 align 8
+lc_timer_spec.interval offset 0 size 16: lc_timespec
+lc_timer_spec.value offset 16 size 16: lc_timespec
 lc_timespec size 16 align 8
 lc_timespec.seconds offset 0 size 8: int64_t
 lc_timespec.nanoseconds offset 8 size 8: int64_t

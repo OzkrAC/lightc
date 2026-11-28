@@ -55,6 +55,7 @@
 #include <asm/unistd.h>      /* __NR_* */
 #include <linux/auxvec.h>    /* AT_NULL, AT_PAGESZ */
 #include <linux/elf.h>       /* Elf64_*, ELFMAG*, PT_*, DT_*, ... */
+#include <linux/eventfd.h>   /* EFD_* */
 #include <linux/fcntl.h>     /* O_*, AT_* */
 #include <linux/fs.h>        /* SEEK_* */
 #include <linux/futex.h>     /* FUTEX_* */
@@ -64,8 +65,10 @@
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
 #include <linux/mount.h>     /* MS_* */
 #include <linux/sched.h>     /* CLONE_* */
+#include <linux/signal.h>    /* SS_ONSTACK, SS_DISABLE */
 #include <linux/signalfd.h>  /* SFD_*, struct signalfd_siginfo */
 #include <linux/stat.h>      /* S_IF*, STATX_*, struct statx */
+#include <linux/timerfd.h>   /* TFD_* */
 #include <linux/time.h>      /* CLOCK_* */
 #include <linux/time_types.h>  /* struct __kernel_timespec */
 #include <linux/uio.h>       /* struct iovec */
@@ -91,6 +94,11 @@
     X(MS_NOEXEC) X(MS_REMOUNT) X(MS_BIND) X(MS_REC) X(MS_PRIVATE)           \
     X(MS_SLAVE) X(CLONE_NEWNS) X(CLONE_NEWUTS) X(CLONE_NEWIPC)              \
     X(CLONE_NEWUSER) X(CLONE_NEWPID) X(CLONE_NEWNET)                        \
+    /* <lightc/syscall.h>: the flags of eventfd2, timerfd_create,           \
+     * timerfd_settime and sigaltstack */                                   \
+    X(EFD_SEMAPHORE) X(EFD_CLOEXEC) X(EFD_NONBLOCK) X(TFD_CLOEXEC)          \
+    X(TFD_NONBLOCK) X(TFD_TIMER_ABSTIME) X(TFD_TIMER_CANCEL_ON_SET)         \
+    X(SS_ONSTACK) X(SS_DISABLE)                                             \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -142,6 +150,13 @@
     /* LC_SIGNAL_MAX is the kernel's _NSIG, which x86_64's UAPI headers do  \
      * not define: each bit of sigset_t is one signal. */                   \
     X(LC_SIGNAL_MAX, sizeof(sigset_t) * 8)                                  \
+    /* <lightc/signal.h>, <lightc/time.h> and <lightc/event.h>: the flags   \
+     * of the descriptors, by the kernel's names */                         \
+    X(LC_SIGNAL_FD_NONBLOCK, SFD_NONBLOCK)                                  \
+    X(LC_TIMER_FD_NONBLOCK, TFD_NONBLOCK)                                   \
+    X(LC_TIMER_FD_ABSOLUTE, TFD_TIMER_ABSTIME)                              \
+    X(LC_EVENT_FD_NONBLOCK, EFD_NONBLOCK)                                   \
+    X(LC_EVENT_FD_SEMAPHORE, EFD_SEMAPHORE)                                 \
     /* <lightc/socket.h> */                                                 \
     X(LC_IPPROTO_TCP, IPPROTO_TCP) X(LC_IPPROTO_UDP, IPPROTO_UDP)           \
     X(LC_SOL_SOCKET, SOL_SOCKET) X(LC_SO_REUSEADDR, SO_REUSEADDR)           \
@@ -249,6 +264,9 @@
 #define LIGHTC_OWN(X)                                                       \
     /* <lightc/socket.h> */                                                 \
     X(LC_SOCK_INHERIT)                                                      \
+    /* <lightc/signal.h>, <lightc/time.h> and <lightc/event.h>: the same    \
+     * flag, for the fds of signalfd4, timerfd_create and eventfd2 */       \
+    X(LC_SIGNAL_FD_INHERIT) X(LC_TIMER_FD_INHERIT) X(LC_EVENT_FD_INHERIT)   \
     /* <lightc/version.h> */                                                \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
@@ -345,6 +363,15 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef SIG_IGN
 #undef SFD_CLOEXEC
 #undef SFD_NONBLOCK
+#undef EFD_SEMAPHORE
+#undef EFD_CLOEXEC
+#undef EFD_NONBLOCK
+#undef TFD_CLOEXEC
+#undef TFD_NONBLOCK
+#undef TFD_TIMER_ABSTIME
+#undef TFD_TIMER_CANCEL_ON_SET
+#undef SS_ONSTACK
+#undef SS_DISABLE
 #undef FUTEX_WAIT
 #undef FUTEX_WAKE
 #undef FUTEX_PRIVATE_FLAG
@@ -489,10 +516,12 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef iovec
 #undef siginfo_t
 
+#include <lightc/event.h>
 #include <lightc/io.h>
 #include <lightc/signal.h>
 #include <lightc/socket.h>
 #include <lightc/syscall.h>
+#include <lightc/time.h>
 
 /* --- Constants --- */
 
@@ -527,7 +556,8 @@ UAPI_FUNCTIONS(CHECK_FUNCTION)
     X(setsockopt) X(getsockopt) X(accept4) X(clock_gettime) X(nanosleep)    \
     X(clock_nanosleep) X(setitimer) X(execve) X(wait4) X(pipe2) X(dup3)     \
     X(fcntl) X(setsid) X(prlimit64) X(rt_sigaction) X(rt_sigprocmask)       \
-    X(kill) X(signalfd4) X(mount) X(umount2) X(pivot_root) X(chdir)         \
+    X(kill) X(signalfd4) X(eventfd2) X(timerfd_create) X(timerfd_settime)   \
+    X(tgkill) X(sigaltstack) X(mount) X(umount2) X(pivot_root) X(chdir)     \
     X(fstat) X(statx) X(mknodat) X(mkdirat) X(symlinkat) X(unlinkat)        \
     X(readlinkat) X(fchownat) X(fchmodat) X(fchmodat2) X(faccessat2)        \
     X(unshare) X(setns) X(sethostname) X(prctl) X(seccomp) X(getuid)        \
@@ -610,6 +640,17 @@ ERRNOS(CHECK_ERRNO)
 SAME_SIZE(lc_timespec, struct __kernel_timespec)
 SAME_FIELD(lc_timespec, seconds, struct __kernel_timespec, tv_sec)
 SAME_FIELD(lc_timespec, nanoseconds, struct __kernel_timespec, tv_nsec)
+
+/* timerfd_settime reads and writes a struct __kernel_itimerspec. */
+SAME_SIZE(lc_timer_spec, struct __kernel_itimerspec)
+SAME_FIELD(lc_timer_spec, interval, struct __kernel_itimerspec, it_interval)
+SAME_FIELD(lc_timer_spec, value, struct __kernel_itimerspec, it_value)
+
+/* sigaltstack reads and writes a stack_t. */
+SAME_SIZE(lc_signal_stack, stack_t)
+SAME_FIELD(lc_signal_stack, base, stack_t, ss_sp)
+SAME_FIELD(lc_signal_stack, flags, stack_t, ss_flags)
+SAME_FIELD(lc_signal_stack, size, stack_t, ss_size)
 
 /* rt_sigaction copies the whole struct in and out. */
 SAME_SIZE(lc_kernel_sigaction, struct sigaction)

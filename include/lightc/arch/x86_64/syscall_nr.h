@@ -52,6 +52,7 @@
 #define SYS_setgroups         116  /* 2 args */
 #define SYS_setresuid         117  /* 3 args */
 #define SYS_setresgid         119  /* 3 args */
+#define SYS_sigaltstack       131  /* 2 args */
 #define SYS_pivot_root        155  /* 2 args */
 #define SYS_prctl             157  /* 5 args */
 #define SYS_arch_prctl        158  /* 2 args */
@@ -64,6 +65,7 @@
 #define SYS_clock_gettime     228  /* 2 args */
 #define SYS_clock_nanosleep   230  /* 4 args */
 #define SYS_exit_group        231  /* 1 arg */
+#define SYS_tgkill            234  /* 3 args */
 #define SYS_openat            257  /* 4 args */
 #define SYS_mkdirat           258  /* 3 args */
 #define SYS_mknodat           259  /* 4 args */
@@ -73,8 +75,11 @@
 #define SYS_readlinkat        267  /* 4 args */
 #define SYS_fchmodat          268  /* 3 args */
 #define SYS_unshare           272  /* 1 arg */
+#define SYS_timerfd_create    283  /* 2 args */
+#define SYS_timerfd_settime   286  /* 4 args */
 #define SYS_accept4           288  /* 4 args */
 #define SYS_signalfd4         289  /* 4 args */
+#define SYS_eventfd2          290  /* 2 args */
 #define SYS_dup3              292  /* 3 args */
 #define SYS_pipe2             293  /* 2 args */
 #define SYS_prlimit64         302  /* 4 args */

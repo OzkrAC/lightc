@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (454 tests in 30 suites)
+ninja test           # build and run the test suites (471 tests in 31 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja bench          # run benchmarks
@@ -81,6 +81,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `time.h` | Monotonic clock, wall clock, date/time conversion, formatting |
 | `log.h` | Leveled logging with plain text and JSON output |
 | `signal.h` | Signal handling (portable across x86_64/aarch64) |
+| `event.h` | Event counters on `eventfd`: a write adds to a 64-bit counter and a read takes it, to wake a thread or an event loop, from a signal handler too; close-on-exec unless asked otherwise, as are `signal.h`'s signalfd and `time.h`'s timerfd |
 | `lifecycle.h` | `atexit` handler chain with SIGTERM integration |
 | `library.h` | Runtime shared library loading (ELF parser; self-contained libraries without TLS) |
 | `fault.h` | Fault rules that make chosen system calls fail, and chaos points: only in the faultinject build, and empty in the others |
