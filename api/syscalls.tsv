@@ -445,6 +445,15 @@ lio_loop_create	madvise	x86_64 aarch64
 lio_loop_create	mmap	x86_64 aarch64
 lio_loop_create	munmap	x86_64 aarch64
 lio_loop_create	write	x86_64 aarch64
+lio_loop_create_ex	arch_prctl	x86_64
+lio_loop_create_ex	close	x86_64 aarch64
+lio_loop_create_ex	exit_group	x86_64 aarch64
+lio_loop_create_ex	gettid	x86_64 aarch64
+lio_loop_create_ex	io_uring_setup	x86_64 aarch64
+lio_loop_create_ex	madvise	x86_64 aarch64
+lio_loop_create_ex	mmap	x86_64 aarch64
+lio_loop_create_ex	munmap	x86_64 aarch64
+lio_loop_create_ex	write	x86_64 aarch64
 lio_loop_destroy	arch_prctl	x86_64
 lio_loop_destroy	close	x86_64 aarch64
 lio_loop_destroy	exit_group	x86_64 aarch64

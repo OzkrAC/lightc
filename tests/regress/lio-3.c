@@ -42,7 +42,7 @@ static int32_t live_tids[WORKERS];
 static int32_t live_count, good_joins, bad_joins;
 
 static int32_t run_threaded(void *loop) {
-    lio_loop_run_threaded(loop, WORKERS);
+    (void)lio_loop_run_threaded(loop, WORKERS);   /* the joins are what this checks */
     atomic_store(&returned, 1);
     return 0;
 }

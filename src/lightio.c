@@ -172,9 +172,9 @@ static void init_coroutine_for_slot(lio_loop *loop, int32_t slot) {
  * Public API: Event Loop
  * ======================================================================== */
 
-lio_loop *lio_loop_create(void) {
+lc_result_ptr lio_loop_create_ex(void) {
     lc_result_ptr loop_alloc = lc_heap_allocate(sizeof(lio_loop));
-    if (lc_ptr_is_err(loop_alloc)) return NULL;
+    if (lc_ptr_is_err(loop_alloc)) return lc_err_ptr(loop_alloc.error);
     lio_loop *loop = loop_alloc.value;
 
     lc_bytes_fill(loop, 0, sizeof(*loop));
@@ -182,7 +182,7 @@ lio_loop *lio_loop_create(void) {
     lc_result_ptr ring_alloc = lc_async_ring_create(LIO_RING_SIZE);
     if (lc_ptr_is_err(ring_alloc)) {
         lc_heap_free(loop);
-        return NULL;
+        return lc_err_ptr(ring_alloc.error);
     }
     loop->ring = ring_alloc.value;
 
@@ -199,7 +199,12 @@ lio_loop *lio_loop_create(void) {
     loop->server_fd     = -1;
     loop->accept_handler = NULL;
 
-    return loop;
+    return lc_ok_ptr(loop);
+}
+
+lio_loop *lio_loop_create(void) {
+    lc_result_ptr created = lio_loop_create_ex();
+    return lc_ptr_is_ok(created) ? created.value : NULL;
 }
 
 void lio_loop_destroy(lio_loop *loop) {
@@ -503,32 +508,34 @@ void lio_sleep(lio_stream *stream, int64_t milliseconds) {
 /* ========================================================================
  * Public API: Multi-threaded event loop
  *
- * Each worker thread creates its own lio_loop with its own io_uring ring.
- * All workers share the same server fd and call IORING_OP_ACCEPT on it.
- * The kernel distributes incoming connections across workers.
- * Zero coordination, zero locks, linear scaling.
+ * Each worker thread runs a lio_loop of its own, with its own io_uring ring.
+ * lio_loop_run_threaded creates those loops in the calling thread, before it
+ * starts the workers, so a worker that cannot get one is known before any
+ * thread runs, and the caller holds every worker's loop from before its
+ * start to after its join. All workers share the same server fd and call
+ * IORING_OP_ACCEPT on it. The kernel distributes incoming connections
+ * across workers.
  * ======================================================================== */
 
 #define LIO_MAX_WORKERS 16
 
 typedef struct {
-    int32_t     server_fd;
-    lio_handler handler;
-    uint32_t    worker_id;
+    lio_loop      *loop;        /* the worker's, which the caller created */
     _Atomic(bool) *stop_flag;
-    int32_t     error;   /* set by the worker: why it stopped, or 0 */
 } lio_worker_args;
+
+/* Free a worker's loop once its thread has been joined, or did not start.
+ * The server fd is the caller's, which stays open. */
+static void lio_worker_loop_free(lio_loop *loop) {
+    loop->server_fd = -1;
+    lc_async_ring_destroy(loop->ring);
+    loop->ring = NULL;
+    lc_heap_free(loop);
+}
 
 static int32_t lio_worker_thread(void *arg) {
     lio_worker_args *wargs = (lio_worker_args *)arg;
-
-    /* Each worker creates its own loop + io_uring ring */
-    lio_loop *loop = lio_loop_create();
-    if (!loop) return 1;
-
-    /* Share the server fd — don't create a new socket */
-    loop->server_fd = wargs->server_fd;
-    loop->accept_handler = wargs->handler;
+    lio_loop *loop = wargs->loop;
 
     /* Submit initial accept on the shared server fd */
     (void)submit_accept(loop);
@@ -564,10 +571,10 @@ static int32_t lio_worker_thread(void *arg) {
         if (atomic_load(wargs->stop_flag)) break;
 
         /* Flush + wait. As in lio_loop_run, an error but EINTR, EAGAIN or
-         * EBUSY stops this worker, with its errno kept. */
+         * EBUSY stops this worker, with its errno kept in its loop. */
         lc_result flushed = lc_async_flush_ex(loop->ring);
         if (!lio_can_retry(flushed.error)) {
-            wargs->error = flushed.error;
+            loop->error = flushed.error;
             break;
         }
         lc_async_result results[64];
@@ -599,20 +606,24 @@ static int32_t lio_worker_thread(void *arg) {
             }
         }
         if (!lio_can_retry(waited.error)) {
-            wargs->error = waited.error;
+            loop->error = waited.error;
             break;
         }
     }
 
-    /* Don't close server_fd — it's shared, the main thread owns it */
-    loop->server_fd = -1;
-    lc_async_ring_destroy(loop->ring);
-    loop->ring = NULL;
-    lc_heap_free(loop);
+    /* The loop is the caller's, which frees it after the join; the server
+     * fd is shared, and the caller owns it. */
     return 0;
 }
 
-void lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count) {
+lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count) {
+    /* Without a listener a worker would accept on fd -1 and re-arm the
+     * failed accept for ever, at full CPU; lio_loop_run returns at once. */
+    if (loop->server_fd < 0) {
+        loop->error = LC_ERR_BADF;
+        return lc_err(LC_ERR_BADF);
+    }
+
     if (thread_count == 0) thread_count = 4;  /* default */
     if (thread_count > LIO_MAX_WORKERS) thread_count = LIO_MAX_WORKERS;
 
@@ -622,22 +633,43 @@ void lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count) {
     lio_worker_args args[LIO_MAX_WORKERS];
     lc_thread threads[LIO_MAX_WORKERS];
 
-    /* Spawn worker threads (all share the same server fd) */
-    /* The workers that start are packed at the front: each goes into the
-     * next unused handle, so threads[0 .. created_count) are exactly the
-     * live ones, the ones joined below. A create that fails reuses its
-     * handle for the next try. */
+    /* Create each worker's loop here, then start its thread (all share the
+     * same server fd). A worker whose loop or thread cannot be made is left
+     * out, and the first errno kept. The workers that start are packed at
+     * the front: each goes into the next unused handle, so args and
+     * threads[0 .. created_count) are exactly the live ones, the ones joined
+     * below. A create that fails reuses its handle for the next try. */
     uint32_t created_count = 0;
+    int32_t first_error = 0;
     for (uint32_t i = 0; i < thread_count; i++) {
-        lio_worker_args *a = &args[created_count];
-        a->server_fd = loop->server_fd;
-        a->handler = loop->accept_handler;
-        a->worker_id = i;
-        a->stop_flag = &stop_flag;
-        a->error = 0;
-        if (lc_is_ok(lc_thread_create(&threads[created_count], lio_worker_thread, a))) {
-            created_count++;
+        lc_result_ptr created = lio_loop_create_ex();
+        if (lc_ptr_is_err(created)) {
+            if (first_error == 0) first_error = created.error;
+            continue;
         }
+        lio_loop *worker = created.value;
+        /* Share the server fd — don't create a new socket */
+        worker->server_fd      = loop->server_fd;
+        worker->server_port    = loop->server_port;
+        worker->accept_handler = loop->accept_handler;
+
+        lio_worker_args *a = &args[created_count];
+        a->loop = worker;
+        a->stop_flag = &stop_flag;
+        lc_result started = lc_thread_create(&threads[created_count], lio_worker_thread, a);
+        if (lc_is_err(started)) {
+            if (first_error == 0) first_error = started.error;
+            lio_worker_loop_free(worker);
+            continue;
+        }
+        created_count++;
+    }
+
+    /* No worker started: say why at once, instead of waiting for a stop
+     * with nothing serving. */
+    if (created_count == 0) {
+        loop->error = first_error;
+        return lc_err(first_error);
     }
 
     /* Main thread: wait. Workers run independently.
@@ -662,6 +694,8 @@ void lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count) {
     loop->error = 0;
     for (uint32_t i = 0; i < created_count; i++) {
         lc_thread_join(&threads[i]);
-        if (loop->error == 0) loop->error = args[i].error;
+        if (loop->error == 0) loop->error = args[i].loop->error;
+        lio_worker_loop_free(args[i].loop);
     }
+    return lc_ok(created_count);
 }

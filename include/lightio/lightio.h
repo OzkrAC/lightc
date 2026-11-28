@@ -33,6 +33,13 @@ typedef void (*lio_handler)(lio_stream *stream);
 /* Create an event loop with its own io_uring ring. */
 lio_loop *lio_loop_create(void);
 
+/* Create an event loop as lio_loop_create does, and say why one cannot be
+ * made, where lio_loop_create returns NULL. .error is LC_ERR_NOMEM, or the
+ * errno of io_uring_setup: LC_ERR_NOSYS or LC_ERR_PERM where io_uring is
+ * not available or not allowed, and LC_ERR_MFILE at the fd limit, as
+ * lc_async_ring_create gives them. */
+[[nodiscard]] lc_result_ptr lio_loop_create_ex(void);
+
 /* Destroy the loop and free what it holds. */
 void lio_loop_destroy(lio_loop *loop);
 
@@ -50,11 +57,20 @@ void lio_loop_stop(lio_loop *loop);
  * alone, and the call still returns only after lio_loop_stop. */
 int32_t lio_loop_error(const lio_loop *loop);
 
-/* Run with N worker threads. Each worker gets its own io_uring ring
- * and coroutine pool. The kernel distributes connections across workers.
- * Call lio_tcp_serve() first, then this instead of lio_loop_run().
- * thread_count=0 means auto-detect (one per CPU, capped at 16). */
-void lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
+/* Run the loop's listener on thread_count worker threads until lio_loop_stop,
+ * and return how many started. Each worker gets a loop, an io_uring ring and
+ * a coroutine pool of its own, and the kernel distributes connections across
+ * workers. Call lio_tcp_serve() first, then this instead of lio_loop_run().
+ * thread_count 0 means 4, and more than 16 means 16.
+ *
+ * It creates each worker's loop in the calling thread, then starts the
+ * worker's thread; a worker whose loop or thread cannot be made is left out.
+ * Once stopped, it returns the number of workers that started in .value.
+ * When none starts it returns at once, with the errno of the first that
+ * failed, such as LC_ERR_MFILE for a loop or LC_ERR_AGAIN for a thread, and
+ * with LC_ERR_BADF when the loop has no listener, as when lio_tcp_serve was
+ * not called or failed. lio_loop_error then gives that errno too. */
+[[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
 
 /* --- TCP Server --- */
 

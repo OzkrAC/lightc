@@ -10,6 +10,7 @@ Changes since 0.2.0-rc1.
 - `<lightc/signal.h>` now defines `LC_SIGHUP`, `LC_SIGILL`, `LC_SIGTRAP`, `LC_SIGFPE`, `LC_SIGUSR1`, `LC_SIGSYS` and `LC_SIGNAL_MAX`, and declares `lc_signal_set` and `lc_signal_info`: remove any copies you defined yourself.
 - `liblightc.a` now defines `sqrtf`, `floorf` and the other math names listed under Added, which GCC calls for a builtin it cannot inline. A program that defined one of them itself, to link such a builtin, can now fail with a multiple definition once it also uses another from the library: remove its own.
 - `<lightc/syscall.h>` now defines `EFD_SEMAPHORE`, `EFD_CLOEXEC`, `EFD_NONBLOCK`, `TFD_CLOEXEC`, `TFD_NONBLOCK`, `TFD_TIMER_ABSTIME`, `TFD_TIMER_CANCEL_ON_SET`, `SS_ONSTACK` and `SS_DISABLE`, the types `lc_timer_spec` and `lc_signal_stack`, and `SYS_eventfd2` (290 on x86_64, 19 on aarch64), `SYS_timerfd_create` (283, 85), `SYS_timerfd_settime` (286, 86), `SYS_tgkill` (234, 131) and `SYS_sigaltstack` (131, 132): remove any copies you defined yourself.
+- `lio_loop_run_threaded(loop, thread_count)` now returns a `[[nodiscard]] lc_result` instead of nothing, so a call that ignores it gets a `-Wunused-result` warning. Check it: `.value` is the number of workers that started. When none could start, or the loop has no listener, `.error` says why, and the call returns at once instead of waiting for `lio_loop_stop`. An object compiled against the old header, which ignores the result, still links and works, as it comes back in registers on both arches.
 
 ### Behaviour changes
 
@@ -18,13 +19,16 @@ Changes since 0.2.0-rc1.
 - `lc_heap_allocate`, and every function that allocates through it, can now make madvise, and write and exit_group when the heap finds its own state broken, as `lc_heap_free` already could: releasing the heap's lock applies the frees that other threads left while it was held, and such a free may return a page to its segment. A thread of `lc_thread_create` makes munmap and madvise as it exits. `api/syscalls.tsv` gives each function's calls, for a seccomp filter built from it.
 - **Signal numbers are checked.** `lc_signal_block`, `lc_signal_unblock`, `lc_signal_handle`, `lc_signal_ignore` and `lc_signal_reset` return `LC_ERR_INVAL` for a number outside 1 to 64, and make no system call for it. The first two used to block or unblock another signal (see Fixed). The other three got the same error from the kernel, after making the call.
 - **`lightc.pc` gives `-fno-math-errno`**, so every program built with its Cflags, lightbox among them, compiles its math builtins without errno: `__builtin_sqrtf` and `__builtin_sqrt` become one instruction (`sqrtss`, `fsqrt`) with no call for a negative argument, and `__builtin_lrintf` is inlined. lightc has no errno, so nothing read it. Put `-fmath-errno` after the Cflags to get the old code.
+- **`lio_loop_run_threaded` fails at once instead of serving nothing.** It now creates each worker's loop in the calling thread, with the new `lio_loop_create_ex`, before it starts the worker, and leaves out a worker whose loop or thread cannot be made. When no worker starts, it returns at once with the errno of the first that failed, such as `LC_ERR_MFILE` or `LC_ERR_AGAIN`. On a loop with no listener it returns `LC_ERR_BADF` and starts no worker. `lio_loop_error` gives the same errno. A `thread_count` of 0 means 4, as the code always did; the header no longer says one per CPU.
 
 ### Fixed
 
 | Id | Severity | What users see |
 | --- | --- | --- |
 | HEAP-thread-exit-leak | high | Every thread that allocated left its heap state behind when it exited: its local, one emptied page per size class it had used, and every page that still held a block, such as one holding a result the joiner frees afterwards; a block another thread freed into such a page was never reused. 10,000 create/join cycles of such a thread grew VmRSS from 512 kB to 422 MiB and the mappings from 10 to 1113; they now stay within 8 kB and 0. |
+| lio-4 | medium | `lio_loop_run_threaded` hid the workers that failed to start: a worker whose ring could not be made, as at the fd limit, returned unseen, and one whose thread could not be made was passed over. With none left it returned nothing and waited for `lio_loop_stop`, while the listener's backlog took connections that nothing accepted. With `RLIMIT_NOFILE` at 5, or with every clone failing, it now returns `LC_ERR_MFILE` or `LC_ERR_AGAIN` in under 2 ms, within one CPU tick. |
 | RT-signal-block-range | low | `lc_signal_block` and `lc_signal_unblock` took any number: 65 and 129 blocked or unblocked SIGHUP, 0 signal 64 and -1 signal 63, and each returned success, while the ubsan build trapped. They now return `LC_ERR_INVAL` and leave the thread's mask as it was. |
+| v-lio-noserver-spin | low | `lio_loop_run_threaded` on a loop with no listener, as after a failed `lio_tcp_serve`, ran every worker at full CPU, about 100 ticks a second each, until `lio_loop_stop`, serving nothing. It now returns `LC_ERR_BADF` at once. |
 
 ### Added
 
@@ -51,10 +55,12 @@ Changes since 0.2.0-rc1.
 - In `<lightc/syscall.h>`: `lc_kernel_create_event_fd`, `lc_kernel_create_timer_fd`, `lc_kernel_set_timer_fd`, `lc_kernel_send_thread_signal` (tgkill) and `lc_kernel_set_signal_stack` (sigaltstack). All but `lc_kernel_send_thread_signal` are `[[nodiscard]]`.
 - The File descriptors and EINTR sections of `docs/contracts.html` cover the three new fds.
 - `<lightc/math.h>` gains `lc_expf`, `lc_exp2f`, `lc_logf` and `lc_log2f`: e and 2 to the power `x`, and the natural and base-2 logarithms. Each is correctly rounded for every float, with C23 Annex F's special values and the same bits on x86_64 and aarch64. None sets errno or reads an FP flag. They are functions of `liblightc.a`, not inline, so no compiler flag, `-ffast-math` included, changes their results, and a call on constants is not folded. `liblightc.a` also defines `expf`, `exp2f`, `logf` and `log2f`, the same functions under the names GCC and clang call for `__builtin_expf` and the like; no lightc header declares them.
+- `lio_loop_create_ex()` in `<lightio/lightio.h>`, `[[nodiscard]]`, creates a loop as `lio_loop_create` does. It returns an `lc_result_ptr` whose `.error` says why one cannot be made, where `lio_loop_create` returns `NULL`: `LC_ERR_NOMEM`, or the errno of `io_uring_setup`, such as `LC_ERR_NOSYS`, `LC_ERR_PERM` or `LC_ERR_MFILE`.
+- The Async I/O section of `docs/contracts.html` says what `lio_loop_run_threaded` reports, with its regress programs.
 
 ### Build and CI
 
-- `ninja test` runs 483 tests in 32 suites.
+- `ninja test` runs 485 tests in 32 suites.
 - `tests/test.h` gains float assertions, for the math functions and for programs that test numeric kernels: `TEST_ASSERT_EXACT(a, b)` compares bit for bit, with any NaN equal to any NaN; `TEST_ASSERT_ULP(a, b, n)` compares by ulp distance, with +0 and -0 as one value and an infinity matching only itself; and `TEST_ASSERT_NEAR(a, b, abs, rel)` holds within max(abs, rel × max(|a|, |b|)). Their `_ARRAY` forms give how many elements failed, the first, and the worst over the whole array. Each takes two floats or two doubles, has a `TEST_REQUIRE_*` twin, and on failure prints both values as 9-digit decimals and in hex bits, with the distance or the error and the bound. `test_harness` checks each passing and failing, the ulp distance across zero and between subnormals, and the worst element of the array forms.
 - The new `test_math` checks each classification macro of `<lightc/math.h>`, and the function it calls for each type, on the special values of float and double, and checks the bits of each constant. `test_math_fast` is the same suite compiled with `-O3 -ffast-math`, without the tests that do arithmetic on a NaN, an infinity or a signed zero.
 - `test_io` checks the type and size that `lc_file_stat_at` gives for a FIFO, an AF_UNIX socket bound to a path, a `/proc` file, a sysfs attribute and a file of mode 0200, the `/proc` and sysfs ones against fstat, and that the reserved bytes of `lc_file_info` stay 0. `test_index` covers the three new functions.
@@ -80,6 +86,13 @@ Changes since 0.2.0-rc1.
 - `tests/math_cases.h` and `build/math-sweep` pass a zero result only when it has the expected sign, whatever the ulp bound, as C23 Annex F gives the sign of every zero result. -0 never passes for +0, and a zero passes a nonzero value only within the bound and of its own sign: an expected -0 passes -2^-149 under a bound of 1, but not +2^-149. Two nonzero values are judged by the steps between them, across zero too.
 - `build/math-sweep` checks the four functions over all 2^32 floats, within 1 ulp of glibc 2.41, whose float functions are not correctly rounded. lightc's results differ from glibc's on 170,648 inputs of `expf`, 168,362 of `exp2f`, 416,908 of `logf` and 313,550 of `log2f`, by 1 ulp each time.
 - The sweep's new `-r` counts results that are not correctly rounded, by the host's `long double` function, and finds none for these four. The new `-h COUNT` lists the inputs hardest to round. `-c` writes the correctly rounded result for a function that has a reference, and names its functions in the file's first lines. A function with a bound above 0 also reports how many of its results differ from the oracle's.
+- `test_lightio` checks that `lio_loop_create_ex` gives `LC_ERR_MFILE` at the fd limit, as `lc_async_ring_create` does, where `lio_loop_create` gives `NULL`. It also checks that `lio_loop_run_threaded` returns the number of workers that started (3 for 3, 4 for 0) after echoing through them. Under qemu-user both skip, as `ci/qemu-skips.txt` pins.
+- `lightio_test`'s threaded check also checks that all 4 workers started. When the call returns at once it now fails instead of hanging.
+- `lightio_echo` and `lightio_http` print why the loop could not be made.
+- The new gating regress programs `lio-4` and `v-lio-noserver-spin` run `lio_loop_run_threaded` in a child. Each case must fail within 100 ms using under 5 CPU ticks, measured from the child's rusage.
+  - `lio-4` sets `RLIMIT_NOFILE` to the lowest free fd. In the faultinject mode only, it also arms a fault rule that fails every `SYS_clone`, and one that fails only the second, so 3 of 4 workers start.
+  - `v-lio-noserver-spin` uses a loop never given a listener, and one whose `lio_tcp_serve` failed with `EADDRINUSE`.
+  - Under qemu-user both skip every test: the qemu job names them in `LIGHTC_TEST_ALLOW_SKIP`, and `ci/qemu-skips.txt` counts their 1 and 2 skips.
 
 ## 0.2.0-rc1
 

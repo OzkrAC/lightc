@@ -151,6 +151,15 @@ void      lio_loop_destroy(lio_loop *loop);
 Create a loop (with its own ring and scheduler), or tear one down. Returns `NULL` on failure.
 :::
 
+:::member{#lio_loop_create_ex}
+```c
+[[nodiscard]] lc_result_ptr lio_loop_create_ex(void);
+```
+Create a loop as `lio_loop_create` does, and say why one cannot be made.
+
+**Returns** — `lc_result_ptr`: the loop. Where `lio_loop_create` gives `NULL`, `error` says why: `LC_ERR_NOMEM`, or the errno of `io_uring_setup`, as `lc_async_ring_create` gives it, such as `LC_ERR_NOSYS` or `LC_ERR_PERM` where io_uring is not available or not allowed, and `LC_ERR_MFILE` at the fd limit.
+:::
+
 :::member{#lio_tcp_serve}
 ```c
 [[nodiscard]] lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler);
@@ -160,12 +169,16 @@ Listen on `port` and run `handler` in a fresh coroutine for each accepted connec
 
 :::member{#lio_loop_run}
 ```c
-void    lio_loop_run(lio_loop *loop);
-void    lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
-void    lio_loop_stop(lio_loop *loop);
-int32_t lio_loop_error(const lio_loop *loop);
+void          lio_loop_run(lio_loop *loop);
+[[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
+void          lio_loop_stop(lio_loop *loop);
+int32_t       lio_loop_error(const lio_loop *loop);
 ```
-`lio_loop_run` drives the loop until `lio_loop_stop` is called, or until `io_uring_enter` fails with an error it cannot wait out, such as `EBADF`: `EINTR`, `EAGAIN` and `EBUSY` it waits out. `lio_loop_error` then gives that errno, and 0 after a stop. A worker of `lio_loop_run_threaded` stops alone on one, and `lio_loop_error` gives the first worker's errno once the call returns. `lio_loop_run_threaded` runs `thread_count` worker threads, each with its own loop and ring accepting on the shared socket — the kernel spreads connections across them, so it scales near-linearly with no shared state.
+`lio_loop_run` drives the loop until `lio_loop_stop` is called, or until `io_uring_enter` fails with an error it cannot wait out, such as `EBADF`: `EINTR`, `EAGAIN` and `EBUSY` it waits out. `lio_loop_error` then gives that errno, and 0 after a stop. A worker of `lio_loop_run_threaded` stops alone on one, and `lio_loop_error` gives the first worker's errno once the call returns.
+
+`lio_loop_run_threaded` runs `thread_count` worker threads, 4 for 0 and at most 16, each with its own loop, ring and coroutines, accepting on the loop's listening socket, which they share: the kernel spreads connections across them. It creates each worker's loop in the calling thread, then starts the worker's thread, and leaves out a worker whose loop or thread cannot be made.
+
+**Returns** — `lio_loop_run_threaded`: once stopped, `value` is the number of workers that started. When none starts it returns at once, with the errno of the first that failed, such as `LC_ERR_MFILE` for a loop at the fd limit or `LC_ERR_AGAIN` for a thread, and with `LC_ERR_BADF` when the loop has no listener, as when `lio_tcp_serve` was not called or failed. `lio_loop_error` then gives the same errno.
 :::
 
 :::member{#lio_read}

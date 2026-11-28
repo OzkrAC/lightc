@@ -280,6 +280,7 @@ T lc_writer_put_unsigned
 T ldexpf
 T lio_close
 T lio_loop_create
+T lio_loop_create_ex
 T lio_loop_destroy
 T lio_loop_error
 T lio_loop_run

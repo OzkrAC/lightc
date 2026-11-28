@@ -285,6 +285,117 @@ static void test_lightio_handler_stack_overflow_faults(void) {
     TEST_ASSERT_EQ(status & 0x7f, LC_SIGSEGV);
 }
 
+/* ===== lio_loop_create_ex =====
+ *
+ * It gives the errno that lio_loop_create drops. A child sets RLIMIT_NOFILE
+ * to its lowest free fd, so a ring can get no fd: lc_async_ring_create
+ * fails with EMFILE, and lio_loop_create_ex must give the same, where
+ * lio_loop_create gives NULL.
+ */
+
+#define RLIMIT_NOFILE 7
+
+static int32_t create_ex_at_the_fd_limit(void) {
+    lc_sysret probe = lc_kernel_open_file("/dev/null", O_RDONLY, 0);
+    if (probe < 0) return 10;
+    lc_kernel_close_file((int32_t)probe);
+    uint64_t limit[2] = { (uint64_t)probe, (uint64_t)probe };   /* struct rlimit */
+    if (lc_syscall4(SYS_prlimit64, 0, RLIMIT_NOFILE, (int64_t)limit, 0) < 0) return 11;
+    lc_result_ptr ring = lc_async_ring_create(4);
+    if (ring.error != LC_ERR_MFILE) return 12;
+    lc_result_ptr loop = lio_loop_create_ex();
+    if (loop.error != LC_ERR_MFILE || loop.value != NULL) return 13;
+    if (lio_loop_create() != NULL) return 14;
+    return 0;
+}
+
+static void test_lightio_loop_create_ex(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+
+    lc_result_ptr created = lio_loop_create_ex();
+    TEST_REQUIRE_PTR_OK(created);
+    TEST_REQUIRE_NOT_NULL(created.value);
+    TEST_ASSERT_EQ(lio_loop_error(created.value), 0);
+    lio_loop_destroy(created.value);
+
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(create_ex_at_the_fd_limit());
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status & 0x7f, 0);
+    TEST_ASSERT_EQ((status >> 8) & 0xff, 0);   /* 12 to 14 name the check that failed */
+}
+
+/* ===== lio_loop_run_threaded counts its workers =====
+ *
+ * Once stopped, it returns the number of workers that started: as many as
+ * asked for, and 4 for 0. It echoes through them first. It returns at once
+ * only when none started, which tests/regress/lio-4 and
+ * v-lio-noserver-spin check. A stop that comes before it has started its
+ * workers is lost, so the test stops it until it returns.
+ */
+
+typedef struct {
+    lio_loop        *loop;
+    uint32_t         workers;    /* what it is asked for */
+    lc_result        result;
+    _Atomic(int32_t) returned;
+} threaded_run;
+
+static int32_t threaded_server_thread(void *arg) {
+    threaded_run *run = (threaded_run *)arg;
+    run->result = lio_loop_run_threaded(run->loop, run->workers);
+    atomic_store(&run->returned, 1);
+    return 0;
+}
+
+static void check_threaded_count(uint16_t port, uint32_t workers, int64_t started) {
+    lio_loop *loop = lio_loop_create();
+    TEST_REQUIRE_NOT_NULL(loop);
+    lc_result served = lio_tcp_serve(loop, port, echo_handler);
+    TEST_ASSERT_OK(served);
+    if (lc_is_err(served)) { lio_loop_destroy(loop); return; }
+
+    /* Static, as a server that never returns goes on to write it. */
+    static threaded_run run;
+    run.loop = loop;
+    run.workers = workers;
+    run.result = lc_ok(0);
+    atomic_store(&run.returned, 0);
+    lc_thread server;
+    lc_result made = lc_thread_create(&server, threaded_server_thread, &run);
+    TEST_ASSERT_OK(made);
+    if (lc_is_err(made)) { lio_loop_destroy(loop); return; }
+    lc_time_sleep_milliseconds(50);
+
+    /* Nothing would serve the echo had it returned already. */
+    bool running = !atomic_load(&run.returned);
+    TEST_ASSERT(running);
+    if (running) {
+        const char msg[] = "threaded";
+        TEST_ASSERT(echo_once(port, msg, sizeof(msg) - 1));
+    }
+
+    for (int i = 0; i < 50 && !atomic_load(&run.returned); i++) {
+        lio_loop_stop(loop);
+        lc_time_sleep_milliseconds(100);
+    }
+    TEST_REQUIRE(atomic_load(&run.returned));   /* else the join would wait for ever */
+    lc_thread_join(&server);
+
+    TEST_ASSERT_OK(run.result);
+    TEST_ASSERT_EQ(run.result.value, started);
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
+    lio_loop_destroy(loop);
+}
+
+static void test_lightio_threaded_counts_its_workers(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    check_threaded_count(19920, 3, 3);
+    check_threaded_count(19921, 0, 4);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -300,6 +411,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_concurrent_clients);
     TEST_RUN(test_lightio_handler_stack_alignment);
     TEST_RUN(test_lightio_handler_stack_overflow_faults);
+    TEST_RUN(test_lightio_loop_create_ex);
+    TEST_RUN(test_lightio_threaded_counts_its_workers);
 
     return test_main();
 }

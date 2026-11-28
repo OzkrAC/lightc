@@ -187,14 +187,19 @@ static bool test_concurrent(void) {
  * Test: multi-threaded server (4 worker threads)
  * ======================================================================== */
 
+#define MT_WORKERS 4
+
 typedef struct {
     lio_loop *loop;
     uint16_t port;
+    lc_result result;            /* what lio_loop_run_threaded returned */
+    _Atomic(int32_t) returned;   /* 1 once it has */
 } threaded_server_args;
 
 static int32_t threaded_server_thread(void *arg) {
     threaded_server_args *a = (threaded_server_args *)arg;
-    lio_loop_run_threaded(a->loop, 4);
+    a->result = lio_loop_run_threaded(a->loop, MT_WORKERS);
+    atomic_store(&a->returned, 1);
     return 0;
 }
 
@@ -244,6 +249,15 @@ static bool test_threaded(void) {
 
     lc_time_sleep_milliseconds(100);
 
+    /* It returns at once only when no worker started: then nothing would
+     * accept the clients below, which would wait for ever. */
+    if (atomic_load(&sargs.returned)) {
+        lc_print_line(STDERR, S("  FAIL: lio_loop_run_threaded started no worker"));
+        lc_thread_join(&server);
+        lio_loop_destroy(loop);
+        return false;
+    }
+
     /* Launch 8 concurrent client threads */
     #define MT_CLIENTS 8
     lc_thread clients[MT_CLIENTS];
@@ -259,14 +273,18 @@ static bool test_threaded(void) {
 
     bool ok = (atomic_load(&mt_clients_passed) == MT_CLIENTS);
 
-    /* Stop server */
-    lio_loop_stop(loop);
-    lc_time_sleep_milliseconds(200);
+    /* Stop server. lio_loop_run_threaded sets running once it has started
+     * its workers, so a stop before that is lost: stop until it returns. */
+    for (int i = 0; i < 50 && !atomic_load(&sargs.returned); i++) {
+        lio_loop_stop(loop);
+        lc_time_sleep_milliseconds(100);
+    }
 
     lc_thread_join(&server);
     lio_loop_destroy(loop);
 
-    return ok;
+    /* Every worker started, and the call says so. */
+    return ok && lc_is_ok(sargs.result) && sargs.result.value == MT_WORKERS;
 }
 
 /* ========================================================================

@@ -40,11 +40,19 @@ int main(int argc, char **argv, char **envp) {
 
     uint16_t port = 9000;
 
-    lio_loop *loop = lio_loop_create();
-    if (!loop) {
-        lc_print_line(STDERR, S("failed to create event loop"));
+    /* lio_loop_create_ex says why there is no loop: ENOSYS or EPERM where
+     * io_uring is not available or not allowed, EMFILE at the fd limit. */
+    lc_result_ptr created = lio_loop_create_ex();
+    if (lc_ptr_is_err(created)) {
+        char why[64];
+        lc_format f = lc_format_start(why, sizeof(why));
+        lc_format_add_text(&f, "failed to create event loop: ");
+        lc_format_add_text(&f, lc_error_name(created.error));
+        lc_format_finish(&f);
+        lc_print_line(STDERR, why, lc_format_length(&f));
         return 1;
     }
+    lio_loop *loop = created.value;
 
     if (lc_is_err(lio_tcp_serve(loop, port, handle_echo))) {
         lc_print_line(STDERR, S("failed to start server"));
