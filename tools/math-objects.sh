@@ -27,7 +27,8 @@
 #       the ABI tag only liblightc.a defines. Fails when OUT still refers
 #       to a symbol that is not a lightc_ one, which the sweep would take
 #       from the host's libc or libm: the oracle would then be compared
-#       with itself.
+#       with itself. An lc_ one passes: the math objects define it, as
+#       src/math_exp.c defines lc_expf, and no libc or libm does.
 #
 # READELF and OBJCOPY name the tools (default readelf and objcopy); readelf
 # reads the objects of either arch.
@@ -92,7 +93,7 @@ case $command in
     rename)
         [ $# -eq 3 ] || fail "usage: math-objects.sh rename MAP IN OUT"
         "$OBJCOPY" --redefine-syms="$1" -R .lightc_abi --strip-unneeded "$2" "$3"
-        others=$("$READELF" -sW "$3" | awk '$7 == "UND" && $8 != "" && $8 !~ /^lightc_/ { print $8 }')
+        others=$("$READELF" -sW "$3" | awk '$7 == "UND" && $8 != "" && $8 !~ /^(lightc|lc)_/ { print $8 }')
         if [ -n "$others" ]; then
             rm -f "$3"
             fail "$2 refers to what lightc does not define, which the sweep would take from the host:" $others

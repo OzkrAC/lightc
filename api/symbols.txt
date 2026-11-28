@@ -2,6 +2,8 @@ T _start
 T ceil
 T ceilf
 T copysignf
+T exp2f
+T expf
 T fabsf
 T floor
 T floorf
@@ -59,6 +61,8 @@ T lc_event_fd_create
 T lc_event_fd_read
 T lc_event_fd_write
 T lc_exit
+T lc_exp2f
+T lc_expf
 T lc_file_get_size
 T lc_file_read_all
 T lc_file_stat
@@ -124,6 +128,7 @@ T lc_list_push_back
 T lc_list_push_front
 T lc_list_remove
 T lc_log
+T lc_log2f
 T lc_log_begin
 T lc_log_commit
 T lc_log_is_enabled
@@ -131,6 +136,7 @@ T lc_log_set_format
 T lc_log_set_level
 T lc_log_set_output
 T lc_log_string
+T lc_logf
 T lc_mutex_lock
 T lc_mutex_try_lock
 T lc_mutex_unlock
@@ -284,6 +290,8 @@ T lio_sleep
 T lio_stream_fd
 T lio_tcp_serve
 T lio_write
+T log2f
+T logf
 T lrintf
 T memchr
 T memcmp

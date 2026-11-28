@@ -498,10 +498,11 @@ build \$builddir/probe.o: cc src/probe.c
 build \$builddir/fault.o: cc src/fault.c
 build \$builddir/math_exact.o: cc src/math_exact.c
 build \$builddir/event.o: cc src/event.c
+build \$builddir/math_exp.o: cc src/math_exp.c
 
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/math_exact.o \$builddir/event.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o
 
 # --- Math objects ---
 
@@ -517,7 +518,7 @@ rule math_calls
   command = READELF=\$readelf sh tools/math-objects.sh calls \$out \$in
   description = CHECK \$in
 
-build \$builddir/math.calls: math_calls \$builddir/math_exact.o | tools/math-objects.sh
+build \$builddir/math.calls: math_calls \$builddir/math_exact.o \$builddir/math_exp.o | tools/math-objects.sh
 
 # --- Examples ---
 
@@ -752,6 +753,10 @@ build \$builddir/test_math_fast: link \$builddir/test_math_fast.o \$builddir/lib
 # and the standard name, on the hard cases of tests/data/math_exact_cases.h.
 build \$builddir/test_math_exact.o: cc_test tests/test_math_exact.c
 build \$builddir/test_math_exact: link \$builddir/test_math_exact.o \$builddir/liblightc.a | \$ldscript
+# test_math_exp checks both forms of expf, exp2f, logf and log2f, the lc_
+# one and the standard name, on the hard cases of tests/data/math_exp_cases.h.
+build \$builddir/test_math_exp.o: cc_test tests/test_math_exp.c
+build \$builddir/test_math_exp: link \$builddir/test_math_exp.o \$builddir/liblightc.a | \$ldscript
 # test_math_builtins calls each math builtin that GCC may turn into a call,
 # so it links only if liblightc.a defines each name it calls. It is built
 # at -O0 and -O2, each with -fno-math-errno, which every compile takes and
@@ -771,7 +776,7 @@ build \$builddir/test_math_builtins_o2_errno: link \$builddir/test_math_builtins
 build \$builddir/test_fd.o: cc_test tests/test_fd.c
 build \$builddir/test_fd: link \$builddir/test_fd.o \$builddir/liblightc.a | \$ldscript
 ${FAULT_SUITE_EDGES}
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_math_exact \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd${FAULT_SUITES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -782,7 +787,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_math_exact \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 
@@ -917,13 +922,14 @@ rule sweep_link
   command = \$cc -no-pie -pthread \$in -lm -o \$out
   description = LINK \$out (hosted)
 
-build \$builddir/sweep/names.map: math_names \$builddir/math_exact.o | tools/math-objects.sh
+build \$builddir/sweep/names.map: math_names \$builddir/math_exact.o \$builddir/math_exp.o | tools/math-objects.sh
 build \$builddir/sweep/math_exact.o: math_rename \$builddir/math_exact.o | \$builddir/sweep/names.map tools/math-objects.sh
+build \$builddir/sweep/math_exp.o: math_rename \$builddir/math_exp.o | \$builddir/sweep/names.map tools/math-objects.sh
 build \$builddir/sweep/lc.o: cc tools/math-sweep.c
   cflags = \$cflags -DMATH_SWEEP_LC
 build \$builddir/sweep/lc.renamed.o: math_rename \$builddir/sweep/lc.o | \$builddir/sweep/names.map tools/math-objects.sh
 build \$builddir/sweep/main.o: sweep_cc tools/math-sweep.c
-build \$builddir/math-sweep: sweep_link \$builddir/sweep/main.o \$builddir/sweep/lc.renamed.o \$builddir/sweep/math_exact.o
+build \$builddir/math-sweep: sweep_link \$builddir/sweep/main.o \$builddir/sweep/lc.renamed.o \$builddir/sweep/math_exact.o \$builddir/sweep/math_exp.o
 build math-sweep: phony \$builddir/math-sweep
 
 # --- Targets ---

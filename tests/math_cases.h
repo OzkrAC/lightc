@@ -24,12 +24,18 @@
  *
  * A case passes when the result is at most ULPS ulps from the expected
  * one, by the distance of tests/test.h's TEST_ASSERT_ULP: so with the same
- * bits for 0. An expected NaN is matched by any quiet NaN, but under the
- * rule NAN_BITS, which only its own bits match. The other rules, MIN, MAX
- * and SATURATE, are the sweep's: the case file already holds lightc's
- * result where they stand for the oracle's. A failure prints the form, the
- * arguments' bits, the result and the expected one, the first few of each
- * test.
+ * bits for 0. Unlike TEST_ASSERT_ULP, which takes +0 and -0 for one
+ * value, a zero passes only for a value of its own sign, as C23 Annex F
+ * gives the sign of a zero result: never for the other zero, whatever
+ * ULPS, and for a nonzero value only within ULPS and of the zero's sign.
+ * So an expected -0 passes -2^-149 for ULPS 1, but not +0 or +2^-149 for
+ * any ULPS. Two nonzero values are as far apart as the steps between
+ * them, across zero too. An expected NaN is matched by any quiet NaN, but
+ * under the rule NAN_BITS, which only its own bits match. The other rules,
+ * MIN, MAX and SATURATE, are the sweep's: the case file already holds
+ * lightc's result where they stand for the oracle's. A failure prints the
+ * form, the arguments' bits, the result and the expected one, the first
+ * few of each test.
  *
  * KIND is the signature: F_F float (float), D_D double (double), L_F long
  * (float), F_FE float (float, int *), F_FI float (float, int), F_FF float
@@ -203,8 +209,11 @@ static inline bool math_float_passes(int ulps, int rule, uint32_t got, uint32_t 
     if (ag > 0x7f800000u || aw > 0x7f800000u) return ag > 0x7f800000u && aw > 0x7f800000u && (got & 0x00400000u);
     if (got == want) return true;
     if (ag == 0x7f800000u || aw == 0x7f800000u) return false;
+    if ((ag == 0 || aw == 0) && (got >> 31) != (want >> 31)) return false;   /* a zero of the other sign */
+    /* Two different values here are at least 1 apart, so ULPS 0 asks for
+     * the same bits. */
     uint64_t distance = (got >> 31) != (want >> 31) ? (uint64_t)ag + aw : ag > aw ? ag - aw : aw - ag;
-    return ulps > 0 && distance <= (uint64_t)ulps;    /* ±0 are 0 apart, but not the same bits */
+    return distance <= (uint64_t)ulps;
 }
 
 static inline bool math_double_passes(int ulps, int rule, uint64_t got, uint64_t want) {
@@ -214,8 +223,9 @@ static inline bool math_double_passes(int ulps, int rule, uint64_t got, uint64_t
         return ag > 0x7ff0000000000000u && aw > 0x7ff0000000000000u && (got & 0x0008000000000000u);
     if (got == want) return true;
     if (ag == 0x7ff0000000000000u || aw == 0x7ff0000000000000u) return false;
+    if ((ag == 0 || aw == 0) && (got >> 63) != (want >> 63)) return false;   /* a zero of the other sign */
     uint64_t distance = (got >> 63) != (want >> 63) ? ag + aw : ag > aw ? ag - aw : aw - ag;
-    return ulps > 0 && distance <= (uint64_t)ulps;
+    return distance <= (uint64_t)ulps;
 }
 
 /* At most this many failed cases are printed for each test. */

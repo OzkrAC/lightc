@@ -15,7 +15,7 @@
  * Each argument is read through a volatile, so that GCC cannot fold a
  * call; each result is a value that every implementation gives, so a
  * name that linked to the wrong function fails too. <lightc/math.h>'s
- * lc_ functions are tested in test_math_exact.
+ * lc_ functions are tested in test_math_exact and test_math_exp.
  */
 
 #include "test.h"
@@ -27,6 +27,7 @@ static volatile float  f_negative_zero = -0.0f;
 static volatile double d_quarter = 2.25, d_pos = 2.5, d_neg = -2.5, d_half = 0.5, d_two = 2.0;
 static volatile double d_minus_one = -1.0;
 static volatile int    i_three = 3, i_minus_one = -1;
+static volatile float  f_one = 1.0f, f_three = 3.0f;
 
 static void test_sqrt(void) {
     TEST_ASSERT_EXACT(__builtin_sqrtf(f_four), 2.0f);
@@ -78,6 +79,17 @@ static void test_sign_and_scale(void) {
     TEST_ASSERT_EXACT(__builtin_scalbnf(f_pos, i_minus_one), 1.25f);
 }
 
+/* GCC has no instruction for these on either arch, so each is always a
+ * call, to the lc_ function under its standard name. Each result is the
+ * correctly rounded one, and no two of the four give the same for these
+ * inputs: e, 8, ln 4 and 2. */
+static void test_exp_log(void) {
+    TEST_ASSERT_EXACT(__builtin_expf(f_one), 0x1.5bf0a8p+1f);
+    TEST_ASSERT_EXACT(__builtin_exp2f(f_three), 8.0f);
+    TEST_ASSERT_EXACT(__builtin_logf(f_four), 0x1.62e43p+0f);
+    TEST_ASSERT_EXACT(__builtin_log2f(f_four), 2.0f);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -87,5 +99,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_fma);
     TEST_RUN(test_min_max);
     TEST_RUN(test_sign_and_scale);
+    TEST_RUN(test_exp_log);
     return test_main();
 }

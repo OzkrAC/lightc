@@ -39,8 +39,13 @@
  * and ULPS, the most ulps lightc may be from the oracle, is 0 for the
  * exact functions, which then must give the oracle's bits. The ulp distance
  * is test.h's: the steps between two finite values of a type, +0 and -0
- * being one; an infinity matches only itself. frexpf's exponent must be
- * the oracle's too.
+ * being one; an infinity matches only itself. A zero matches only a value
+ * of its own sign: never the other zero, whatever the bound, and a nonzero
+ * value only within the bound and of the zero's sign. So the oracle's -0
+ * passes a result of -2^-149 under a bound of 1, but not +0 or +2^-149
+ * under any bound, and an oracle's 2^-149 passes +0 but not -0. Two nonzero
+ * values are as far apart as the steps between them, across zero too:
+ * 2^-149 and -2^-149 are 2. frexpf's exponent must be the oracle's too.
  *
  * Each line reports, for a function, the inputs checked, the mismatches of
  * each form, how many lightc's rule decided, the largest ulp distance, a
@@ -52,27 +57,43 @@
  * function had a mismatch.
  *
  * Usage:
- *   build/math-sweep [-t THREADS] [-n LOG2] [-e LOG2] [-s SEED] [NAME...]
+ *   build/math-sweep [-t THREADS] [-n LOG2] [-e LOG2] [-s SEED] [-r] [-h COUNT]
+ *                    [NAME...]
  *       Sweep each NAME, or every function. THREADS defaults to the online
  *       CPUs. Random samples are 2^32 of fmaf and 2^30 of each double
  *       function, or 2^LOG2 of each with -n, drawn from SEED (default 1).
  *       -e takes 2^LOG2 first arguments, spread over all the floats,
- *       instead of every one (default 32), for a quick run.
+ *       instead of every one (default 32), for a quick run. For a function
+ *       with a reference (EXTRAS below), -r also counts the results of
+ *       each form, and the oracle's, that are not the correctly rounded
+ *       one, and -h prints the COUNT inputs, up to 64, whose exact results
+ *       lie nearest a halfway point between two floats: the hardest to
+ *       round, as a list for its EXTRAS line. A function with a bound
+ *       above 0 also reports how many of its results are not the oracle's.
  *   build/math-sweep -l
  *       List the functions, their kinds and their rules.
  *   build/math-sweep -c [NAME...] > FILE
  *       Print the hard cases of each NAME, or of every function, as a
- *       header of lines that tests/test_math_exact.c includes: the inputs
- *       of each kind's list below, each with the oracle's result, or
- *       lightc's rule where that stands for it, and NaNs written as the
- *       default quiet NaN but for NAN_BITS. tests/data/math_exact_cases.h
- *       is the output of "build/math-sweep -c" on x86_64.
+ *       header of lines that a suite includes through tests/math_cases.h:
+ *       the inputs of each kind's list below, and of the function's own
+ *       list in EXTRAS, each with the oracle's result, or lightc's rule
+ *       where that stands for it, or for a function with a reference the
+ *       correctly rounded result by the reference; NaNs are written as
+ *       the default quiet NaN but for NAN_BITS. Each file of tests/data/
+ *       is the output of "build/math-sweep -c" with the names of its
+ *       suite's MATH_FUNCTIONS, in that order, on x86_64, and its first
+ *       lines name them: tests/data/math_exact_cases.h for
+ *       tests/test_math_exact.c and tests/data/math_exp_cases.h for
+ *       tests/test_math_exp.c.
  *
  * A new function, of a kind below, takes a line in SWEEP_FUNCTIONS: its
  * standard name, which must be both libm's and the one lightc defines, its
  * bound and its rule. Its lc_ form must be lc_NAME, and its object one
  * that configure's sweep edges rename. A new kind takes a wrapper, a
- * declaration, a sweep and a case printer below.
+ * declaration, a sweep and a case printer below. A function of one float
+ * may also take a line in EXTRAS: a reference, from which -r and -h tell
+ * how its results round, and inputs of its own for -c, such as its
+ * overflow and underflow thresholds.
  */
 
 /* --- The functions: X(KIND, NAME, ULPS, RULE) ---
@@ -110,7 +131,11 @@
     X(D_D,   nearbyint,  0, NAN_QUIET)      \
     X(D_DD,  fmin,       0, MIN)            \
     X(D_DD,  fmax,       0, MAX)            \
-    X(D_DDD, fma,        0, NAN_QUIET)
+    X(D_DDD, fma,        0, NAN_QUIET)      \
+    X(F_F,   expf,       1, NAN_QUIET)      \
+    X(F_F,   exp2f,      1, NAN_QUIET)      \
+    X(F_F,   logf,       1, NAN_QUIET)      \
+    X(F_F,   log2f,      1, NAN_QUIET)
 
 #if defined(MATH_SWEEP_LC)
 
@@ -135,6 +160,7 @@ SWEEP_FUNCTIONS(WRAP)
 
 /* --- The tool --- */
 
+#include <float.h>
 #include <gnu/libc-version.h>
 #include <limits.h>
 #include <math.h>
@@ -236,6 +262,13 @@ typedef struct {
     int      got_e, want_e;
 } mismatch;
 
+/* An input of -h, and how far its exact result lies from a halfway
+ * point, as a fraction of the distance between the two floats. */
+typedef struct {
+    uint32_t x;
+    double   distance;
+} hard_input;
+
 typedef struct {
     uint64_t inputs;
     uint64_t mismatches[2];
@@ -244,6 +277,11 @@ typedef struct {
     uint64_t hash;
     int      kept;
     mismatch first[KEPT];
+    uint64_t differ;            /* within the bound, but not the oracle's bits */
+    uint64_t not_rounded[3];    /* -r: not correctly rounded, of each form and the oracle */
+    uint64_t undecided;         /* -r: inputs the reference does not decide */
+    hard_input *hard;           /* -h: the hardest inputs, nearest first */
+    int      hard_kept;
 } tally;
 
 /* Distance in ulps between two finite values of the same width, given as
@@ -254,7 +292,9 @@ static uint64_t ulp_distance(uint64_t a, bool a_negative, uint64_t b, bool b_neg
 }
 
 /* Whether a float result `got` passes against `want`, by the function's
- * rule and bound; *ulps is their distance when both are finite. */
+ * rule and bound; *ulps is their distance when both are finite and pass the
+ * test of zeros' signs. That test leaves two different values at least 1
+ * step apart. */
 static bool float_passes(const function *f, uint32_t got, uint32_t want, uint64_t *ulps) {
     *ulps = 0;
     if (f->rule == NAN_BITS) return got == want;
@@ -262,8 +302,9 @@ static bool float_passes(const function *f, uint32_t got, uint32_t want, uint64_
     if (got == want) return true;
     uint32_t ag = got & 0x7fffffffu, aw = want & 0x7fffffffu;
     if (ag == 0x7f800000u || aw == 0x7f800000u) return false;
+    if ((ag == 0 || aw == 0) && (got >> 31) != (want >> 31)) return false;   /* a zero of the other sign */
     *ulps = ulp_distance(ag, got >> 31, aw, want >> 31);
-    return *ulps != 0 ? *ulps <= f->ulps : f->ulps > 0;   /* ±0: 0 apart, but not the same bits */
+    return *ulps <= f->ulps;
 }
 
 static bool double_passes(const function *f, uint64_t got, uint64_t want, uint64_t *ulps) {
@@ -273,8 +314,9 @@ static bool double_passes(const function *f, uint64_t got, uint64_t want, uint64
     if (got == want) return true;
     uint64_t ag = got & 0x7fffffffffffffffu, aw = want & 0x7fffffffffffffffu;
     if (ag == 0x7ff0000000000000u || aw == 0x7ff0000000000000u) return false;
+    if ((ag == 0 || aw == 0) && (got >> 63) != (want >> 63)) return false;   /* a zero of the other sign */
     *ulps = ulp_distance(ag, got >> 63, aw, want >> 63);
-    return *ulps != 0 ? *ulps <= f->ulps : f->ulps > 0;
+    return *ulps <= f->ulps;
 }
 
 /* The bits a hash takes of a result: every NaN as one. */
@@ -304,7 +346,10 @@ static void check_float_slowly(const function *f, tally *t, const uint64_t in[3]
                                uint32_t want, uint32_t got0, uint32_t got1) {
     uint64_t ulps;
     if (!float_passes(f, got0, want, &ulps)) record(t, 0, in, n, got0, want, 0, 0);
-    else if (ulps > t->max_ulps) t->max_ulps = ulps;
+    else {
+        if (ulps > t->max_ulps) t->max_ulps = ulps;
+        if (got0 != want && !(fnan(got0) && fnan(want))) t->differ++;
+    }
     if (!float_passes(f, got1, want, &ulps)) record(t, 1, in, n, got1, want, 0, 0);
     else if (ulps > t->max_ulps) t->max_ulps = ulps;
 }
@@ -633,6 +678,182 @@ static void double_triple_sample(uint64_t *s, uint64_t i, uint64_t in[3]) {
     }
 }
 
+/* --- Per function: a reference and inputs of its own --- */
+
+/*
+ * EXTRAS has a line for a function of one float that has one or both of:
+ *
+ *   a reference, the host's long double function of the same name, whose
+ *   values, of 64 bits on x86_64 and 113 on aarch64, are far more precise
+ *   than a float. The float nearest one is the correctly rounded result,
+ *   unless the value lies within 2^-60 of itself from a halfway point
+ *   between two floats, which the reference's own error, a few of its
+ *   ulps, could cross: that input is undecided. -r and -h use it, and -c
+ *   writes its result in place of the oracle's, so that a suite can check
+ *   a correctly rounded function's cases bit for bit;
+ *
+ *   inputs of its own, which -c prints after those of its kind, each as it
+ *   is: its thresholds, the edges of its branches, and the inputs that -h
+ *   found hardest to round.
+ */
+
+/* expf: the last finite result and the first infinite one, at 88.7228;
+ * the last normal result and the first subnormal one, at -87.3365; the
+ * last of 2^-149 and the first 0, at -103.972; the edges of its branches,
+ * at 88, 89, -104, and where src/math_exp.c starts to round to odd, at
+ * -87.3311; and the hardest to round. */
+static const uint32_t expf_inputs[] = {
+    0x42b17217u, 0x42b17218u, 0xc2aeac4fu, 0xc2aeac50u, 0xc2cff1b4u, 0xc2cff1b5u,
+    0x42b00000u, 0x42afffffu, 0x42b20000u, 0x42b1ffffu, 0xc2b00000u, 0xc2d00000u, 0xc2cfffffu,
+    0xc2aea989u, 0xc2aea98au,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0xc16912cdu, 0xbbf0edf1u, 0xc2b2e798u, 0x377eff81u, 0xbae0e25cu, 0xb3000000u,
+    0x39c6be5bu, 0x38e69cc1u, 0x383a3ef1u, 0x3d1a274eu, 0x40315b33u, 0x4001b249u,
+    0x39e5bb1du, 0x36fdffc1u, 0x4288942bu, 0x367bffe1u, 0x35f7fff1u, 0x356ffff9u,
+    0x337fffffu, 0x33800000u, 0x343fffffu, 0x34dffffdu, 0xbc2a461au, 0x3fe67199u,
+};
+
+/* exp2f: 128 and below it, -126, -149, -150 and around them, halves
+ * between the subnormals, and the hardest to round. */
+static const uint32_t exp2f_inputs[] = {
+    0x43000000u, 0x42ffffffu, 0xc2fc0000u, 0xc2fc0001u, 0xc2fbffffu, 0xc3150000u, 0xc3150001u,
+    0xc3160000u, 0xc315ffffu, 0xc3160001u, 0xc3158000u, 0xc2ff0000u, 0xc3008000u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0xb52d1f9au, 0xbcf3a937u, 0x3b429d37u, 0xb8d3d026u, 0xbaec2b40u, 0x3a07857cu,
+    0x3c02a9adu, 0x36879cf7u, 0xbe1f29deu, 0x33b8aa3bu, 0x3dc9abe2u, 0xb466d4cbu,
+    0xb338aa3bu, 0xb8bbd3a2u, 0xb5160a52u, 0xbcaf4d02u, 0x3d036455u, 0xbae36f38u,
+    0x3b53aa14u, 0x37e338ebu, 0x3a0b4316u, 0xb8acad70u, 0xb63b8cf0u,
+};
+
+/* logf and log2f: around 1, the edges of the interval that holds it, of
+ * the reduction's range at 0.70703125 and twice that, and the hardest to
+ * round. */
+static const uint32_t logf_inputs[] = {
+    0x3f7ffffeu, 0x3f800002u, 0x3f7f0000u, 0x3f7effffu, 0x3f810000u, 0x3f80ffffu,
+    0x3f350000u, 0x3f34ffffu, 0x3fb50000u, 0x3fb4ffffu, 0x402df854u, 0x41200000u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0x65d890d3u, 0x4c5d65a5u, 0x4d604ebeu, 0x41178febu, 0x1f116ab8u, 0x66a8c860u,
+    0x3c413d3au, 0x6f31a8ecu, 0x38dcbe38u, 0x4665a9a6u, 0x5ee8984eu, 0x3bf86ef0u,
+    0x79e7ec37u, 0x0dc8bba4u, 0x2c4c24b7u, 0x111c87f8u, 0x1a8446cbu, 0x464d5b2bu,
+    0x66abbd63u, 0x2e492984u, 0x4e85f412u, 0x29fd22f8u, 0x28e3fa26u, 0x29e6126bu,
+};
+
+static const uint32_t log2f_inputs[] = {
+    0x3f7ffffeu, 0x3f800002u, 0x3f7f0000u, 0x3f7effffu, 0x3f810000u, 0x3f80ffffu,
+    0x3f350000u, 0x3f34ffffu, 0x3fb50000u, 0x3fb4ffffu, 0x3fb504f3u, 0x41200000u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0x3ea07ab9u, 0x002452a4u, 0x0048a548u, 0x00914a90u, 0x2fd54996u, 0x37ffc006u,
+    0x003ae024u, 0x0075c048u, 0x00eb8090u, 0x2ff50f8cu, 0x00974467u, 0x3feddffdu,
+    0x3d8d64deu, 0x37df57d9u, 0x37a9da4du, 0x00126379u, 0x3f442160u, 0x37ad9642u,
+    0x3ef07492u, 0x3de485ebu, 0x3dde248eu, 0x37db1bd1u, 0x3f7e3274u, 0x3ea6a4a6u,
+};
+
+typedef struct {
+    const char     *name;
+    long double   (*reference)(long double);
+    const uint32_t *inputs;
+    size_t          input_count;
+} extra;
+
+#define EXTRA(name_, reference_, inputs_) \
+    { .name = #name_, .reference = reference_, .inputs = inputs_, \
+      .input_count = sizeof inputs_ / sizeof inputs_[0] }
+static const extra extras[] = {
+    EXTRA(expf, expl, expf_inputs),
+    EXTRA(exp2f, exp2l, exp2f_inputs),
+    EXTRA(logf, logl, logf_inputs),
+    EXTRA(log2f, log2l, log2f_inputs),
+};
+
+/* Each function's line of EXTRAS, or NULL: main fills it in. */
+static const extra *extra_of_function[FUNCTION_COUNT];
+
+static const extra *extra_of(const function *f) {
+    return extra_of_function[f - functions];
+}
+
+/*
+ * The float nearest the reference's value at the float of bits `x`, ties
+ * to even, or the default quiet NaN, with the sign of the value. In
+ * *distance, how far the value lies from the nearest halfway point
+ * between two floats, as a fraction of the distance between them: 0.5
+ * for a float, and near 0 for a value that is hard to round. *undecided
+ * when that is within 2^-60 of the value, and the value is neither a float
+ * nor a halfway point: one of those, of 24 or 25 bits, is taken for the
+ * exact value, as 2^-150 is exp2f(-150)'s, which ties to 0.
+ */
+static uint32_t reference_float(const extra *e, uint32_t x, double *distance, bool *undecided) {
+    long double y = e->reference((long double)ffrom(x));
+    *distance = 0.5;
+    *undecided = false;
+    if (isnan(y)) return 0x7fc00000u;
+    uint32_t sign = signbit(y) ? 0x80000000u : 0;
+    long double a = fabsl(y);
+    if (isinf(a)) return sign | 0x7f800000u;
+    float below = (float)a;                     /* then the float at or below a */
+    if ((long double)below > a) below = nextafterf(below, 0.0f);
+    long double low = below;
+    long double high = below == FLT_MAX ? 0x1p128L : (long double)nextafterf(below, INFINITY);
+    long double half = (low + high) / 2;        /* exact: a float has 24 bits */
+    *distance = (double)(fabsl(a - half) / (high - low));
+    *undecided = a != low && a != half && fabsl(a - half) <= a * 0x1p-60L;
+    uint32_t low_bits = fbits(below);
+    bool up = a > half || (a == half && (low_bits & 1));
+    return sign | (up ? low_bits + 1 : low_bits);   /* FLT_MAX's next is infinity */
+}
+
+/* -r and -h, set by main. */
+static bool check_rounding = false;
+static int hardest_count = 0;
+#define HARD_MAX 64
+
+/* Whether `got` is the correctly rounded `correct`: any NaN for a NaN. */
+static bool rounds_correctly(uint32_t got, uint32_t correct) {
+    return fnan(correct) ? fnan(got) : got == correct;
+}
+
+/*
+ * Keeps x among the hardest_count inputs nearest a halfway point, with
+ * one input of each sign and fraction: x times a power of 2 is the same
+ * case for log2f, whose results then share their fraction, and would fill
+ * the list. Of two such inputs the nearer stays, or the smaller of two as
+ * near, so that the list does not depend on the order of the inputs.
+ */
+static void keep_hard(tally *t, uint32_t x, double distance) {
+    if (t->hard_kept == hardest_count && distance >= t->hard[t->hard_kept - 1].distance) return;
+    for (int k = 0; k < t->hard_kept; k++) {
+        if ((t->hard[k].x & 0x807fffffu) != (x & 0x807fffffu)) continue;
+        if (t->hard[k].distance < distance || (t->hard[k].distance == distance && t->hard[k].x < x)) return;
+        for (; k + 1 < t->hard_kept; k++) t->hard[k] = t->hard[k + 1];
+        t->hard_kept--;
+        break;
+    }
+    int i = t->hard_kept < hardest_count ? t->hard_kept++ : hardest_count - 1;
+    for (; i > 0 && t->hard[i - 1].distance > distance; i--) t->hard[i] = t->hard[i - 1];
+    t->hard[i] = (hard_input){ x, distance };
+}
+
+/* -r and -h on a block of a function of one float: its inputs v, the
+ * results of each form, a and b, and the oracle's, o. */
+static void check_reference(const extra *e, tally *t, unsigned m, const float *v,
+                            const float *a, const float *b, const float *o) {
+    for (unsigned k = 0; k < m; k++) {
+        double distance;
+        bool undecided;
+        uint32_t correct = reference_float(e, fbits(v[k]), &distance, &undecided);
+        if (check_rounding) {
+            if (undecided) {
+                t->undecided++;
+            } else {
+                t->not_rounded[0] += !rounds_correctly(fbits(a[k]), correct);
+                t->not_rounded[1] += !rounds_correctly(fbits(b[k]), correct);
+                t->not_rounded[2] += !rounds_correctly(fbits(o[k]), correct);
+            }
+        }
+        if (hardest_count) keep_hard(t, fbits(v[k]), distance);
+    }
+}
+
 /* --- Sweeps: one chunk of a function's inputs --- */
 
 #define CHUNK_BITS 22
@@ -695,6 +916,9 @@ static void sweep_chunk(const function *f, uint64_t chunk, tally *t) {
                 in[0] = fbits(v[k]);
                 check_float(f, t, in, 0, fbits(ro[k]), fbits(ra[k]), fbits(rb[k]));
             }
+            const extra *e = extra_of(f);
+            if (e && e->reference && (check_rounding || hardest_count))
+                check_reference(e, t, m, v, ra, rb, ro);
         }
         return;
     }
@@ -908,6 +1132,14 @@ static bool sweep(const function *f, int threads) {
     atomic_init(&w.next, 0);
     w.tallies = calloc(w.chunks, sizeof *w.tallies);
     if (!w.tallies) { perror("calloc"); exit(2); }
+    const extra *e = extra_of(f);
+    bool hardest = hardest_count && e && e->reference && f->kind == F_F;
+    hard_input *hard = NULL;
+    if (hardest) {
+        hard = calloc(w.chunks + 1, (size_t)hardest_count * sizeof *hard);
+        if (!hard) { perror("calloc"); exit(2); }
+        for (uint64_t c = 0; c < w.chunks; c++) w.tallies[c].hard = hard + c * (uint64_t)hardest_count;
+    }
     double start = now();
     pthread_t *ids = calloc((size_t)threads, sizeof *ids);
     if (!ids) { perror("calloc"); exit(2); }
@@ -917,9 +1149,14 @@ static bool sweep(const function *f, int threads) {
     double seconds = now() - start;
 
     tally all = { 0 };
+    if (hardest) all.hard = hard + w.chunks * (uint64_t)hardest_count;
     int shown = 0;
     for (uint64_t c = 0; c < w.chunks; c++) {
         tally *t = &w.tallies[c];
+        all.differ += t->differ;
+        for (int k = 0; k < 3; k++) all.not_rounded[k] += t->not_rounded[k];
+        all.undecided += t->undecided;
+        for (int k = 0; k < t->hard_kept; k++) keep_hard(&all, t->hard[k].x, t->hard[k].distance);
         all.inputs += t->inputs;
         all.mismatches[0] += t->mismatches[0];
         all.mismatches[1] += t->mismatches[1];
@@ -935,11 +1172,25 @@ static bool sweep(const function *f, int threads) {
            (unsigned long long)all.inputs, (unsigned long long)all.mismatches[0], f->name,
            (unsigned long long)all.mismatches[1]);
     if (all.by_rule) printf("  (%llu by lightc's rule)", (unsigned long long)all.by_rule);
-    if (f->ulps) printf("  max %llu ulp", (unsigned long long)all.max_ulps);
+    if (f->ulps)
+        printf("  max %llu ulp, %llu not the oracle's", (unsigned long long)all.max_ulps,
+               (unsigned long long)all.differ);
+    if (check_rounding && e && e->reference && f->kind == F_F)
+        printf("  not correctly rounded %llu, lc_%s %llu, oracle %llu, undecided %llu",
+               (unsigned long long)all.not_rounded[0], f->name, (unsigned long long)all.not_rounded[1],
+               (unsigned long long)all.not_rounded[2], (unsigned long long)all.undecided);
     printf("  hash %016llx  %.1f s\n", (unsigned long long)all.hash, seconds);
+    if (hardest) {
+        printf("  %s: the %d inputs nearest a halfway point, by %s's reference, nearest first:\n",
+               f->name, all.hard_kept, f->name);
+        for (int k = 0; k < all.hard_kept; k++)
+            printf("    0x%08xu, /* %a: %.3g */\n", all.hard[k].x, (double)ffrom(all.hard[k].x),
+                   all.hard[k].distance);
+    }
     fflush(stdout);
     free(ids);
     free(w.tallies);
+    free(hard);
     return all.mismatches[0] == 0 && all.mismatches[1] == 0;
 }
 
@@ -1099,6 +1350,27 @@ static uint64_t double_case_result(const function *f, uint64_t r) {
     return f->rule != NAN_BITS && dnan(r) ? 0x7ff8000000000000u : r;
 }
 
+/* A case of a function of one float: the oracle's result, or the
+ * reference's correctly rounded one, which must decide. */
+static void print_case_f_f(const function *f, uint32_t x) {
+    const extra *e = extra_of(f);
+    uint32_t r;
+    if (e && e->reference) {
+        double distance;
+        bool undecided;
+        r = reference_float(e, x, &distance, &undecided);
+        if (undecided) {
+            fprintf(stderr, "math-sweep: %s's reference does not decide 0x%08x: leave it out\n", f->name, x);
+            exit(1);
+        }
+    } else {
+        r = fbits(((float (*)(float))f->oracle)(ffrom(x)));
+    }
+    r = float_case_result(f, r);
+    printf("CASE_F_F(%s, 0x%08x, 0x%08x) /* %.9g: %.9g */\n", f->name, x, r, (double)ffrom(x),
+           (double)ffrom(r));
+}
+
 static void print_cases(const function *f) {
     tally ignored = { 0 };
     printf("\n/* %s: %s, %s */\n", f->name, kind_names[f->kind], rule_names[f->rule]);
@@ -1108,9 +1380,7 @@ static void print_cases(const function *f) {
             uint32_t x = float_cases[i / 2] ^ (i % 2 ? 0x80000000u : 0);
             float v = ffrom(x);
             if (f->kind == F_F) {
-                uint32_t r = float_case_result(f, fbits(((float (*)(float))f->oracle)(v)));
-                printf("CASE_F_F(%s, 0x%08x, 0x%08x) /* %.9g: %.9g */\n", f->name, x, r,
-                       (double)v, (double)ffrom(r));
+                print_case_f_f(f, x);
             } else if (f->kind == L_F) {
                 long r = expect_long(f, x, ((long (*)(float))f->oracle)(v), &ignored);
                 /* LONG_MIN is no decimal literal of a long. */
@@ -1124,6 +1394,10 @@ static void print_cases(const function *f) {
                 printf("CASE_F_FE(%s, 0x%08x, 0x%08x, %d) /* %.9g: %.9g, %d */\n", f->name, x, r, e,
                        (double)v, (double)ffrom(r), e);
             }
+        }
+        if (f->kind == F_F && extra_of(f)) {
+            const extra *e = extra_of(f);
+            for (size_t i = 0; i < e->input_count; i++) print_case_f_f(f, e->inputs[i]);
         }
         return;
     case D_D:
@@ -1195,8 +1469,34 @@ static const function *find(const char *name) {
     return NULL;
 }
 
+/* The first lines of a case file: what it holds, and the names that -c
+ * was given, in their order, so that the file can be written again. */
+static void print_case_header(const function *const *chosen, size_t count) {
+    printf("/*\n"
+           " * Hard cases of lightc's math functions, written by \"build/math-sweep -c\"\n"
+           " * with the names below: do not edit, regenerate. A suite of tests/\n"
+           " * includes it through tests/math_cases.h. Each line is CASE_<kind>(name,\n"
+           " * inputs..., result), the bits of each value. The result is the host\n"
+           " * libm's, glibc %s here; or lightc's rule where C leaves it open; or,\n"
+           " * for a function that tools/math-sweep.c has a reference for, the\n"
+           " * correctly rounded result by the reference, the host's long double\n"
+           " * function. A NaN is written as the default quiet NaN, which stands for\n"
+           " * any quiet NaN, but under the rule NAN_BITS. tools/math-sweep.c lists\n"
+           " * the inputs and the rules.\n"
+           " *\n"
+           " * Names:", gnu_get_libc_version());
+    int column = 9;
+    for (size_t i = 0; i < count; i++) {
+        int width = (int)strlen(chosen[i]->name) + 1;
+        if (column + width > 76) { printf("\n *"); column = 2; }
+        printf(" %s", chosen[i]->name);
+        column += width;
+    }
+    printf("\n */\n");
+}
+
 static void usage(void) {
-    fprintf(stderr, "usage: math-sweep [-t THREADS] [-n LOG2] [-e LOG2] [-s SEED] [NAME...]\n"
+    fprintf(stderr, "usage: math-sweep [-t THREADS] [-n LOG2] [-e LOG2] [-s SEED] [-r] [-h COUNT] [NAME...]\n"
                     "       math-sweep -l\n"
                     "       math-sweep -c [NAME...]\n");
     exit(2);
@@ -1206,7 +1506,7 @@ int main(int argc, char **argv) {
     long threads = sysconf(_SC_NPROCESSORS_ONLN);
     bool list = false, cases = false;
     int opt;
-    while ((opt = getopt(argc, argv, "t:n:e:s:lc")) != -1) {
+    while ((opt = getopt(argc, argv, "t:n:e:s:lcrh:")) != -1) {
         switch (opt) {
         case 't': threads = strtol(optarg, NULL, 10); break;
         case 'n': {
@@ -1222,10 +1522,18 @@ int main(int argc, char **argv) {
         case 's': seed = strtoull(optarg, NULL, 0); break;
         case 'l': list = true; break;
         case 'c': cases = true; break;
+        case 'r': check_rounding = true; break;
+        case 'h':
+            hardest_count = (int)strtol(optarg, NULL, 10);
+            if (hardest_count < 1 || hardest_count > HARD_MAX) usage();
+            break;
         default: usage();
         }
     }
     if (threads < 1) threads = 1;
+    for (size_t i = 0; i < FUNCTION_COUNT; i++)
+        for (size_t j = 0; j < COUNT(extras); j++)
+            if (strcmp(extras[j].name, functions[i].name) == 0) extra_of_function[i] = &extras[j];
 
     const function *chosen[FUNCTION_COUNT];
     size_t count = 0;
@@ -1247,15 +1555,7 @@ int main(int argc, char **argv) {
     }
 
     if (cases) {
-        printf("/*\n"
-               " * Hard cases of lightc's math functions, which tests/test_math_exact.c\n"
-               " * includes, written by \"build/math-sweep -c\": do not edit, regenerate.\n"
-               " * Each line is CASE_<kind>(name, inputs..., result), the bits of each\n"
-               " * value, and the result is the host libm's, glibc %s here, or\n"
-               " * lightc's rule where C leaves it open; a NaN is written as the default\n"
-               " * quiet NaN, which stands for any quiet NaN, but for fabsf and\n"
-               " * copysignf. tools/math-sweep.c lists the inputs and the rules.\n"
-               " */\n", gnu_get_libc_version());
+        print_case_header(chosen, count);
         for (size_t i = 0; i < count; i++) print_cases(chosen[i]);
         return 0;
     }

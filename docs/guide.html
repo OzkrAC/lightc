@@ -203,5 +203,19 @@ Each is `static inline` over the GCC builtin of its name, such as `__builtin_flo
 
 Every source of lightc is built with `-fno-math-errno`, and with `-ffp-contract=off`, so that GCC fuses no multiply and add on aarch64 that it keeps apart on x86_64. `tools/math-sweep.c` compares each function with the host's libm: a float function of one argument over all 2^32 floats, and the others on every float with lists of second arguments, or on random samples. `ninja math-sweep` builds it as `build/math-sweep`; it links libc and libm, so neither `ninja` nor `ninja test` builds it. `tests/test_math_exact.c` checks both forms of each function, the `lc_` one and the standard name, on the hard cases in `tests/data/math_exact_cases.h`, which the tool writes.
 
+### Exponentials and logarithms {#math-exp}
+
+`lc_expf(x)`, `lc_exp2f(x)`, `lc_logf(x)` and `lc_log2f(x)` are `<math.h>`'s `expf`, `exp2f`, `logf` and `log2f`: e and 2 to the power `x`, and the natural and base-2 logarithms of `x`. Each is correctly rounded for every float: it gives the float nearest the exact value, ties to even, so it is within half an ulp, where lightc promises 1 ulp. The special values are C23 Annex F's, and the bits are the same on x86_64 and aarch64. No `errno` is set and no FP flag is read, and the default FP environment is assumed: rounding to nearest, with subnormals kept.
+
+| Function | Special values |
+|---|---|
+| `lc_expf(x)` | 1 for ±0; +infinity from about 88.72; subnormals below about -87.34, and +0 below about -103.97 |
+| `lc_exp2f(x)` | exactly 2^x for an integer `x` from -149 to 127; +infinity from 128, and +0 from -150 down |
+| `lc_logf(x)`, `lc_log2f(x)` | -infinity for ±0, a NaN below 0, +0 for 1 and +infinity for +infinity; `lc_log2f(x)` is exactly `e` for `x` = 2^e |
+
+They are functions of `liblightc.a`, not `static inline`: no target has an instruction for them. So they give the same result whatever the compiler and its flags, `-ffast-math` too, and on constants, which the compiler cannot fold. `liblightc.a` also defines `expf`, `exp2f`, `logf` and `log2f`, the same functions under the standard names, which GCC and clang call for `__builtin_expf` and the like, and which no lightc header declares. Each reduces `x` with a table of 64 entries, evaluates a short polynomial in double, within about 2^-58 of the exact value, and rounds that once to a float.
+
+`tools/math-sweep.c` checks each over all 2^32 floats against the host's float functions, within 1 ulp, as glibc's are not correctly rounded, and with `-r` against the host's `long double` functions, which tell the correctly rounded result. `tests/test_math_exp.c` checks both forms on the hard cases in `tests/data/math_exp_cases.h`, bit for bit: the thresholds, the inputs around 1, and those whose results lie nearest a halfway point between two floats, which `build/math-sweep -h` finds. It also hashes the results of 2^18 floats spread over all of them, and compares the hash with the sweep's on x86_64.
+
 {.source}
-Header `include/lightc/math.h`, whose functions are each `static inline`; the standard names in `src/math_exact.c`. `tests/test_math.c` is built twice, as `test_math` and, with `-O3 -ffast-math`, as `test_math_fast`; `tests/test_math_builtins.c` four times, at `-O0` and `-O2`, with and without `-fno-math-errno`.
+Header `include/lightc/math.h`, whose functions are each `static inline` but for the exponentials and logarithms; the standard names in `src/math_exact.c`, and the exponentials and logarithms in `src/math_exp.c`. `tests/test_math.c` is built twice, as `test_math` and, with `-O3 -ffast-math`, as `test_math_fast`; `tests/test_math_builtins.c` four times, at `-O0` and `-O2`, with and without `-fno-math-errno`.

@@ -521,4 +521,48 @@ static inline float lc_scalbnf(float x, int n) {
 #endif
 }
 
+/* --- Exponentials and logarithms --- */
+
+/*
+ * lc_expf, lc_exp2f, lc_logf and lc_log2f are <math.h>'s expf, exp2f,
+ * logf and log2f. Each is correctly rounded: its result is the float
+ * nearest the exact value, ties to even, for every float, so within half
+ * an ulp, where lightc promises 1 ulp. The special values are C23 Annex
+ * F's, and the bits are the same on x86_64 and aarch64. No errno is set
+ * and no FP flag is read, and the default FP environment is assumed:
+ * rounding to nearest, subnormals kept. A NaN in gives a quiet NaN out,
+ * of no particular sign or payload.
+ *
+ * They are functions of liblightc.a, not inline: no target has an
+ * instruction for them. So they give the same result whatever the
+ * compiler and its flags, -ffast-math too, and on constants, which the
+ * compiler cannot fold. liblightc.a also defines expf, exp2f, logf and
+ * log2f, the same functions under the standard names, which GCC and clang
+ * call for __builtin_expf and the like, and which no lightc header
+ * declares.
+ */
+
+/* e to the power `x`, correctly rounded. It is 1 for ±0, +infinity from
+ * about 88.72 and for +infinity, a subnormal below about -87.34, and +0
+ * below about -103.97 and for -infinity. */
+[[gnu::const]]
+float lc_expf(float x);
+
+/* 2 to the power `x`, correctly rounded. It is exact for an integer `x`
+ * from -149 to 127, 1 for ±0, +infinity from 128 and for +infinity, a
+ * subnormal below -126, and +0 from -150 down and for -infinity. */
+[[gnu::const]]
+float lc_exp2f(float x);
+
+/* The natural logarithm of `x`, correctly rounded. It is -infinity for
+ * ±0, a NaN for any `x` below 0, -infinity included, +0 for 1, and
+ * +infinity for +infinity. */
+[[gnu::const]]
+float lc_logf(float x);
+
+/* The base-2 logarithm of `x`, correctly rounded. It has lc_logf's
+ * special values, and is exactly `e` for `x` = 2^e, from -149 to 127. */
+[[gnu::const]]
+float lc_log2f(float x);
+
 #endif /* LIGHTC_MATH_H */
