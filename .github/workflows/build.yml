@@ -117,7 +117,9 @@ jobs:
       # gating. This also runs when a suite failed, so one run reports both.
       - name: Run regress programs
         if: ${{ !cancelled() }}
-        run: ninja regress
+        run: |
+          set -o pipefail
+          ninja regress 2>&1 | tee build/regress.log
       # The examples that check their own results, and lightio_test: a
       # failed check makes its program exit 1 (see examples/checks.h).
       # heap.example skips its heap_pages_reclaimed check in release and
@@ -125,7 +127,9 @@ jobs:
       # above failed.
       - name: Run examples
         if: ${{ !cancelled() }}
-        run: ninja smoke
+        run: |
+          set -o pipefail
+          ninja smoke 2>&1 | tee build/smoke.log
       # Every ELF executable and shared object in build/, which by now holds
       # the default target, the suites and the regress programs: no RWX
       # header and a GNU_STACK RW header, and in an executable no PT_TLS
@@ -142,6 +146,13 @@ jobs:
       - name: Show where crashed programs stopped
         if: ${{ failure() }}
         run: sudo dmesg | sh ci/crash-report.sh
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="${{ matrix.mode }}, gcc ${{ matrix.gcc }}" sh ci/failures.sh build/*.log build/*.diff
 
   # The faultinject mode on x86_64 with GCC 14, as the x86_64 cells run the
   # other modes. Its ninja test also runs test_fault, which only this mode
@@ -216,26 +227,41 @@ jobs:
       # This also runs when the suites failed above, so one run reports both.
       - name: Run tests with the chaos points seeded
         if: ${{ !cancelled() }}
-        run: LC_CHAOS="$CHAOS_SEED" ninja test
+        run: |
+          set -o pipefail
+          LC_CHAOS="$CHAOS_SEED" ninja test 2>&1 | tee build/test-chaos.log
       - name: Run regress programs
         if: ${{ !cancelled() }}
-        run: ninja regress
+        run: |
+          set -o pipefail
+          ninja regress 2>&1 | tee build/regress.log
       # The fork hooks take heap_local_table_lock, which a thread holds for
       # a few instructions only, so without the chaos points a fork seldom
       # comes while another thread holds it; seeded, they stretch each hold,
       # and HEAP-fork-locks checks that lock as well as the other two.
       - name: Run HEAP-fork-locks with the chaos points seeded
         if: ${{ !cancelled() }}
-        run: LC_CHAOS="$CHAOS_SEED" sh tests/run.sh build/regress/HEAP-fork-locks
+        run: |
+          set -o pipefail
+          LC_CHAOS="$CHAOS_SEED" sh tests/run.sh build/regress/HEAP-fork-locks 2>&1 | tee build/fork-locks-chaos.log
       - name: Run examples
         if: ${{ !cancelled() }}
-        run: ninja smoke
+        run: |
+          set -o pipefail
+          ninja smoke 2>&1 | tee build/smoke.log
       - name: Check the program headers of every binary
         if: ${{ !cancelled() }}
         run: sh ci/elfcheck.sh build
       - name: Show where crashed programs stopped
         if: ${{ failure() }}
         run: sudo dmesg | sh ci/crash-report.sh
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="faultinject, gcc 14" sh ci/failures.sh build/*.log build/*.diff
 
   # debug and release on a native aarch64 runner. These are the aarch64
   # checks of record: they run every case on a real arm64 kernel.
@@ -358,6 +384,13 @@ jobs:
       - name: Show where crashed programs stopped
         if: ${{ failure() }}
         run: sudo dmesg | sh ci/crash-report.sh
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="${{ matrix.mode }}, aarch64 native" sh ci/failures.sh build/*.log build/*.diff
 
   # The pending ids in tests/regress/manifest are defects not fixed yet, so
   # their programs are expected to fail. This job prints each id with PASS or
@@ -472,7 +505,8 @@ jobs:
           sed 's/#.*//' ci/qemu-skips.txt | awk 'NF && $2 != 0 && $1 !~ /^regress\// { print $1, $2 }' | sort > build/skips.expected
           echo "SKIP: lines per suite in this run:"
           cat build/skips.actual
-          if ! diff -u build/skips.expected build/skips.actual; then
+          if ! diff -u build/skips.expected build/skips.actual > build/skips.diff; then
+            cat build/skips.diff
             echo "The SKIP: counts differ from ci/qemu-skips.txt (-: the list, +: this run)."
             exit 1
           fi
@@ -494,7 +528,8 @@ jobs:
           sed 's/#.*//' ci/qemu-skips.txt | awk 'NF && $2 != 0 && $1 ~ /^regress\// { print $1, $2 }' | sort > build/regress-skips.expected
           echo "SKIP: lines per regress program in this run:"
           cat build/regress-skips.actual
-          if ! diff -u build/regress-skips.expected build/regress-skips.actual; then
+          if ! diff -u build/regress-skips.expected build/regress-skips.actual > build/regress-skips.diff; then
+            cat build/regress-skips.diff
             echo "The SKIP: counts of the regress programs differ from ci/qemu-skips.txt (-: the list, +: this run)."
             exit 1
           fi
@@ -523,6 +558,14 @@ jobs:
       - name: Check the program headers of every binary
         if: ${{ !cancelled() }}
         run: sh ci/elfcheck.sh build
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh);
+      # also the skip comparisons' diffs.
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="debug, aarch64 under qemu-user" sh ci/failures.sh build/*.log build/*.diff
 
   aarch64-cross:
     name: aarch64 cross builds (release + tiny)
@@ -766,16 +809,29 @@ jobs:
         run: sudo sysctl -w kernel.pid_max=32768
       - name: Run tests
         if: ${{ !cancelled() }}
-        run: ninja test
+        run: |
+          set -o pipefail
+          ninja test 2>&1 | tee build/test.log
       - name: Run regress programs
         if: ${{ !cancelled() }}
-        run: ninja regress
+        run: |
+          set -o pipefail
+          ninja regress 2>&1 | tee build/regress.log
       - name: Run examples
         if: ${{ !cancelled() }}
-        run: ninja smoke
+        run: |
+          set -o pipefail
+          ninja smoke 2>&1 | tee build/smoke.log
       - name: Check the program headers of every binary
         if: ${{ !cancelled() }}
         run: sh ci/elfcheck.sh build
       - name: Compile each public header alone
         if: ${{ !cancelled() && matrix.mode == 'debug' }}
         run: sh ci/headers.sh clang
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="${{ matrix.mode }}, clang" sh ci/failures.sh build/*.log build/*.diff

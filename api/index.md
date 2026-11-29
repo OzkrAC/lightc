@@ -108,6 +108,7 @@ Every public function of lightc, one row each. `sh tools/api-snapshot.sh` writes
 | `lc_ceil` | `lightc/math.h` | `[[gnu::const]] static inline double lc_ceil(double x);` | The smallest integer not below `x`: lc_ceilf for a double. | — | module | none | yes |
 | `lc_ceilf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_ceilf(float x);` | The smallest integer not below `x`, as a float: -0 for -0.5. | — | module | none | yes |
 | `lc_copysignf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_copysignf(float x, float y);` | `x` with the sign bit of `y`, whatever `y` is, a NaN too: a NaN `x` keeps its other bits. | — | module | none | yes |
+| `lc_cosf` | `lightc/math.h` | `[[gnu::const]] float lc_cosf(float x);` | The cosine of `x`, correctly rounded. | — | module | none | yes |
 | `lc_double_from_bits` | `lightc/math.h` | `[[gnu::const]] static inline double lc_double_from_bits(uint64_t bits);` | The double whose bits are `bits`, laid out as lc_double_to_bits gives them. | — | module | none | yes |
 | `lc_double_isfinite` | `lightc/math.h` | `[[gnu::const]] static inline bool lc_double_isfinite(double x);` | Whether `x` is neither a NaN nor an infinity: lc_isfinite for a double. | — | module | none | yes |
 | `lc_double_isinf` | `lightc/math.h` | `[[gnu::const]] static inline bool lc_double_isinf(double x);` | Whether `x` is an infinity: lc_isinf for a double. | — | module | none | yes |
@@ -143,6 +144,8 @@ Every public function of lightc, one row each. `sh tools/api-snapshot.sh` writes
 | `lc_round` | `lightc/math.h` | `[[gnu::const]] static inline double lc_round(double x);` | The integer nearest `x`, ties away from zero: lc_roundf for a double. | — | module | none | yes |
 | `lc_roundf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_roundf(float x);` | The integer nearest `x`, as a float, ties away from zero: 3 for 2.5 and -3 for -2.5, with the sign of `x`. | — | module | none | yes |
 | `lc_scalbnf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_scalbnf(float x, int n);` | `x` times 2 to the power `n`, rounded once: lc_ldexpf, as a float's radix is 2. | — | module | none | yes |
+| `lc_sincosf` | `lightc/math.h` | `void lc_sincosf(float x, float *sine, float *cosine);` | The sine and the cosine of `x`, stored in *sine and *cosine. | — | module | none | yes |
+| `lc_sinf` | `lightc/math.h` | `[[gnu::const]] float lc_sinf(float x);` | The sine of `x`, correctly rounded. | — | module | none | yes |
 | `lc_sqrt` | `lightc/math.h` | `[[gnu::const]] static inline double lc_sqrt(double x);` | The square root of `x`, correctly rounded: lc_sqrtf for a double. | — | module | none | yes |
 | `lc_sqrtf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_sqrtf(float x);` | The square root of `x`, correctly rounded: -0 for -0, and a NaN for any x below 0. | — | module | none | yes |
 | `lc_trunc` | `lightc/math.h` | `[[gnu::const]] static inline double lc_trunc(double x);` | `x` rounded toward zero to an integer: lc_truncf for a double. | — | module | none | yes |

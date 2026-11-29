@@ -565,4 +565,44 @@ float lc_logf(float x);
 [[gnu::const]]
 float lc_log2f(float x);
 
+/* --- Sines and cosines --- */
+
+/*
+ * lc_sinf, lc_cosf and lc_sincosf are <math.h>'s sinf and cosf, and the
+ * sincosf that GNU libcs add, of `x` in radians. Each is correctly
+ * rounded: its result is the float nearest the exact value, ties to even,
+ * for every float, so within half an ulp, where lightc promises 1 ulp.
+ * Every float is reduced by multiples of 2pi with enough bits of pi, so a
+ * huge `x` is as correctly rounded as a small one.
+ * A NaN or an infinity gives a NaN, ±0 gives ±0 from lc_sinf and 1 from
+ * lc_cosf, and the bits are the same on x86_64 and aarch64. No errno is
+ * set and no FP flag is read, and the default FP environment is assumed:
+ * rounding to nearest, subnormals kept. A NaN in gives a quiet NaN out, of
+ * no particular sign or payload.
+ *
+ * They are functions of liblightc.a, not inline, as lc_expf is: no flag
+ * of the caller's changes their results, and a call on constants is not
+ * folded. liblightc.a also defines sinf, cosf and sincosf, the same
+ * functions under the standard names, which GCC and clang call for
+ * __builtin_sinf and the like, and for a sine and a cosine of the same
+ * argument, which both may join into one call of sincosf; no lightc header
+ * declares them.
+ */
+
+/* The sine of `x`, correctly rounded. It is `x` itself, -0 for -0, for
+ * every `x` of magnitude up to 0x1.d12edp-12, about 0.000444. */
+[[gnu::const]]
+float lc_sinf(float x);
+
+/* The cosine of `x`, correctly rounded. It is 1 for every `x` of
+ * magnitude up to 2^-12, ±0 among them. */
+[[gnu::const]]
+float lc_cosf(float x);
+
+/* The sine and the cosine of `x`, stored in *sine and *cosine. They are
+ * the bits of lc_sinf(x) and lc_cosf(x), for every `x`, from one reduction
+ * of `x`. This is sincosf's signature, so that the function is the one GCC
+ * and clang call for a sine and a cosine of the same argument. */
+void lc_sincosf(float x, float *sine, float *cosine);
+
 #endif /* LIGHTC_MATH_H */

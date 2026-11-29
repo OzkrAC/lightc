@@ -46,6 +46,10 @@
  * under any bound, and an oracle's 2^-149 passes +0 but not -0. Two nonzero
  * values are as far apart as the steps between them, across zero too:
  * 2^-149 and -2^-149 are 2. frexpf's exponent must be the oracle's too.
+ * sincosf, of kind V_FPP, is checked on every float: each of its two
+ * results against the oracle's sincosf, by its rule and bound, and both
+ * against the bits of lightc's sinf and cosf (PAIRS below), which it must
+ * give.
  *
  * Each line reports, for a function, the inputs checked, the mismatches of
  * each form, how many lightc's rule decided, the largest ulp distance, a
@@ -85,6 +89,9 @@
  *       lines name them: tests/data/math_exact_cases.h for
  *       tests/test_math_exact.c and tests/data/math_exp_cases.h for
  *       tests/test_math_exp.c.
+ *       tests/data/math_trig_cases.h is that of tests/test_math_trig.c,
+ *       for sinf and cosf; -c prints no case of sincosf, which that suite
+ *       checks on theirs.
  *
  * A new function, of a kind below, takes a line in SWEEP_FUNCTIONS: its
  * standard name, which must be both libm's and the one lightc defines, its
@@ -104,6 +111,9 @@
  *   F_FI  float (float, int)       F_FF   float (float, float)
  *   D_DD  double (double, double)  F_FFF  float (float, float, float)
  *   D_DDD double (double, double, double)
+ *   V_FPP void (float, float *, float *): two results of one float, as
+ *         sincosf gives sin x and cos x; PAIRS below names the two
+ *         functions of the table whose bits they must be.
  */
 #define SWEEP_FUNCTIONS(X)                  \
     X(F_F,   sqrtf,      0, NAN_QUIET)      \
@@ -135,7 +145,10 @@
     X(F_F,   expf,       1, NAN_QUIET)      \
     X(F_F,   exp2f,      1, NAN_QUIET)      \
     X(F_F,   logf,       1, NAN_QUIET)      \
-    X(F_F,   log2f,      1, NAN_QUIET)
+    X(F_F,   log2f,      1, NAN_QUIET)      \
+    X(F_F,   sinf,       1, NAN_QUIET)      \
+    X(F_F,   cosf,       1, NAN_QUIET)      \
+    X(V_FPP, sincosf,    1, NAN_QUIET)
 
 #if defined(MATH_SWEEP_LC)
 
@@ -152,6 +165,7 @@
 #define WRAP_D_DD(name)  double sweep_lc_##name(double x, double y) { return lc_##name(x, y); }
 #define WRAP_F_FFF(name) float sweep_lc_##name(float x, float y, float z) { return lc_##name(x, y, z); }
 #define WRAP_D_DDD(name) double sweep_lc_##name(double x, double y, double z) { return lc_##name(x, y, z); }
+#define WRAP_V_FPP(name) void sweep_lc_##name(float x, float *a, float *b) { lc_##name(x, a, b); }
 
 #define WRAP(kind, name, ulps, rule) WRAP_##kind(name)
 SWEEP_FUNCTIONS(WRAP)
@@ -187,16 +201,22 @@ SWEEP_FUNCTIONS(WRAP)
                             float sweep_lc_##name(float, float, float);
 #define DECLARE_D_DDD(name) double lightc_##name(double, double, double); \
                             double sweep_lc_##name(double, double, double);
+#define DECLARE_V_FPP(name) void lightc_##name(float, float *, float *); \
+                            void sweep_lc_##name(float, float *, float *);
+/* glibc's sincosf, which <math.h> declares only under _GNU_SOURCE. */
+void sincosf(float, float *, float *);
 #define DECLARE(kind, name, ulps, rule) DECLARE_##kind(name)
 SWEEP_FUNCTIONS(DECLARE)
 
 enum { F_F, D_D, L_F, F_FE, F_FI, F_FF, D_DD, F_FFF, D_DDD };
+enum { V_FPP = D_DDD + 1 };
 enum { NAN_QUIET, NAN_BITS, MIN, MAX, SATURATE };
 
 static const char *const kind_names[] = {
     "float(float)", "double(double)", "long(float)", "float(float, int *)",
     "float(float, int)", "float(float, float)", "double(double, double)",
     "float(float, float, float)", "double(double, double, double)",
+    "void(float, float *, float *)",
 };
 static const char *const rule_names[] = { "NAN_QUIET", "NAN_BITS", "MIN", "MAX", "SATURATE" };
 
@@ -282,6 +302,7 @@ typedef struct {
     uint64_t undecided;         /* -r: inputs the reference does not decide */
     hard_input *hard;           /* -h: the hardest inputs, nearest first */
     int      hard_kept;
+    uint64_t unpaired;          /* V_FPP: results that are not their pair function's bits */
 } tally;
 
 /* Distance in ulps between two finite values of the same width, given as
@@ -748,6 +769,47 @@ static const uint32_t log2f_inputs[] = {
     0x3ef07492u, 0x3de485ebu, 0x3dde248eu, 0x37db1bd1u, 0x3f7e3274u, 0x3ea6a4a6u,
 };
 
+/*
+ * sinf and cosf: the floats nearest pi/2, pi, 3pi/2 and 2pi, and their
+ * neighbours; huge ones; the edge of src/math_trig.c's reduction at 2^-6;
+ * the floats nearest a multiple of pi/2 over the whole range, where the
+ * reduced argument is smallest and the result nearest 0, by
+ * |x/(2pi/128) - k| for k a multiple of 64 for sinf and 32 more for cosf,
+ * and the float nearest any multiple of 2pi/128 (0x6cf9be45); the last
+ * floats whose result is x or 1, and the first that are not; and the
+ * hardest to round.
+ */
+static const uint32_t sinf_inputs[] = {
+    0x3fc90fdbu, 0x3fc90fdau, 0x40490fdbu, 0x40490fdau, 0x4096cbe4u, 0x40c90fdbu, 0x40c90fdau,
+    0x7effffffu, 0x7e800000u, 0x7e967699u, 0x7f7ffffeu, 0x3c800000u, 0x3c7fffffu, 0x6cf9be45u,
+    /* nearest a multiple of pi, nearest first */
+    0x6ff9be45u, 0x5123e87fu, 0x7079be45u, 0x51a3e87fu, 0x43fce5f1u, 0x70f9be45u,
+    0x6a9976f1u, 0x543146a6u, 0x66098498u, 0x5223e87fu, 0x447ce5f1u, 0x77d84625u,
+    /* the last float whose sine is itself, and the next */
+    0x39e89768u, 0x39e89769u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0x73243f06u, 0xf3243f06u, 0x46199998u, 0xc6199998u, 0x55cafb2au, 0xd5cafb2au,
+    0x67a9242bu, 0xe7a9242bu, 0x4371ade3u, 0xc371ade3u, 0x5f208d82u, 0xdf208d82u,
+    0x7a5aacdbu, 0xfa5aacdbu, 0x6446cec0u, 0xe446cec0u, 0x79d1f6d3u, 0xf9d1f6d3u,
+    0x61dfc847u, 0xe1dfc847u, 0x5dadd689u, 0xddadd689u, 0x4fb56937u, 0xcfb56937u,
+};
+
+static const uint32_t cosf_inputs[] = {
+    0x3fc90fdbu, 0x3fc90fdau, 0x40490fdbu, 0x40490fdau, 0x40c90fdbu, 0x40c90fdau,
+    0x7effffffu, 0x7e800000u, 0x7e967699u, 0x7f7ffffeu, 0x3c800000u, 0x3c7fffffu, 0x6cf9be45u,
+    /* nearest an odd multiple of pi/2, nearest first: 3pi/2 among them */
+    0x6f79be45u, 0x50a3e87fu, 0x437ce5f1u, 0x6a1976f1u, 0x53b146a6u, 0x65898498u,
+    0x77584625u, 0x4c2332e9u, 0x4096cbe4u, 0x6c55da58u, 0x5c07bcd0u, 0x474d246fu,
+    /* the float after 2^-12, the last whose cosine is 1, which is among the
+     * hardest below */
+    0x39800001u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0x6115cb11u, 0xe115cb11u, 0x59443c0au, 0xd9443c0au, 0x5f18b878u, 0xdf18b878u,
+    0x7a4b1a27u, 0xfa4b1a27u, 0x5922aa80u, 0xd922aa80u, 0x7908cd73u, 0xf908cd73u,
+    0x61703976u, 0xe1703976u, 0x3c107fe6u, 0xbc107fe6u, 0x55e5235du, 0xd5e5235du,
+    0x39800000u, 0xb9800000u, 0x424790ceu, 0xc24790ceu, 0x3a544395u, 0xba544395u,
+};
+
 typedef struct {
     const char     *name;
     long double   (*reference)(long double);
@@ -763,6 +825,8 @@ static const extra extras[] = {
     EXTRA(exp2f, exp2l, exp2f_inputs),
     EXTRA(logf, logl, logf_inputs),
     EXTRA(log2f, log2l, log2f_inputs),
+    EXTRA(sinf, sinl, sinf_inputs),
+    EXTRA(cosf, cosl, cosf_inputs),
 };
 
 /* Each function's line of EXTRAS, or NULL: main fills it in. */
@@ -770,6 +834,67 @@ static const extra *extra_of_function[FUNCTION_COUNT];
 
 static const extra *extra_of(const function *f) {
     return extra_of_function[f - functions];
+}
+
+/*
+ * PAIRS has a line for each function of kind V_FPP: the two functions of
+ * one float, of the table, whose bits its two results must be, as
+ * sincosf's must be sinf's and cosf's. Its sweep checks each result
+ * against the oracle's, by its rule and bound, and each form's results
+ * against the library forms of those two, bit for bit, NaNs too: each
+ * that differs is a mismatch. Its hash is that of its first results plus
+ * that of its second, so the sum of its pair's hashes when it gives their
+ * bits. -c prints no case of it: a suite checks it on its pair's cases.
+ */
+typedef struct {
+    const char *name, *first, *second;
+} pair;
+
+static const pair pairs[] = {
+    { "sincosf", "sinf", "cosf" },
+};
+
+static const function *find(const char *name);
+
+/* The pair functions of a V_FPP function, which must be in the table. */
+static void pair_of(const function *f, const function **first, const function **second) {
+    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+        if (strcmp(pairs[i].name, f->name) != 0) continue;
+        *first = find(pairs[i].first);
+        *second = find(pairs[i].second);
+        if (*first && *second && (*first)->kind == F_F && (*second)->kind == F_F) return;
+    }
+    fprintf(stderr, "math-sweep: no pair of functions of one float for %s in PAIRS\n", f->name);
+    exit(2);
+}
+
+/* One result of a V_FPP function, `which` 0 for the first and 1 for the
+ * second: check_float's checks of each form against the oracle's `want`,
+ * which a mismatch keeps, and of each form's bits against `same`, its pair
+ * function's. */
+[[gnu::noinline, gnu::cold]]
+static void check_pair_slowly(const function *f, tally *t, const uint64_t in[3], int which,
+                              uint32_t want, uint32_t got0, uint32_t got1, uint32_t same) {
+    uint64_t ulps;
+    if (!float_passes(f, got0, want, &ulps)) record(t, 0, in, 0, got0, want, which, which);
+    else {
+        if (ulps > t->max_ulps) t->max_ulps = ulps;
+        if (got0 != want && !(fnan(got0) && fnan(want))) t->differ++;
+    }
+    if (!float_passes(f, got1, want, &ulps)) record(t, 1, in, 0, got1, want, which, which);
+    else if (ulps > t->max_ulps) t->max_ulps = ulps;
+    if (got0 != same) { t->unpaired++; record(t, 0, in, 0, got0, same, which + 2, which + 2); }
+    if (got1 != same) { t->unpaired++; record(t, 1, in, 0, got1, same, which + 2, which + 2); }
+}
+
+[[gnu::always_inline]]
+static inline void check_pair(const function *f, tally *t, const uint64_t in[3], int which,
+                              uint32_t want, uint32_t got0, uint32_t got1, uint32_t same) {
+    t->inputs++;
+    t->hash += hash_of(in, 0, float_canonical(got0));
+    bool signalling = (want & 0x7fc00000u) == 0x7f800000u && (want & 0x003fffffu);
+    if (__builtin_expect(got0 == want && got1 == want && got0 == same && !signalling, 1)) return;
+    check_pair_slowly(f, t, in, which, want, got0, got1, same);
 }
 
 /*
@@ -886,6 +1011,7 @@ static uint64_t seed = 1;
 static uint64_t chunk_count(const function *f) {
     switch (f->kind) {
     case F_F: case L_F: case F_FE: case F_FI: case F_FF:
+    case V_FPP:
         return float_log2 >= CHUNK_BITS ? UINT64_C(1) << (float_log2 - CHUNK_BITS) : 1;
     default:
         return (samples_of(f) + SAMPLE_CHUNK - 1) / SAMPLE_CHUNK;
@@ -1064,6 +1190,33 @@ static void sweep_chunk(const function *f, uint64_t chunk, tally *t) {
         }
         return;
     }
+    case V_FPP: {
+        void (*a)(float, float *, float *) = (void (*)(float, float *, float *))f->lightc;
+        void (*b)(float, float *, float *) = (void (*)(float, float *, float *))f->lc;
+        void (*o)(float, float *, float *) = (void (*)(float, float *, float *))f->oracle;
+        const function *one, *two;
+        pair_of(f, &one, &two);
+        float (*p)(float) = (float (*)(float))one->lightc;
+        float (*q)(float) = (float (*)(float))two->lightc;
+        /* The first results in ra, rb, ro and rp, the second in sa, sb, so
+         * and sq. */
+        float rp[BLOCK], sa[BLOCK], sb[BLOCK], so[BLOCK], sq[BLOCK];
+        for (uint64_t base = 0; base < size; base += BLOCK) {
+            unsigned m = size - base < BLOCK ? (unsigned)(size - base) : BLOCK;
+            for (unsigned k = 0; k < m; k++) v[k] = ffrom(float_input(first + base + k));
+            for (unsigned k = 0; k < m; k++) o(v[k], &ro[k], &so[k]);
+            for (unsigned k = 0; k < m; k++) a(v[k], &ra[k], &sa[k]);
+            for (unsigned k = 0; k < m; k++) b(v[k], &rb[k], &sb[k]);
+            for (unsigned k = 0; k < m; k++) rp[k] = p(v[k]);
+            for (unsigned k = 0; k < m; k++) sq[k] = q(v[k]);
+            for (unsigned k = 0; k < m; k++) {
+                in[0] = fbits(v[k]);
+                check_pair(f, t, in, 0, fbits(ro[k]), fbits(ra[k]), fbits(rb[k]), fbits(rp[k]));
+                check_pair(f, t, in, 1, fbits(so[k]), fbits(sa[k]), fbits(sb[k]), fbits(sq[k]));
+            }
+        }
+        return;
+    }
     }
 }
 
@@ -1123,6 +1276,11 @@ static void print_mismatch(const function *f, const mismatch *m) {
     printf(", want ");
     print_value(f->kind, m->want, -1);
     if (f->kind == F_FE) printf(" exponent %d", m->want_e);
+    if (f->kind == V_FPP) {
+        static const char *const which[] = { "first", "second", "first, not its pair's bits",
+                                             "second, not its pair's bits" };
+        printf(" (%s)", which[m->got_e & 3]);
+    }
     printf("\n");
 }
 
@@ -1154,6 +1312,7 @@ static bool sweep(const function *f, int threads) {
     for (uint64_t c = 0; c < w.chunks; c++) {
         tally *t = &w.tallies[c];
         all.differ += t->differ;
+        all.unpaired += t->unpaired;
         for (int k = 0; k < 3; k++) all.not_rounded[k] += t->not_rounded[k];
         all.undecided += t->undecided;
         for (int k = 0; k < t->hard_kept; k++) keep_hard(&all, t->hard[k].x, t->hard[k].distance);
@@ -1179,6 +1338,11 @@ static bool sweep(const function *f, int threads) {
         printf("  not correctly rounded %llu, lc_%s %llu, oracle %llu, undecided %llu",
                (unsigned long long)all.not_rounded[0], f->name, (unsigned long long)all.not_rounded[1],
                (unsigned long long)all.not_rounded[2], (unsigned long long)all.undecided);
+    if (f->kind == V_FPP) {
+        const function *one, *two;
+        pair_of(f, &one, &two);
+        printf("  %llu not the bits of %s and %s", (unsigned long long)all.unpaired, one->name, two->name);
+    }
     printf("  hash %016llx  %.1f s\n", (unsigned long long)all.hash, seconds);
     if (hardest) {
         printf("  %s: the %d inputs nearest a halfway point, by %s's reference, nearest first:\n",
@@ -1458,6 +1622,12 @@ static void print_cases(const function *f) {
                    (unsigned long long)r, x, y, z, dfrom(r));
         }
         return;
+    case V_FPP: {
+        const function *one, *two;
+        pair_of(f, &one, &two);
+        printf("/* none: a suite checks %s on the cases of %s and %s */\n", f->name, one->name, two->name);
+        return;
+    }
     }
 }
 

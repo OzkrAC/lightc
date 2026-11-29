@@ -90,6 +90,25 @@ static void test_exp_log(void) {
     TEST_ASSERT_EXACT(__builtin_log2f(f_four), 2.0f);
 }
 
+/* Each a call too, to sinf and cosf: their arguments are two variables, so
+ * no compiler joins them. Each result is the correctly rounded one, as in
+ * tests/data/math_trig_cases.h: sin 2 and cos 4. */
+static void test_sin_cos(void) {
+    TEST_ASSERT_EXACT(__builtin_sinf(f_two), 0x1.d18f6ep-1f);
+    TEST_ASSERT_EXACT(__builtin_cosf(f_four), -0x1.4eaa6p-1f);
+}
+
+/* A sine and a cosine of one argument, read once: GCC at -O2 joins the two
+ * into one call of sincosf, and so does clang under -fno-math-errno, while
+ * at -O0 both call sinf and cosf. Both results are the correctly rounded
+ * ones: sin 0.5 and cos 0.5. */
+static void test_sin_cos_joined(void) {
+    float x = f_half;
+    float s = __builtin_sinf(x), c = __builtin_cosf(x);
+    TEST_ASSERT_EXACT(s, 0x1.eaee88p-2f);
+    TEST_ASSERT_EXACT(c, 0x1.c1528p-1f);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -100,5 +119,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_min_max);
     TEST_RUN(test_sign_and_scale);
     TEST_RUN(test_exp_log);
+    TEST_RUN(test_sin_cos);
+    TEST_RUN(test_sin_cos_joined);
     return test_main();
 }

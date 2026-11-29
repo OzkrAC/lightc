@@ -244,5 +244,19 @@ They are functions of `liblightc.a`, not `static inline`: no target has an instr
 
 `tools/math-sweep.c` checks each over all 2^32 floats against the host's float functions, within 1 ulp, as glibc's are not correctly rounded, and with `-r` against the host's `long double` functions, which tell the correctly rounded result. `tests/test_math_exp.c` checks both forms on the hard cases in `tests/data/math_exp_cases.h`, bit for bit: the thresholds, the inputs around 1, and those whose results lie nearest a halfway point between two floats, which `build/math-sweep -h` finds. It also hashes the results of 2^18 floats spread over all of them, and compares the hash with the sweep's on x86_64.
 
+### Sines and cosines {#math-trig}
+
+`lc_sinf(x)` and `lc_cosf(x)` are `<math.h>`'s `sinf` and `cosf`, of `x` in radians, and `lc_sincosf(x, &s, &c)` stores both, as the `sincosf` of GNU libcs does, with the bits of `lc_sinf(x)` and `lc_cosf(x)`. Each is correctly rounded for every float, as the exponentials are, so within half an ulp, where lightc promises 1 ulp. `x` is reduced by multiples of 2π with enough bits of π for every float, so a huge `x` is as correctly rounded as a small one, also the floats nearest a multiple of π/2, whose sine or cosine is nearest 0. The bits are the same on x86_64 and aarch64; no `errno` is set and no FP flag is read, and the default FP environment is assumed.
+
+| Function | Special values |
+|---|---|
+| `lc_sinf(x)` | `x` itself, `-0` for `-0`, for every `x` of magnitude up to 0x1.d12edp-12, about 0.000444 |
+| `lc_cosf(x)` | 1 for every `x` of magnitude up to 2^-12, ±0 among them |
+| `lc_sincosf(x, &s, &c)` | `lc_sinf(x)` in `s` and `lc_cosf(x)` in `c` |
+
+Each gives a NaN for an infinity, and a quiet NaN for a NaN. They are functions of `liblightc.a`, as the exponentials are, and `liblightc.a` also defines `sinf`, `cosf` and `sincosf`, the same functions under the standard names, which no lightc header declares: GCC and clang call `sinf` for `__builtin_sinf`, and at `-O2` both join a sine and a cosine of the same argument into one call of `sincosf`, which is why `lc_sincosf` takes `sincosf`'s pointers. Each multiplies the float's significand by 128/(2π) in integers, which gives the multiple of 2π/128 nearest `x` and the rest, |r| at most π/128, to about 80 bits; then a table of sin(2πk/128) and the Taylor series of sin r and cos r give the result in double, within about 2^-61 of the exact value, which is rounded once to a float.
+
+`tools/math-sweep.c` checks `sinf` and `cosf` over all 2^32 floats against the host's float functions, within 1 ulp, and with `-r` against the host's `long double` functions; it checks `sincosf` over all 2^32 floats against the host's `sincosf`, and against the bits of `sinf` and `cosf`, which it must give. `tests/test_math_trig.c` checks both forms of `sinf` and `cosf` bit for bit on the hard cases in `tests/data/math_trig_cases.h`, and both forms of `sincosf` on the same cases: huge arguments, the floats nearest a multiple of π/2, the edges of the small arguments, and those whose results lie nearest a halfway point between two floats. It also hashes the results of 2^18 floats of each function, and compares the hashes with the sweep's on x86_64.
+
 {.source}
-Header `include/lightc/math.h`, whose functions are each `static inline` but for the exponentials and logarithms; the standard names in `src/math_exact.c`, and the exponentials and logarithms in `src/math_exp.c`. `tests/test_math.c` is built twice, as `test_math` and, with `-O3 -ffast-math`, as `test_math_fast`; `tests/test_math_builtins.c` four times, at `-O0` and `-O2`, with and without `-fno-math-errno`.
+Header `include/lightc/math.h`, whose functions are each `static inline` but for the exponentials and logarithms, the sines and the cosines; the standard names in `src/math_exact.c`, the exponentials and logarithms in `src/math_exp.c`, and the sines and cosines in `src/math_trig.c`. `tests/test_math.c` is built twice, as `test_math` and, with `-O3 -ffast-math`, as `test_math_fast`; `tests/test_math_builtins.c` four times, at `-O0` and `-O2`, with and without `-fno-math-errno`.

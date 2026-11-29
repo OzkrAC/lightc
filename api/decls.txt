@@ -121,6 +121,7 @@ lightc/log.h: void lc_log_string(lc_log_level level, const char *message, size_t
 lightc/math.h: [[gnu::const]] static inline double lc_ceil(double x);
 lightc/math.h: [[gnu::const]] static inline float lc_ceilf(float x);
 lightc/math.h: [[gnu::const]] static inline float lc_copysignf(float x, float y);
+lightc/math.h: [[gnu::const]] float lc_cosf(float x);
 lightc/math.h: [[gnu::const]] static inline double lc_double_from_bits(uint64_t bits);
 lightc/math.h: [[gnu::const]] static inline bool lc_double_isfinite(double x);
 lightc/math.h: [[gnu::const]] static inline bool lc_double_isinf(double x);
@@ -156,6 +157,8 @@ lightc/math.h: [[gnu::const]] static inline float lc_rintf(float x);
 lightc/math.h: [[gnu::const]] static inline double lc_round(double x);
 lightc/math.h: [[gnu::const]] static inline float lc_roundf(float x);
 lightc/math.h: [[gnu::const]] static inline float lc_scalbnf(float x, int n);
+lightc/math.h: void lc_sincosf(float x, float *sine, float *cosine);
+lightc/math.h: [[gnu::const]] float lc_sinf(float x);
 lightc/math.h: [[gnu::const]] static inline double lc_sqrt(double x);
 lightc/math.h: [[gnu::const]] static inline float lc_sqrtf(float x);
 lightc/math.h: [[gnu::const]] static inline double lc_trunc(double x);
