@@ -186,8 +186,21 @@
     X(LC_STATX_ATTR_MOUNT_ROOT, STATX_ATTR_MOUNT_ROOT)                      \
     X(LC_STATX_ATTR_VERITY, STATX_ATTR_VERITY)                              \
     X(LC_STATX_ATTR_DAX, STATX_ATTR_DAX)                                    \
+    /* <lightc/memory.h> */                                                 \
+    X(LC_AT_NULL, AT_NULL) X(LC_AT_EXECFD, AT_EXECFD)                       \
+    X(LC_AT_PHDR, AT_PHDR) X(LC_AT_PHENT, AT_PHENT)                         \
+    X(LC_AT_PHNUM, AT_PHNUM) X(LC_AT_PAGESZ, AT_PAGESZ)                     \
+    X(LC_AT_BASE, AT_BASE) X(LC_AT_FLAGS, AT_FLAGS)                         \
+    X(LC_AT_ENTRY, AT_ENTRY) X(LC_AT_UID, AT_UID) X(LC_AT_EUID, AT_EUID)    \
+    X(LC_AT_GID, AT_GID) X(LC_AT_EGID, AT_EGID)                             \
+    X(LC_AT_PLATFORM, AT_PLATFORM) X(LC_AT_HWCAP, AT_HWCAP)                 \
+    X(LC_AT_CLKTCK, AT_CLKTCK) X(LC_AT_SECURE, AT_SECURE)                   \
+    X(LC_AT_RANDOM, AT_RANDOM) X(LC_AT_HWCAP2, AT_HWCAP2)                   \
+    X(LC_AT_RSEQ_FEATURE_SIZE, AT_RSEQ_FEATURE_SIZE)                        \
+    X(LC_AT_RSEQ_ALIGN, AT_RSEQ_ALIGN) X(LC_AT_EXECFN, AT_EXECFN)           \
+    X(LC_AT_SYSINFO_EHDR, AT_SYSINFO_EHDR)                                  \
+    X(LC_AT_MINSIGSTKSZ, AT_MINSIGSTKSZ)                                    \
     /* src/kernel.h */                                                      \
-    X(LC_AT_NULL, AT_NULL) X(LC_AT_PAGESZ, AT_PAGESZ)                       \
     X(SOCK_CLOEXEC, O_CLOEXEC)
 
 /*
@@ -520,6 +533,7 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 
 #include <lightc/event.h>
 #include <lightc/io.h>
+#include <lightc/memory.h>
 #include <lightc/signal.h>
 #include <lightc/socket.h>
 #include <lightc/syscall.h>

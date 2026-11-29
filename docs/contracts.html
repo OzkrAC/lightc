@@ -34,6 +34,18 @@ What a program built on lightc can count on, and what it must do itself. Each de
 
 lightc's own regress run needs lld on aarch64, where GNU ld 2.42 does not pack relative relocations: `configure` links `LIB-relr`'s plugin, which needs `DT_RELR`, with lld, and without lld `LIB-relr` fails.
 
+## Startup data {#startup}
+
+| Default | Enforced by |
+|---|---|
+| `lc_runtime_argc`, `lc_runtime_argv` and `lc_runtime_envp` give the arguments and the environment `_start` passes `main`, in any function. `lc_env_get` finds a variable by the first entry `NAME=value` of its name, as `getenv` does: an entry with no `=` defines no variable, and a name that is empty or holds an `=` or a NUL gives `LC_ERR_INVAL`. | `test_runtime`: `test_accessors_give_mains_arguments`, `test_env_get_finds_what_the_runner_sets` |
+| `lc_auxv_get` gives each entry of the auxiliary vector the kernel passed at exec, as `/proc/self/auxv` lists it, and `LC_ERR_NOENT` for a type the vector lacks. | `test_runtime`: `test_auxv_matches_proc_self_auxv` |
+| They point into the stack the kernel set up at exec, which stays until the process exits or execs: they copy and allocate nothing, and nothing sets a variable. Before `lc_runtime_init` runs, and in a copy of lightc that lightc's `_start` did not start, they give no argument, no variable and no entry. | `test_runtime`: `test_before_init_startup_data_is_empty` |
+| They make no system call and touch no state of the library, so a signal handler and the child of a raw clone can call them. | `test_index`: `test_memory_h` |
+| A signal frame of the `AT_MINSIGSTKSZ` bytes the kernel gives, or of the arch's `MINSIGSTKSZ` on a kernel without it, takes at most half of a thread's stack of `LC_THREAD_MIN_STACK_SIZE` and of a coroutine's. | `test_runtime`: `test_signal_frame_fits_the_smallest_stacks` |
+
+A plugin cannot call these functions: it must not link `liblightc.a`, and `lc_library_open` gives it nothing of the program's. A program that wants a plugin to see its arguments or its environment passes `lc_runtime_argv()` or `lc_runtime_envp()` to a function of the plugin. `AT_MINSIGSTKSZ` is the largest frame the machine can make, which grows with its vector registers: on x86_64 it counts AVX-512's state and AMX's 8 KiB of tiles where the CPU has them, though only a thread that has asked for the tiles with `arch_prctl(ARCH_REQ_XCOMP_PERM)` and used them makes frames that large.
+
 ## Plugins {#plugins}
 
 `lc_library_open` loads an ELF64 shared object of this arch that needs no other object: it searches none for the symbols the plugin imports.

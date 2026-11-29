@@ -79,11 +79,38 @@ The kernel loads the static ELF and enters `_start` (hand-written assembly, `arc
 
 1. clears the frame pointer for a clean backtrace base;
 2. on x86_64, points the thread pointer at a heap TLS sentinel so the first `%fs:0` read in the allocator cannot fault;
-3. calls `lc_runtime_init(stack_top)`, which scans the auxiliary vector for `AT_PAGESZ` and records the kernel's real page size;
+3. calls `lc_runtime_init(stack_top)`, which keeps pointers to `argc`, `argv`, `envp` and the auxiliary vector, for [the startup data functions](#startup-data), and records the kernel's real page size from `AT_PAGESZ`;
 4. reads `argc`, `argv`, `envp` and calls `main(argc, argv, envp)`;
 5. passes `main`'s return value to the `exit_group` syscall.
 
 There is no C runtime, so nothing runs the program's own constructors or destructors and there is no static TLS (a library loaded with `lc_library_open` does get its `DT_INIT` and `.init_array` run, and `lc_library_close` runs its `.fini_array` and `DT_FINI`, but one with thread-local storage fails to load, with `LC_ERR_UNSUPPORTED`, as does one linked with its own `liblightc.a`). A program that uses `thread_local`, or defines a function with `__attribute__((constructor))` or `__attribute__((destructor))`, fails to link with a `lightc:` message from the linker script (`lightc.ld` or `lightc-tiny.ld`; the pkg-config flags pass `lightc.ld`). Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. `main`'s signature is `int main(int argc, char **argv, char **envp)` because there is no global `environ`.
+
+### Startup data {#startup-data}
+
+`memory.h` gives the arguments, the environment and the auxiliary vector that the kernel put on the stack at exec to the whole program, not only to `main`. `lc_runtime_init` keeps a pointer to each, and the functions below read them in place: nothing is copied or allocated, and there is no `setenv`. What they point at stays valid, in every thread, until the process exits or execs. They make no system call, take no lock and write nothing, so a signal handler and the child of a raw clone can call them: `api/index.md` marks them clone-safe. Before `lc_runtime_init` runs, and in a copy of lightc that lightc's `_start` did not start, `lc_runtime_argc` gives 0, the two lists are empty, a single `NULL`, and the lookups find nothing. A plugin cannot call them, as it must not link `liblightc.a` and imports nothing from the program: a program that wants a plugin to see them passes the lists to a function of the plugin.
+
+:::member{#lc_runtime_argv}
+```c
+int    lc_runtime_argc(void);
+char **lc_runtime_argv(void);
+char **lc_runtime_envp(void);
+```
+`main`'s three arguments: the number of arguments, the arguments followed by a `NULL`, and the environment's strings followed by a `NULL`.
+:::
+
+:::member{#lc_env_get}
+```c
+[[nodiscard]] lc_result_ptr lc_env_get(const char *name, size_t length);
+```
+Find the environment variable named by the `length` bytes at `name`. `.value` points at its value, just past the `=` of its entry `NAME=value` in `envp`, a string that ends with a NUL; a variable set to the empty string has an empty one. A name the environment has twice gives its first entry, as `getenv` does, and an entry with no `=` defines no variable, so it is never found. A name that is `NULL`, empty, or holds an `=` or a NUL gives `LC_ERR_INVAL`, as no variable has such a name: `"A=B"` does not find the entry `A=B=C`. An unset name gives `LC_ERR_NOENT`.
+:::
+
+:::member{#lc_auxv_get}
+```c
+[[nodiscard]] lc_result lc_auxv_get(uint64_t type);
+```
+Find the auxiliary vector's entry of type `type`, an `LC_AT_*` constant of `memory.h` (`LC_AT_PAGESZ`, `LC_AT_HWCAP`, `LC_AT_HWCAP2`, `LC_AT_RANDOM`, `LC_AT_SECURE`, `LC_AT_SYSINFO_EHDR`, `LC_AT_MINSIGSTKSZ`, `LC_AT_EXECFN` and the others Linux gives on x86_64 and aarch64) or any other number. `.value` is an `int64_t` that holds the entry's 64 bits, a number or an address: cast it to `uint64_t`, or to a pointer through `uintptr_t`, to read it, as both conversions give the bits back unchanged. A type the vector has twice gives its first entry. A type it lacks, and `LC_AT_NULL`, which only ends it, give `LC_ERR_NOENT`; which entries a kernel gives depends on its version, as `AT_MINSIGSTKSZ` comes on x86_64 only from Linux 5.14.
+:::
 
 ### Exit {#exit}
 

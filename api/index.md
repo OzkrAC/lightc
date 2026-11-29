@@ -156,8 +156,13 @@ Every public function of lightc, one row each. `sh tools/api-snapshot.sh` writes
 | `lc_arena_get_stats` | `lightc/memory.h` | `static inline void lc_arena_get_stats(const lc_arena *arena, lc_arena_stats *stats);` | Collect arena statistics into a stats struct. | — | module | none | yes |
 | `lc_arena_get_used` | `lightc/memory.h` | `[[gnu::pure]] static inline size_t lc_arena_get_used(const lc_arena *arena);` | How many bytes are currently in use. | — | module | none | yes |
 | `lc_arena_reset` | `lightc/memory.h` | `static inline void lc_arena_reset(lc_arena *arena);` | Reset the arena — all memory is "freed" but stays mapped. | — | module | none | yes |
+| `lc_auxv_get` | `lightc/memory.h` | `[[nodiscard]] lc_result lc_auxv_get(uint64_t type);` | Find the entry of type `type`, an LC_AT_* or any other number, in the auxiliary vector the kernel gave the program at exec. | `.error` | module | none | yes |
+| `lc_env_get` | `lightc/memory.h` | `[[nodiscard]] lc_result_ptr lc_env_get(const char *name, size_t length);` | Find the environment variable named by the `length` bytes at `name` among those the program was started with. | `.error` | module | none | yes |
 | `lc_free_pages` | `lightc/memory.h` | `void lc_free_pages(void *ptr, size_t count);` | Free `count` pages starting at `ptr`. | — | module | munmap | yes |
-| `lc_runtime_init` | `lightc/memory.h` | `void lc_runtime_init(void *stack_top);` | Walk the process's auxiliary vector for AT_PAGESZ and cache it. | — | module | none | no: writes runtime_page_size |
+| `lc_runtime_argc` | `lightc/memory.h` | `int lc_runtime_argc(void);` | The number of arguments the program was started with: main's argc. | — | module | none | yes |
+| `lc_runtime_argv` | `lightc/memory.h` | `char **lc_runtime_argv(void);` | The arguments the program was started with: main's argv, lc_runtime_argc() strings and a NULL. | — | module | none | yes |
+| `lc_runtime_envp` | `lightc/memory.h` | `char **lc_runtime_envp(void);` | The environment the program was started with: main's envp, a list of strings, each NAME=value by convention, that ends with a NULL. | — | module | none | yes |
+| `lc_runtime_init` | `lightc/memory.h` | `void lc_runtime_init(void *stack_top);` | Keep the startup data that the kernel left on the stack at exec, argc, argv, envp and the auxiliary vector, and the page size its AT_PAGESZ gives. | — | module | none | no: writes runtime_argc |
 | `lc_runtime_page_size` | `lightc/memory.h` | `size_t lc_runtime_page_size(void);` | The kernel's actual page size (AT_PAGESZ), captured once at startup by lc_runtime_init (called from _start). | — | module | none | yes |
 | `lc_print_byte_hex` | `lightc/print.h` | `void lc_print_byte_hex(int32_t fd, uint8_t value);` | Print a single byte as two hex digits (no prefix). | — | module | write | yes |
 | `lc_print_char` | `lightc/print.h` | `void lc_print_char(int32_t fd, char c);` | Print a single character. | — | module | write | yes |

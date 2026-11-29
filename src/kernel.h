@@ -204,11 +204,6 @@ struct iovec {
 #define ARCH_SET_FS 0x1002
 #endif
 
-/* --- The auxiliary vector (<linux/auxvec.h>), for memory.c --- */
-
-#define LC_AT_NULL    0
-#define LC_AT_PAGESZ  6
-
 /* --- Signals (<asm/signal.h>), for signal.c --- */
 
 /* SA_RESTORER flag — required on x86_64, not used on aarch64 */

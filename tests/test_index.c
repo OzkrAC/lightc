@@ -708,6 +708,49 @@ static int32_t event_fd(uint32_t initial) { return (int32_t)lc_event_fd_create(i
 static void case_lc_event_fd_create(void) { enter(); (void)lc_event_fd_create(0, 0); }
 static void case_lc_event_fd_write(void) { int32_t fd = event_fd(0); enter(); (void)lc_event_fd_write(fd, 1); }
 static void case_lc_event_fd_read(void) { int32_t fd = event_fd(1); uint64_t n; enter(); (void)lc_event_fd_read(fd, &n); }
+/* lightc/memory.h: the startup data is the child's copy of the suite's,
+ * which _start initialized. Each case of an arena function makes its own
+ * arena first. lc_runtime_init gets a stack of its own, which it keeps a
+ * pointer to: the child ends when the case returns. */
+
+static void case_lc_runtime_page_size(void) { enter(); (void)lc_runtime_page_size(); }
+static void case_lc_runtime_init(void) {
+    uint64_t stack[] = { 0, 0, 0, LC_AT_PAGESZ, lc_runtime_page_size(), LC_AT_NULL, 0 };
+    enter();
+    lc_runtime_init(stack);
+}
+static void case_lc_runtime_argc(void) { enter(); (void)lc_runtime_argc(); }
+static void case_lc_runtime_argv(void) { enter(); (void)lc_runtime_argv(); }
+static void case_lc_runtime_envp(void) { enter(); (void)lc_runtime_envp(); }
+static void case_lc_auxv_get(void) { enter(); (void)lc_auxv_get(LC_AT_PAGESZ); (void)lc_auxv_get(1000); }
+static void case_lc_env_get(void) { enter(); (void)lc_env_get("PATH", 4); (void)lc_env_get("LIGHTC_UNSET", 12); }
+static void case_lc_allocate_pages(void) { enter(); (void)lc_allocate_pages(1); }
+static void case_lc_free_pages(void) {
+    lc_result_ptr pages = lc_allocate_pages(1);
+    enter();
+    if (pages.error == 0) lc_free_pages(pages.value, 1);
+}
+static void case_lc_arena_create(void) { enter(); (void)lc_arena_create(4096); }
+static void case_lc_arena_destroy(void) { lc_arena a = lc_arena_create(4096); enter(); lc_arena_destroy(&a); }
+static void case_lc_arena_allocate(void) { lc_arena a = lc_arena_create(4096); enter(); (void)lc_arena_allocate(&a, 16); }
+static void case_lc_arena_allocate_aligned(void) {
+    lc_arena a = lc_arena_create(4096);
+    enter();
+    (void)lc_arena_allocate_aligned(&a, 16, 64);
+}
+static void case_lc_arena_reset(void) { lc_arena a = lc_arena_create(4096); enter(); lc_arena_reset(&a); }
+static void case_lc_arena_get_used(void) { lc_arena a = lc_arena_create(4096); enter(); (void)lc_arena_get_used(&a); }
+static void case_lc_arena_get_remaining(void) {
+    lc_arena a = lc_arena_create(4096);
+    enter();
+    (void)lc_arena_get_remaining(&a);
+}
+static void case_lc_arena_get_stats(void) {
+    lc_arena a = lc_arena_create(4096);
+    lc_arena_stats stats;
+    enter();
+    lc_arena_get_stats(&a, &stats);
+}
 
 /* --- The table --- */
 
@@ -789,6 +832,11 @@ static const index_case cases[] = {
     CASE(lc_probe_kernel),
 
     CASE(lc_event_fd_create), CASE(lc_event_fd_write), CASE(lc_event_fd_read),
+    CASE(lc_runtime_page_size), CASE(lc_runtime_init), CASE(lc_runtime_argc), CASE(lc_runtime_argv),
+    CASE(lc_runtime_envp), CASE(lc_auxv_get), CASE(lc_env_get), CASE(lc_allocate_pages),
+    CASE(lc_free_pages), CASE(lc_arena_create), CASE(lc_arena_destroy), CASE(lc_arena_allocate),
+    CASE(lc_arena_allocate_aligned), CASE(lc_arena_reset), CASE(lc_arena_get_used),
+    CASE(lc_arena_get_remaining), CASE(lc_arena_get_stats),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -799,6 +847,7 @@ static const char *const covered[] = {
     "lightc/signal.h", "lightc/print.h", "lightc/log.h",
     "lightc/probe.h",
     "lightc/event.h",
+    "lightc/memory.h",
 };
 
 /* --- Running a case --- */
@@ -965,6 +1014,7 @@ static void test_print_h(void)    { check_header("lightc/print.h"); }
 static void test_log_h(void)      { check_header("lightc/log.h"); }
 static void test_probe_h(void)    { check_header("lightc/probe.h"); }
 static void test_event_h(void)    { check_header("lightc/event.h"); }
+static void test_memory_h(void)   { check_header("lightc/memory.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1021,5 +1071,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_log_h);
     TEST_RUN(test_probe_h);
     TEST_RUN(test_event_h);
+    TEST_RUN(test_memory_h);
     return test_main();
 }

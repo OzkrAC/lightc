@@ -171,7 +171,12 @@ lightc/memory.h: static inline void lc_arena_get_stats(const lc_arena *arena, lc
 lightc/memory.h: [[gnu::pure]] static inline size_t lc_arena_get_used(const lc_arena *arena);
 lightc/memory.h: static inline void lc_arena_reset(lc_arena *arena);
 lightc/memory.h: typedef struct { ... } lc_arena_stats;
+lightc/memory.h: [[nodiscard]] lc_result lc_auxv_get(uint64_t type);
+lightc/memory.h: [[nodiscard]] lc_result_ptr lc_env_get(const char *name, size_t length);
 lightc/memory.h: void lc_free_pages(void *ptr, size_t count);
+lightc/memory.h: int lc_runtime_argc(void);
+lightc/memory.h: char **lc_runtime_argv(void);
+lightc/memory.h: char **lc_runtime_envp(void);
 lightc/memory.h: void lc_runtime_init(void *stack_top);
 lightc/memory.h: size_t lc_runtime_page_size(void);
 lightc/print.h: void lc_print_byte_hex(int32_t fd, uint8_t value);

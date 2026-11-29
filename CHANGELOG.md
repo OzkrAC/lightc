@@ -29,6 +29,7 @@ Changes since 0.2.0-rc1.
 - `lc_kernel_clone` with `CLONE_VM` and without `CLONE_VFORK` adds `CLONE_SETTLS` with the heap's TLS sentinel, so the child makes a heap state of its own instead of running on the caller's thread's. With `CLONE_VFORK` the child runs on the caller's, which waits. A `CLONE_SETTLS` the caller passes now sets the sentinel instead of 0, or 0 where the program links no heap.o, as on aarch64 one that never allocates does.
 - With `CLONE_VFORK` and without `CLONE_VM`, the caller holds the heap's locks until the child execs or exits. Every other thread of the caller that needs one of them spins on it at full CPU until then, so the child must not wait for such a thread.
 - `lc_kernel_fork` and `lc_kernel_clone` can now make gettid, madvise and munmap, and write and exit_group on a broken heap state. A program whose threads never allocated makes none of them. `api/index.md` no longer calls them clone-safe.
+- `lc_runtime_init(stack_top)` now keeps pointers to the `argc`, `argv`, `envp` and auxiliary vector of the stack it is given, where it read only `AT_PAGESZ`, for the startup data functions under Added. `_start`'s call is as before. A program or test that calls it with a stack it built must keep that stack for as long as those functions are used.
 
 ### Fixed
 
@@ -69,10 +70,12 @@ Changes since 0.2.0-rc1.
 - `lio_loop_create_ex()` in `<lightio/lightio.h>`, `[[nodiscard]]`, creates a loop as `lio_loop_create` does. It returns an `lc_result_ptr` whose `.error` says why one cannot be made, where `lio_loop_create` returns `NULL`: `LC_ERR_NOMEM`, or the errno of `io_uring_setup`, such as `LC_ERR_NOSYS`, `LC_ERR_PERM` or `LC_ERR_MFILE`.
 - The Async I/O section of `docs/contracts.html` says what `lio_loop_run_threaded` reports, with its regress programs.
 - `docs/heap.html#fork` describes the fork hooks and what each clone flag does to the heap. The Fork section of `docs/contracts.html` gives the defaults with the tests that enforce them.
+- The startup data, anywhere in a program, in `<lightc/memory.h>`. `lc_runtime_argc()`, `lc_runtime_argv()` and `lc_runtime_envp()` give what `_start` passed `main`. `lc_env_get(name, length)` finds an environment variable and points at its value in `envp`. `lc_auxv_get(type)` gives an entry of the auxiliary vector. The `LC_AT_*` types Linux gives on x86_64 and aarch64 come with them, among them `LC_AT_PAGESZ`, `LC_AT_HWCAP`, `LC_AT_HWCAP2`, `LC_AT_RANDOM`, `LC_AT_SECURE`, `LC_AT_EXECFN`, `LC_AT_SYSINFO_EHDR` and `LC_AT_MINSIGSTKSZ`. `lc_auxv_get`'s `.value` holds the entry's 64 bits, to be cast to `uint64_t` or, through `uintptr_t`, to a pointer, and its error is `LC_ERR_NOENT` for a type the vector lacks. `lc_env_get` gives the first entry of a name set twice, as `getenv` does, and never finds an entry without `=`. It returns `LC_ERR_INVAL` for a name that is empty or holds an `=` or a NUL, and `LC_ERR_NOENT` for an unset one. Nothing is copied or allocated, and there is no `setenv`: the pointers point into the stack the kernel set up at exec, which stays until the process exits or execs. The five functions make no system call and are clone-safe. Before `lc_runtime_init` runs, and in a copy of lightc that lightc's `_start` did not start, they give no argument, no variable and no entry.
+- `docs/contracts.html` has a Startup data section, and `docs/guide.html` documents the new functions.
 
 ### Build and CI
 
-- `ninja test` runs 490 tests in 32 suites.
+- `ninja test` runs 504 tests in 33 suites.
 - `tests/test.h` gains float assertions, for the math functions and for programs that test numeric kernels: `TEST_ASSERT_EXACT(a, b)` compares bit for bit, with any NaN equal to any NaN; `TEST_ASSERT_ULP(a, b, n)` compares by ulp distance, with +0 and -0 as one value and an infinity matching only itself; and `TEST_ASSERT_NEAR(a, b, abs, rel)` holds within max(abs, rel × max(|a|, |b|)). Their `_ARRAY` forms give how many elements failed, the first, and the worst over the whole array. Each takes two floats or two doubles, has a `TEST_REQUIRE_*` twin, and on failure prints both values as 9-digit decimals and in hex bits, with the distance or the error and the bound. `test_harness` checks each passing and failing, the ulp distance across zero and between subnormals, and the worst element of the array forms.
 - The new `test_math` checks each classification macro of `<lightc/math.h>`, and the function it calls for each type, on the special values of float and double, and checks the bits of each constant. `test_math_fast` is the same suite compiled with `-O3 -ffast-math`, without the tests that do arithmetic on a NaN, an infinity or a signed zero.
 - `test_io` checks the type and size that `lc_file_stat_at` gives for a FIFO, an AF_UNIX socket bound to a path, a `/proc` file, a sysfs attribute and a file of mode 0200, the `/proc` and sysfs ones against fstat, and that the reserved bytes of `lc_file_info` stay 0. `test_index` covers the three new functions.
@@ -110,6 +113,9 @@ Changes since 0.2.0-rc1.
 - New gating regress programs `HEAP-fork-locks` and `HEAP-fork-identity`, the latter with 7 tests. The faultinject job also runs `HEAP-fork-locks` with `LC_CHAOS`.
 - `ci/consumer.sh` checks that `process.o` names the heap's fork hooks and its TLS sentinel as weak references, and on aarch64 that a program that forks and clones but never allocates links neither heap.o nor thread.o.
 - Under qemu-user, `test_heap` skips 3 tests and `HEAP-fork-identity` 5, as `ci/qemu-skips.txt` pins.
+- The new `test_runtime` checks the startup data against what `main` was given, and every auxiliary vector entry against `/proc/self/auxv`. It checks `lc_env_get` in a copy of the suite that it executes with an environment of its own choosing, and on stacks built by hand in a second copy of `src/memory.c`, which also shows what the functions give before `lc_runtime_init`. It fails if a signal frame of `AT_MINSIGSTKSZ` bytes would take more than half of a thread stack of `LC_THREAD_MIN_STACK_SIZE` or of a coroutine's.
+- `test_index` now covers `<lightc/memory.h>`. Under qemu-user it skips ten tests, as `ci/qemu-skips.txt` pins.
+- `tests/abi_check.c` checks each `LC_AT_*` against the UAPI's `AT_*` on both arches.
 
 ## 0.2.0-rc1
 
