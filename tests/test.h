@@ -50,15 +50,67 @@
  *
  * Arguments name the tests to run: `build/test_heap test_a test_b` runs only
  * those two, in the suite's order. A name that matches no test fails the
- * suite. Some tests rely on what earlier tests in their suite did, so a test
- * run alone can fail where the whole suite passes.
+ * suite.
+ *
+ * Each test runs in a child process of its own: TEST_RUN forks the suite,
+ * from its main thread, runs the test in the child and waits for it. So a
+ * test starts with the memory, file descriptors, signal handlers, atexit
+ * table, fault rules and chaos state the suite had before its first test,
+ * whatever the tests before it did, and a test run alone behaves as in the
+ * whole suite. What a test changes ends with its child, and so do the
+ * threads it leaves running. Set up what several tests share in main,
+ * before the first TEST_RUN, or in each test; main must start no thread
+ * that runs on while it forks. The child is in the suite's process group,
+ * and writes its output itself, so a test's lines come out as they did,
+ * between its RUN line and the next. A check that fails in a process the
+ * test forked prints its FAIL line there but counts for no test, and a
+ * process the test forked that returns from the test's function, as after
+ * a TEST_REQUIRE_* that failed in it, exits there with status 1 if a check
+ * failed in it and 0 otherwise, so it does not go on to run the rest of
+ * the suite.
+ *
+ * A test fails when its child dies, by a signal or by ending the process,
+ * before the test returns: "FILE:LINE: FAIL:" at its TEST_RUN then says
+ * how, naming the signal, as in "killed by SIGSEGV". A test may take
+ * TEST_TIMEOUT_MS milliseconds, 10 s unless the suite defines another
+ * limit before it includes test.h. TEST_RUN_TIMEOUT(test_fn, ms) runs one
+ * test with a limit of its own, and 0 sets none. A test still running at
+ * its limit is killed with SIGKILL and fails, with a FAIL line that says
+ * so and how long it ran. Either way the suite goes on to its next test.
+ * LIGHTC_TEST_CASE_TIMEOUT=SECONDS in the environment, a whole number
+ * below 100000000, replaces every limit, and 0 sets none, as for a run
+ * under a debugger (which then follows the child: `set follow-fork-mode
+ * child` in gdb). Any other value is a mistake, and the suite then exits
+ * with status 2. The limit is kept with an interval timer of the suite's
+ * process (ITIMER_REAL) and a SIGALRM handler there while a test runs, so
+ * main must not set either itself; the tests themselves may use both,
+ * in their own children.
+ *
+ * Death tests: TEST_EXPECT_SIGNAL(sig) in a test says that its process is
+ * to be killed by signal sig, such as LC_SIGSEGV, and TEST_EXPECT_EXIT(code)
+ * that it is to end itself, as lc_exit or lc_kernel_exit do, with exit
+ * status code, 0 to 255. Put it before what ends the process. The test
+ * then passes only if its process ends so, with no check failed; if it
+ * returns, or ends another way, it fails with a FAIL line that says what
+ * was expected and what happened. A test that calls TEST_SKIP is skipped
+ * as any other. The last TEST_EXPECT_* of a test counts. Either may be
+ * called in any thread of the test's process and in a signal handler, as
+ * they make no system call but getpid, and a write for the FAIL line of a
+ * signal or status out of range, and otherwise only store to memory; a
+ * check that fails in a signal handler counts too. So a handler that must
+ * run before the signal kills the process can call TEST_EXPECT_SIGNAL
+ * itself: if it does not run, the test fails, killed by a signal it did
+ * not expect.
  */
 
 #ifndef LIGHTC_TEST_H
 #define LIGHTC_TEST_H
 
+#include <lightc/memory.h>
 #include <lightc/print.h>
+#include <lightc/signal.h>
 #include <lightc/string.h>
+#include <lightc/syscall.h>
 #include <lightc/types.h>
 
 /* --- Globals for tracking test results --- */
@@ -79,6 +131,44 @@ static bool   _test_name_matched[TEST_MAX_NAMES];
 /* File descriptor for output (stdout = 1) */
 #define TEST_FD 1
 
+/* How long a test may run, in milliseconds, unless TEST_RUN_TIMEOUT or
+ * LIGHTC_TEST_CASE_TIMEOUT gives it another limit. */
+#ifndef TEST_TIMEOUT_MS
+#define TEST_TIMEOUT_MS 10000
+#endif
+
+/* What the process of the test that runs tells TEST_RUN, which waits for it
+ * in the suite's process: a page of memory they share, MAP_SHARED, which
+ * each process that runs tests maps for itself. Only the test's own
+ * process writes it, the one TEST_RUN forked, which is the process whose
+ * pid is `owner`: not one the test forks in turn. */
+typedef struct {
+    int32_t     owner;              /* the pid of the test's process */
+    int32_t     failed;             /* the FAIL lines it printed, as they come */
+    int32_t     returned;           /* the test's function returned */
+    int32_t     failed_at_return;   /* _test_current_failed then */
+    int32_t     skipped_at_return;  /* _test_current_skipped then */
+    int32_t     expect;             /* _TEST_EXPECT_SIGNAL or _TEST_EXPECT_EXIT, or 0 */
+    int32_t     expect_value;       /* the signal or the exit status expected */
+    int32_t     expect_line;        /* where the TEST_EXPECT_* is */
+    const char *expect_file;
+    const char *expect_text;        /* "TEST_EXPECT_SIGNAL(LC_SIGABRT)" */
+} _test_case_report;
+
+enum { _TEST_EXPECT_SIGNAL = 1, _TEST_EXPECT_EXIT = 2 };
+
+static volatile _test_case_report *_test_report = NULL;
+static int32_t _test_report_process = 0;        /* the pid that mapped it */
+
+/* The limit LIGHTC_TEST_CASE_TIMEOUT gives every test, in milliseconds, 0
+ * for none, or -1 when it is not set. */
+static int64_t _test_timeout_override_ms = -1;
+
+/* Whether the caller is the process of the test that runs. */
+static inline bool _test_in_case_process(void) {
+    return _test_report != NULL && _test_report->owner == lc_kernel_get_process_id();
+}
+
 /* --- Internal helpers --- */
 
 static inline void _test_print_text(const char *s) {
@@ -93,12 +183,15 @@ static inline void _test_print_location(const char *file, int line) {
     _test_print_text(": ");
 }
 
-/* Print the FAIL line up to the expression, without the newline. */
+/* Print the FAIL line up to the expression, without the newline. In the
+ * test's process the failure is counted where TEST_RUN reads it too, so it
+ * counts even if the process then dies. */
 static inline void _test_fail_start(const char *file, int line, const char *expr) {
     _test_print_location(file, line);
     _test_print_text("FAIL: ");
     _test_print_text(expr);
     _test_current_failed++;
+    if (_test_in_case_process()) _test_report->failed++;
 }
 
 static inline void _test_fail(const char *file, int line, const char *expr) {
@@ -713,10 +806,116 @@ static inline bool _test_fp_assert_array(const char *file, int line, const char 
         return;                                                     \
     } while (0)
 
+/* --- Death tests: how the test's process is to end --- */
+
+#define TEST_EXPECT_SIGNAL(sig)                                     \
+    _test_expect(_TEST_EXPECT_SIGNAL, (sig), "TEST_EXPECT_SIGNAL(" #sig ")", __FILE__, __LINE__)
+
+#define TEST_EXPECT_EXIT(code)                                      \
+    _test_expect(_TEST_EXPECT_EXIT, (code), "TEST_EXPECT_EXIT(" #code ")", __FILE__, __LINE__)
+
+/* Note in the shared page how the test's process is to end. Async-signal-
+ * safe: getpid, stores, and a write for a FAIL line. */
+static inline void _test_expect(int32_t kind, int64_t value, const char *text,
+                                const char *file, int line) {
+    bool valid = kind == _TEST_EXPECT_SIGNAL ? value >= 1 && value <= LC_SIGNAL_MAX
+                                             : value >= 0 && value <= 255;
+    if (!valid) {
+        _test_fail_start(file, line, text);
+        _test_print_text(kind == _TEST_EXPECT_SIGNAL ? " (not a signal from 1 to 64)\n"
+                                                     : " (not an exit status from 0 to 255)\n");
+        return;
+    }
+    if (!_test_in_case_process()) {
+        _test_fail_start(file, line, text);
+        _test_print_text(" (outside the process TEST_RUN made for a test)\n");
+        return;
+    }
+    volatile _test_case_report *report = _test_report;
+    report->expect_value = (int32_t)value;
+    report->expect_line  = line;
+    report->expect_file  = file;
+    report->expect_text  = text;
+    report->expect       = kind;
+    /* The stores are made before whatever ends the process next. */
+    __asm__ volatile("" ::: "memory");
+}
+
+/* --- Signal names, for the FAIL lines of tests that died --- */
+
+static inline void _test_print_signal(int32_t signo) {
+    static const char *const names[] = {
+        "",        "SIGHUP",  "SIGINT",    "SIGQUIT", "SIGILL",    "SIGTRAP",   "SIGABRT",
+        "SIGBUS",  "SIGFPE",  "SIGKILL",   "SIGUSR1", "SIGSEGV",   "SIGUSR2",   "SIGPIPE",
+        "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT",   "SIGSTOP",   "SIGTSTP",
+        "SIGTTIN", "SIGTTOU", "SIGURG",    "SIGXCPU", "SIGXFSZ",   "SIGVTALRM", "SIGPROF",
+        "SIGWINCH", "SIGIO",  "SIGPWR",    "SIGSYS",
+    };
+    if (signo >= 1 && signo < (int32_t)(sizeof names / sizeof names[0])) {
+        _test_print_text(names[signo]);
+    } else {
+        _test_print_text("signal ");
+        lc_print_signed(TEST_FD, signo);
+    }
+}
+
+/* Print how a process ended, from its wait status: "was killed by
+ * SIGSEGV", "returned" or "exited with status 3". */
+static inline void _test_print_end(int32_t status, bool returned) {
+    int32_t signo = status & 0x7f;
+    if (signo != 0) {
+        _test_print_text("was killed by ");
+        _test_print_signal(signo);
+        if (status & 0x80) _test_print_text(" (core dumped)");
+    } else if (returned) {
+        _test_print_text("returned");
+    } else {
+        _test_print_text("exited with status ");
+        lc_print_signed(TEST_FD, (status >> 8) & 0xff);
+    }
+}
+
+/* --- The limit on a test's time --- */
+
+/* Parse a value of LIGHTC_TEST_CASE_TIMEOUT, a whole number of seconds
+ * below 100000000, into milliseconds. False if it is not one. */
+static inline bool _test_parse_timeout(const char *value, int64_t *ms) {
+    int64_t seconds = 0;
+    int digits = 0;
+    for (const char *c = value; *c != '\0'; c++) {
+        if (*c < '0' || *c > '9' || ++digits > 8) return false;
+        seconds = seconds * 10 + (*c - '0');
+    }
+    if (digits == 0) return false;
+    *ms = seconds * 1000;
+    return true;
+}
+
+static inline int64_t _test_now_ms(void) {
+    lc_timespec now = { 0, 0 };
+    (void)lc_kernel_get_clock(LC_CLOCK_MONOTONIC, &now);
+    return now.seconds * 1000 + now.nanoseconds / 1000000;
+}
+
+/* SIGALRM only ends the wait for the test's process, with EINTR. */
+static inline void _test_on_alarm(int signo) {
+    (void)signo;
+}
+
+/* Arm the suite's ITIMER_REAL: SIGALRM in first_ms, then every every_ms;
+ * 0 and 0 disarm it. */
+static inline void _test_set_alarm(int64_t first_ms, int64_t every_ms) {
+    int64_t timer[4] = {    /* struct itimerval: the interval, then the first */
+        every_ms / 1000, (every_ms % 1000) * 1000, first_ms / 1000, (first_ms % 1000) * 1000,
+    };
+    (void)lc_syscall3(SYS_setitimer, 0 /* ITIMER_REAL */, (int64_t)timer, 0);
+}
+
 /* --- Test runner --- */
 
 /* Start a run: clear the counts and take the names of the tests to run from
- * argv[1..argc-1]. Without it, or with no names, every test runs. */
+ * argv[1..argc-1]. Without it, or with no names, every test runs. It reads
+ * LIGHTC_TEST_CASE_TIMEOUT. */
 static inline void test_init(int argc, char **argv) {
     _test_total   = 0;
     _test_passed  = 0;
@@ -725,27 +924,197 @@ static inline void test_init(int argc, char **argv) {
     _test_names      = argv + 1;
     _test_name_count = argc > 1 ? argc - 1 : 0;
     for (int i = 0; i < TEST_MAX_NAMES; i++) _test_name_matched[i] = false;
+
+    static const char timeout_name[] = "LIGHTC_TEST_CASE_TIMEOUT";
+    _test_timeout_override_ms = -1;
+    lc_result_ptr timeout = lc_env_get(timeout_name, sizeof timeout_name - 1);
+    const char *value = timeout.error == 0 ? (const char *)timeout.value : "";
+    if (*value != '\0' && !_test_parse_timeout(value, &_test_timeout_override_ms)) {
+        _test_print_text("LIGHTC_TEST_CASE_TIMEOUT=");
+        _test_print_text(value);
+        _test_print_text(": not a whole number of seconds below 100000000\n");
+        lc_kernel_exit(2);
+    }
 }
 
 #define TEST_RUN(test_fn)                                           \
-    do {                                                            \
-        if (!_test_selected(#test_fn)) break;                       \
-        _test_current_failed = 0;                                   \
-        _test_current_skipped = 0;                                  \
-        _test_total++;                                              \
-        _test_print_text("RUN  ");                                  \
-        _test_print_text(#test_fn);                                 \
-        lc_print_newline(TEST_FD);                                  \
-        test_fn();                                                  \
-        if (_test_current_failed > 0) {                             \
-            _test_failed++;                                         \
-        } else if (_test_current_skipped) {                         \
-            _test_skipped++;                                        \
-        } else {                                                    \
-            _test_passed++;                                         \
-            _test_print_text("  OK\n");                             \
-        }                                                           \
-    } while (0)
+    _test_run(test_fn, #test_fn, TEST_TIMEOUT_MS, __FILE__, __LINE__)
+
+#define TEST_RUN_TIMEOUT(test_fn, ms)                               \
+    _test_run(test_fn, #test_fn, (ms), __FILE__, __LINE__)
+
+/* In the test's process, once the test's function has returned: report
+ * that and the counts, and exit. In a process the test forked, which
+ * returned from it too: exit, 1 if a check failed. */
+static inline void _test_case_returned(void) {
+    if (_test_in_case_process()) {
+        volatile _test_case_report *report = _test_report;
+        report->failed_at_return  = _test_current_failed;
+        report->skipped_at_return = _test_current_skipped;
+        report->returned          = 1;
+        lc_kernel_exit(0);
+    }
+    lc_kernel_exit(_test_current_failed > 0 ? 1 : 0);
+}
+
+/* Wait for the test's process `pid`, which started at start_ms, for at
+ * most limit_ms (0: no limit), and kill it at the limit. Returns its wait
+ * status, or -1 if it cannot be waited for; *killed_ms is how long it had
+ * run when the limit killed it, or -1. */
+static inline int32_t _test_wait_case(int32_t pid, int64_t start_ms, int64_t limit_ms,
+                                      int64_t *killed_ms, const char *file, int line) {
+    *killed_ms = -1;
+    lc_kernel_sigaction old_alarm = { 0 };
+    bool alarm_set = false;
+    if (limit_ms > 0 &&
+        lc_syscall4(SYS_rt_sigaction, LC_SIGALRM, 0, (int64_t)&old_alarm, 8) == 0 &&
+        lc_signal_handle(LC_SIGALRM, _test_on_alarm).error == 0) {
+        /* Once at the limit, then every 50 ms: a SIGALRM that comes before
+         * the wait below starts does not end it, and the next one does. */
+        int64_t left = limit_ms - (_test_now_ms() - start_ms);
+        _test_set_alarm(left > 0 ? left : 1, 50);
+        alarm_set = true;
+    }
+    int32_t status = -1;
+    for (;;) {
+        int32_t got = 0;
+        lc_sysret r = lc_kernel_wait_for_child(pid, &got, 0);
+        if (r == pid) {
+            status = got;
+            break;
+        }
+        if (r != -LC_ERR_INTR) {
+            _test_fail_start(file, line, "cannot wait for the test's process: ");
+            lc_print_signed(TEST_FD, r);
+            lc_print_newline(TEST_FD);
+            break;
+        }
+        int64_t ran = _test_now_ms() - start_ms;
+        if (limit_ms > 0 && ran >= limit_ms && *killed_ms < 0) {
+            *killed_ms = ran;
+            (void)lc_kernel_send_signal(pid, SIGKILL);
+        }
+    }
+    if (alarm_set) {
+        _test_set_alarm(0, 0);
+        (void)lc_syscall4(SYS_rt_sigaction, LC_SIGALRM, (int64_t)&old_alarm, 0, 8);
+    }
+    return status;
+}
+
+/* Run one test, test_fn, in a child, and count how it went. */
+static inline void _test_run(void (*test_fn)(void), const char *name, int64_t limit_ms,
+                             const char *file, int line) {
+    if (!_test_selected(name)) return;
+    _test_current_failed = 0;
+    _test_current_skipped = 0;
+    _test_total++;
+    _test_print_text("RUN  ");
+    _test_print_text(name);
+    lc_print_newline(TEST_FD);
+    if (_test_timeout_override_ms >= 0) limit_ms = _test_timeout_override_ms;
+
+    /* Each process that runs tests has its own page: a test of the harness
+     * runs a suite in a process of its test. */
+    int32_t self = lc_kernel_get_process_id();
+    if (_test_report == NULL || _test_report_process != self) {
+        void *page = lc_kernel_map_memory(NULL, 4096, PROT_READ | PROT_WRITE,
+                                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) {
+            _test_fail(file, line, "cannot map the page a test reports on");
+            _test_failed++;
+            return;
+        }
+        _test_report = page;
+        _test_report_process = self;
+    }
+    volatile _test_case_report *report = _test_report;
+    report->owner = 0;
+    report->failed = 0;
+    report->returned = 0;
+    report->failed_at_return = 0;
+    report->skipped_at_return = 0;
+    report->expect = 0;
+
+    int64_t start_ms = _test_now_ms();
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        report->owner = lc_kernel_get_process_id();
+        test_fn();
+        _test_case_returned();
+    }
+    if (pid < 0) {
+        _test_fail_start(file, line, "cannot fork the test's process: ");
+        lc_print_signed(TEST_FD, pid);
+        lc_print_newline(TEST_FD);
+        _test_failed++;
+        return;
+    }
+
+    int64_t killed_ms = -1;
+    int32_t status = _test_wait_case((int32_t)pid, start_ms, limit_ms, &killed_ms, file, line);
+    int64_t ran_ms = _test_now_ms() - start_ms;
+    bool returned = report->returned != 0;
+    int32_t failed = report->failed;
+    if (returned && report->failed_at_return > failed) failed = report->failed_at_return;
+    bool skipped = returned && report->skipped_at_return != 0;
+    int32_t expect = report->expect;
+    report->owner = 0;
+
+    if (status == -1) {
+        failed++;
+    } else if (killed_ms >= 0) {
+        _test_fail_start(file, line, name);
+        _test_print_text(" timed out: it was still running at its limit of ");
+        lc_print_signed(TEST_FD, limit_ms);
+        _test_print_text(" ms, so it was killed after ");
+        lc_print_signed(TEST_FD, killed_ms);
+        _test_print_text(" ms\n");
+        failed++;
+    } else if (expect != 0 && !(returned && skipped)) {
+        /* A death test: its process must end as TEST_EXPECT_* said. */
+        int32_t value = report->expect_value;
+        bool ended_so = expect == _TEST_EXPECT_SIGNAL
+                            ? (status & 0x7f) == value
+                            : !returned && (status & 0x7f) == 0 && ((status >> 8) & 0xff) == value;
+        if (!ended_so) {
+            _test_fail_start(report->expect_file, report->expect_line, report->expect_text);
+            if (expect == _TEST_EXPECT_SIGNAL) {
+                _test_print_text(": it was to be killed by ");
+                _test_print_signal(value);
+            } else {
+                _test_print_text(": it was to exit with status ");
+                lc_print_signed(TEST_FD, value);
+            }
+            _test_print_text(", but it ");
+            _test_print_end(status, returned);
+            lc_print_newline(TEST_FD);
+            failed++;
+        }
+    } else if (!returned || status != 0) {
+        /* "test_x was killed by SIGSEGV after 3 ms", "test_x exited with
+         * status 1 before it returned, after 3 ms" */
+        _test_fail_start(file, line, name);
+        _test_print_text(returned ? " returned, but then its process " : " ");
+        _test_print_end(status, false);
+        if (!returned && (status & 0x7f) == 0) _test_print_text(" before it returned,");
+        _test_print_text(" after ");
+        lc_print_signed(TEST_FD, ran_ms);
+        _test_print_text(" ms\n");
+        failed++;
+    }
+
+    _test_current_failed = failed;
+    _test_current_skipped = skipped;
+    if (failed > 0) {
+        _test_failed++;
+    } else if (skipped) {
+        _test_skipped++;
+    } else {
+        _test_passed++;
+        _test_print_text("  OK\n");
+    }
+}
 
 /* --- Summary --- */
 

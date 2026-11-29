@@ -160,6 +160,7 @@ static void test_reused_tid_starts_with_empty_tls(void) {
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
-    TEST_RUN(test_reused_tid_starts_with_empty_tls);
+    /* A limit past the test's own bound: under qemu-user it takes 30 s. */
+    TEST_RUN_TIMEOUT(test_reused_tid_starts_with_empty_tls, TIME_LIMIT_MS + 30000);
     return test_main();
 }

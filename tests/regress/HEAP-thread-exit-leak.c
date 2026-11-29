@@ -25,7 +25,8 @@
  * frees blocks of five size classes and a large block, and returns two
  * blocks that the joiner frees after the join. After the last cycle there
  * must be no more than 4 mappings more than after the tenth, and VmRSS
- * must be within 1 MiB of what it was then (test_create_join_cycles_rss).
+ * must be within 1 MiB of what it was then (test_create_join_cycles_rss,
+ * which runs the cycles again in its own process).
  * Before the fix, on x86_64, VmRSS went from 512 kB after 10 cycles to
  * 422 MiB after 10,000, and the mappings from 10 to 1113.
  *
@@ -34,7 +35,8 @@
  * the joins. Main's frees into the abandoned pages are applied as it makes
  * them, and the free of a page's last block returns the page, so the mapping
  * count after round 12 is within 4 of round 2's, and VmRSS within 1 MiB
- * (test_producer_rounds_rss); and once main has freed the last round's
+ * (test_producer_rounds_rss, which runs the rounds again in its own
+ * process); and once main has freed the last round's
  * blocks and one more thread has exited, VmRSS is within 1 MiB of what it
  * was before round 1. Before the fix each round took fresh pages, and no
  * page of an exited thread came back.
@@ -202,6 +204,7 @@ static bool wait_for(_Atomic(int32_t) *flag, int32_t value) {
 
 #define CYCLES        10000
 #define FIRST_CYCLES  10
+#define CYCLES_LIMIT_MS 60000   /* the cycles' tests' limit: qemu-user takes over 10 s */
 #define CLEAN_BLOCKS  4
 #define LARGE_SIZE    20000   /* a large block: its own mapping, cached on free */
 
@@ -262,7 +265,9 @@ static int32_t cycle_worker(void *arg) {
 static footprint cycles_first, cycles_last;
 static bool cycles_measured;
 
-static void test_create_join_cycles(void) {
+/* Runs the cycles and measures after the tenth and the last, then sets
+ * cycles_measured. Each test of them runs them, in a process of its own. */
+static void run_cycles(void) {
     for (int k = 1; k <= CYCLES; k++) {
         cycle_work w = { 0 };
         lc_thread thread;
@@ -278,6 +283,11 @@ static void test_create_join_cycles(void) {
     }
     TEST_REQUIRE(measure(&cycles_last));
     cycles_measured = true;
+}
+
+static void test_create_join_cycles(void) {
+    run_cycles();
+    TEST_REQUIRE(cycles_measured);
 
     print_footprint("after 10 cycles", &cycles_first);
     print_footprint("after 10000 cycles", &cycles_last);
@@ -285,6 +295,10 @@ static void test_create_join_cycles(void) {
 }
 
 static void test_create_join_cycles_rss(void) {
+    footprint start;
+    TEST_REQUIRE(measure(&start));
+    if (!rss_is_the_programs(&start)) TEST_SKIP(RSS_SKIP_REASON);
+    run_cycles();
     TEST_REQUIRE(cycles_measured);
     if (!rss_is_the_programs(&cycles_last)) TEST_SKIP(RSS_SKIP_REASON);
     TEST_ASSERT(cycles_last.rss_kb - cycles_first.rss_kb <= RSS_SLACK_KB);
@@ -338,7 +352,10 @@ static int32_t producer(void *arg) {
 static footprint rounds_start, rounds_first, rounds_last, rounds_end;
 static bool rounds_measured;
 
-static void test_producer_rounds(void) {
+/* Runs the rounds and measures before the first, after the second and the
+ * last, and after one more thread exit, then sets rounds_measured. Each
+ * test of them runs them, in a process of its own. */
+static void run_rounds(void) {
     TEST_REQUIRE(measure(&rounds_start));
     for (int round = 1; round <= ROUNDS; round++) {
         lc_thread threads[PRODUCERS];
@@ -369,6 +386,11 @@ static void test_producer_rounds(void) {
     TEST_REQUIRE(run_collector());
     TEST_REQUIRE(measure(&rounds_end));
     rounds_measured = true;
+}
+
+static void test_producer_rounds(void) {
+    run_rounds();
+    TEST_REQUIRE(rounds_measured);
 
     print_footprint("before round 1", &rounds_start);
     print_footprint("after round 2", &rounds_first);
@@ -378,6 +400,10 @@ static void test_producer_rounds(void) {
 }
 
 static void test_producer_rounds_rss(void) {
+    footprint start;
+    TEST_REQUIRE(measure(&start));
+    if (!rss_is_the_programs(&start)) TEST_SKIP(RSS_SKIP_REASON);
+    run_rounds();
     TEST_REQUIRE(rounds_measured);
     if (!rss_is_the_programs(&rounds_last)) TEST_SKIP(RSS_SKIP_REASON);
     TEST_ASSERT(rounds_last.rss_kb - rounds_first.rss_kb <= RSS_SLACK_KB);
@@ -654,12 +680,13 @@ static void test_reused_id_frees_remotely(void) {
 int main(int argc, char **argv, char **envp) {
     test_init(argc, argv);
     test_chaos_init(envp);   /* LC_CHAOS, in the faultinject build */
-    TEST_RUN(test_create_join_cycles);
-    TEST_RUN(test_create_join_cycles_rss);
+    TEST_RUN_TIMEOUT(test_create_join_cycles, CYCLES_LIMIT_MS);
+    TEST_RUN_TIMEOUT(test_create_join_cycles_rss, CYCLES_LIMIT_MS);
     TEST_RUN(test_producer_rounds);
     TEST_RUN(test_producer_rounds_rss);
     TEST_RUN(test_partial_frees_are_adopted);
     TEST_RUN(test_live_owner_exit_rss);
-    TEST_RUN(test_reused_id_frees_remotely);
+    /* A limit past the test's own bound: under qemu-user it takes 30 s. */
+    TEST_RUN_TIMEOUT(test_reused_id_frees_remotely, REUSE_LIMIT_MS + 30000);
     return test_main();
 }

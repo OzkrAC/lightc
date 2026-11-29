@@ -114,11 +114,12 @@ static void overflow_handler_1(void) {}
 
 static void test_atexit_overflow(void) {
     /*
-     * One handler was already registered in test_atexit_register above.
-     * Fill remaining slots. We alternate between two different function
-     * pointers to avoid any dedup the implementation might do.
+     * The test runs in a process of its own, whose table starts empty: what
+     * test_atexit_register registered stayed in that test's process. Fill
+     * every slot. We alternate between two different function pointers to
+     * avoid any dedup the implementation might do.
      */
-    int registered = 1; /* account for the one already registered */
+    int registered = 0;
 
     for (; registered < LC_MAX_ATEXIT_HANDLERS; registered++) {
         lc_atexit_func fn = (registered % 2 == 0)
@@ -240,8 +241,8 @@ int main(int argc, char **argv, char **envp) {
 
     test_init(argc, argv);
 
-    /* Run first, while the atexit table still has room for the child to register
-     * its handler (test_atexit_overflow fills the table afterwards). */
+    /* Each test runs in a process of its own, so the table that
+     * test_atexit_overflow fills is empty again in the next test. */
     TEST_RUN(test_exit_reentrancy_guard);
     TEST_RUN(test_shutdown_signal_runs_handlers);
 

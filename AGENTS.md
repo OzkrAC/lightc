@@ -58,6 +58,8 @@ What `ninja regress` and `ninja test` need of the machine:
 
 In a tree built with `./configure faultinject`, every system call of the library first checks a table of fault rules, so a test can make the Nth call of one fail with the errno it chooses, and chaos points that `LC_CHAOS` seeds yield or spin in `lc_spinlock_acquire` and in the heap's remote frees: `<lightc/fault.h>` says how. Only that mode builds `tests/test_fault.c`, and `ninja test` runs it there; no other mode compiles any of it.
 
+Each test of a suite or regress program runs in a child process that `TEST_RUN` forks, so no test sees what another changed, under a limit of 10 s: a test that dies by a signal, runs past its limit or ends the process fails with a line that says how, and the rest of the suite runs. `TEST_RUN_TIMEOUT` gives one slow test a limit of its own, `LIGHTC_TEST_CASE_TIMEOUT` replaces every limit for a run, and `TEST_EXPECT_SIGNAL` and `TEST_EXPECT_EXIT` make death tests: `tests/test.h` says how.
+
 The other checks CI runs: `sh ci/headers.sh` compiles each public header alone, `sh ci/elfcheck.sh build` checks the program headers of every binary built, and `sh ci/agents-check.sh` checks this file.
 
 ## How a change lands

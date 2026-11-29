@@ -11,7 +11,11 @@
  */
 
 #include "test.h"
+#include <lightc/lifecycle.h>
 #include <lightc/syscall.h>
+#include <lightc/thread.h>
+#include <lightc/time.h>
+#include <stdatomic.h>
 
 /* ===== Running demos in a child ===== */
 
@@ -99,8 +103,9 @@ static void show_output_if_failed(void) {
  * Each demo fails one TEST_REQUIRE_* and then prints AFTER_REQUIRE, which must
  * not appear. demo_require_ptr_ok goes on to write through the NULL value, as
  * a test trusting the check would, so a TEST_REQUIRE_PTR_OK that did not
- * return would kill the child with SIGSEGV. The demo after them must still
- * run, and so must the one whose checks all hold.
+ * return would kill that test's process with SIGSEGV, and add a FAIL line
+ * that says so. The demo after them must still run, and so must the one
+ * whose checks all hold.
  */
 
 #define AFTER_REQUIRE "  reached the line after a failed TEST_REQUIRE\n"
@@ -198,7 +203,7 @@ static void test_require_ends_only_its_test(void) {
     run_demo(demo_requires);
     TEST_ASSERT_EQ(run.status, 1 << 8);     /* exit 1, not killed by SIGSEGV */
     TEST_ASSERT_EQ(times_printed("RUN  "), 11);
-    TEST_ASSERT_EQ(times_printed(": FAIL: "), 10);
+    TEST_ASSERT_EQ(times_printed(": FAIL: "), 10);     /* and no test killed */
     TEST_ASSERT(!printed(AFTER_REQUIRE));
     TEST_ASSERT(printed("FAIL: r is ok\nRUN  demo_require_ptr_err\n"));
     TEST_ASSERT(printed("RUN  demo_requires_hold\n  every TEST_REQUIRE held\n  OK\n"));
@@ -980,6 +985,389 @@ static void test_float_require_ends_only_its_test(void) {
     show_output_if_failed();
 }
 
+/* ===== Each test runs in a process of its own =====
+ *
+ * The demos below run suites whose tests die, hang and end the process,
+ * each in its own child of the demo's suite, which goes on to its next
+ * test. LIGHTC_TEST_CASE_TIMEOUT, which test_init reads, would replace the
+ * limits the demos set, so they drop it: a 0 there would let demo_hang run
+ * for ever.
+ */
+
+#define AFTER_DEATH      "  reached the line after what ends the process\n"
+#define DEMO_HANG_MS     200     /* demo_hang's limit */
+
+static void demo_init(void) {
+    char *argv[] = { "test_harness", NULL };
+    test_init(1, argv);
+    _test_timeout_override_ms = -1;
+}
+
+/* A store to a page that allows no access: SIGSEGV, in every build, where a
+ * store through NULL is a trap in the ubsan build. */
+static void store_to_no_access_page(void) {
+    void *page = lc_kernel_map_memory(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        _test_print_text("  cannot map a page with no access\n");
+        return;
+    }
+    *(volatile int *)page = 1;
+}
+
+/* What lc_assert will do when it fails: SIGABRT to its own thread. */
+static void abort_self(void) {
+    (void)lc_kernel_send_thread_signal(lc_kernel_get_process_id(), lc_kernel_get_thread_id(),
+                                       LC_SIGABRT);
+}
+
+static void demo_segv(void) {
+    store_to_no_access_page();
+    _test_print_text(AFTER_DEATH);
+}
+
+static void demo_hang(void) {
+    for (;;) {
+        lc_timespec second = { 1, 0 };
+        (void)lc_kernel_sleep(&second);
+    }
+}
+
+static void demo_abort_expected(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    abort_self();
+    _test_print_text(AFTER_DEATH);
+}
+
+/* The inner suite of item 2.2: a test that dies by SIGSEGV, one that hangs
+ * and one that is to die by SIGABRT. */
+static int demo_deaths(void) {
+    demo_init();
+    TEST_RUN(demo_segv);
+    TEST_RUN_TIMEOUT(demo_hang, DEMO_HANG_MS);
+    TEST_RUN(demo_abort_expected);
+    return test_main();
+}
+
+/* The number printed right after `text`, or -1. */
+static int64_t number_after(const char *text) {
+    int64_t at = lc_string_find_substring(run.text, run.length, text, lc_string_length(text));
+    if (at < 0) return -1;
+    int64_t value = -1;
+    for (size_t i = (size_t)at + lc_string_length(text);
+         i < run.length && run.text[i] >= '0' && run.text[i] <= '9'; i++)
+        value = (value < 0 ? 0 : value * 10) + (run.text[i] - '0');
+    return value;
+}
+
+static void test_deaths_end_only_their_test(void) {
+    int64_t start = lc_time_start_timer();
+    run_demo(demo_deaths);
+    int64_t took = lc_time_elapsed_milliseconds(start);
+    TEST_ASSERT_EQ(run.status, 1 << 8);
+    TEST_ASSERT(!printed(AFTER_DEATH));
+    TEST_ASSERT(printed("RUN  demo_segv\n  " __FILE__ ":"));
+    TEST_ASSERT(printed(": FAIL: demo_segv was killed by SIGSEGV after "));
+    TEST_ASSERT(printed("RUN  demo_hang\n  " __FILE__ ":"));
+    TEST_ASSERT(printed(": FAIL: demo_hang timed out: it was still running at its limit of 200 ms, "
+                        "so it was killed after "));
+    int64_t killed_after = number_after("so it was killed after ");
+    TEST_ASSERT(killed_after >= DEMO_HANG_MS);
+    TEST_ASSERT(killed_after < TEST_TIMEOUT_MS);
+    TEST_ASSERT(took < TEST_TIMEOUT_MS);   /* at demo_hang's limit, not the default */
+    TEST_ASSERT(printed("RUN  demo_abort_expected\n  OK\n"));
+    TEST_ASSERT_EQ(times_printed(": FAIL: "), 2);
+    TEST_ASSERT(printed("Tests run:     3\nTests passed:  1\nTests failed:  2\n"
+                        "Tests skipped: 0\n"));
+    TEST_ASSERT(printed("RESULT: FAIL\n"));
+    show_output_if_failed();
+}
+
+/* ===== Death tests: the kinds item 2.12 checks, each as expected ===== */
+
+static int *volatile null_pointer = NULL;
+
+/* The ubsan build would trap on the store through NULL, with SIGILL. */
+__attribute__((no_sanitize("undefined")))
+static void demo_null_store(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGSEGV);
+    *(volatile int *)null_pointer = 1;
+    _test_print_text(AFTER_DEATH);
+}
+
+#ifdef __x86_64__
+#define TRAP_SIGNAL LC_SIGILL       /* ud2 */
+#else
+#define TRAP_SIGNAL LC_SIGTRAP      /* brk */
+#endif
+
+static void demo_trap(void) {
+    TEST_EXPECT_SIGNAL(TRAP_SIGNAL);
+    __builtin_trap();
+}
+
+static volatile int recurse_on = 1;   /* so no compiler can tell the recursion never ends */
+
+__attribute__((noinline))
+static int recurse(int depth) {
+    volatile char frame[512];
+    frame[0] = (char)depth;
+    if (!recurse_on) return frame[0];
+    return recurse(depth + 1) + frame[0];
+}
+
+static int32_t overflow_stack(void *arg) {
+    (void)arg;
+    return recurse(0);
+}
+
+/* A thread runs past the end of its stack into the guard page below it. */
+static void demo_guard_page(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGSEGV);
+    lc_thread thread;
+    TEST_REQUIRE_OK(lc_thread_create_with_stack(&thread, overflow_stack, NULL, 64 * 1024));
+    lc_thread_join(&thread);
+    _test_print_text(AFTER_DEATH);
+}
+
+static void demo_abort(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    abort_self();
+    _test_print_text(AFTER_DEATH);
+}
+
+static void demo_exit(void) {
+    TEST_EXPECT_EXIT(3);
+    lc_exit(3);
+}
+
+/* Exit status 0 too, which the test's process gives when the test returns:
+ * a death test passes only when the process ended before that. */
+static void demo_exit_zero(void) {
+    TEST_EXPECT_EXIT(0);
+    lc_kernel_exit(0);
+}
+
+/* A handler that runs before the signal ends the process, as item 2.12's
+ * does, says that the process is to die by it: without the handler, the
+ * test would fail. It resets the signal and sends it again, which comes
+ * once the handler has returned. */
+static void expect_and_raise_again(int signo) {
+    TEST_EXPECT_SIGNAL(LC_SIGUSR1);
+    (void)lc_kernel_reset_signal(signo);
+    (void)lc_kernel_send_thread_signal(lc_kernel_get_process_id(), lc_kernel_get_thread_id(),
+                                       signo);
+}
+
+static void demo_handler_expects(void) {
+    TEST_REQUIRE_OK(lc_signal_handle(LC_SIGUSR1, expect_and_raise_again));
+    (void)lc_kernel_send_thread_signal(lc_kernel_get_process_id(), lc_kernel_get_thread_id(),
+                                       LC_SIGUSR1);
+    _test_print_text(AFTER_DEATH);
+}
+
+static int demo_expected_deaths(void) {
+    demo_init();
+    TEST_RUN(demo_null_store);
+    TEST_RUN(demo_trap);
+    TEST_RUN(demo_guard_page);
+    TEST_RUN(demo_abort);
+    TEST_RUN(demo_exit);
+    TEST_RUN(demo_exit_zero);
+    TEST_RUN(demo_handler_expects);
+    return test_main();
+}
+
+static void test_expected_deaths_pass(void) {
+    run_demo(demo_expected_deaths);
+    TEST_ASSERT_EQ(run.status, 0);
+    TEST_ASSERT(!printed(AFTER_DEATH));
+    TEST_ASSERT(!printed("FAIL"));
+    TEST_ASSERT(printed("RUN  demo_null_store\n  OK\nRUN  demo_trap\n  OK\n"
+                        "RUN  demo_guard_page\n  OK\nRUN  demo_abort\n  OK\n"
+                        "RUN  demo_exit\n  OK\nRUN  demo_exit_zero\n  OK\n"
+                        "RUN  demo_handler_expects\n  OK\n"));
+    TEST_ASSERT(printed("Tests run:     7\nTests passed:  7\nTests failed:  0\n"));
+    show_output_if_failed();
+}
+
+/* ===== Death tests that end otherwise fail, and say how ===== */
+
+static void demo_signal_but_returns(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+}
+
+static void demo_signal_but_another(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    store_to_no_access_page();
+}
+
+static void demo_exit_but_another(void) {
+    TEST_EXPECT_EXIT(3);
+    lc_kernel_exit(4);
+}
+
+static void demo_exit_but_returns(void) {
+    TEST_EXPECT_EXIT(0);
+}
+
+static void demo_signal_after_failure(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    TEST_ASSERT(seven == 8);    /* counts, though the process then dies as expected */
+    abort_self();
+}
+
+static void demo_signal_but_skips(void) {
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    TEST_SKIP("before the death it expected");
+}
+
+static void demo_no_such_signal(void) {
+    TEST_EXPECT_SIGNAL(0);
+}
+
+static void demo_exits_unexpectedly(void) {
+    lc_kernel_exit(0);
+}
+
+static int demo_unexpected_ends(void) {
+    demo_init();
+    TEST_RUN(demo_signal_but_returns);
+    TEST_RUN(demo_signal_but_another);
+    TEST_RUN(demo_exit_but_another);
+    TEST_RUN(demo_exit_but_returns);
+    TEST_RUN(demo_signal_after_failure);
+    TEST_RUN(demo_signal_but_skips);
+    TEST_RUN(demo_no_such_signal);
+    TEST_RUN(demo_exits_unexpectedly);
+    return test_main();
+}
+
+static void test_unexpected_ends_fail(void) {
+    run_demo(demo_unexpected_ends);
+    TEST_ASSERT_EQ(run.status, 1 << 8);
+    TEST_ASSERT_EQ(times_printed(": FAIL: "), 7);
+    TEST_ASSERT(printed(": FAIL: TEST_EXPECT_SIGNAL(LC_SIGABRT): it was to be killed by SIGABRT, "
+                        "but it returned\nRUN  demo_signal_but_another\n"));
+    TEST_ASSERT(printed(": FAIL: TEST_EXPECT_SIGNAL(LC_SIGABRT): it was to be killed by SIGABRT, "
+                        "but it was killed by SIGSEGV\nRUN  demo_exit_but_another\n"));
+    TEST_ASSERT(printed(": FAIL: TEST_EXPECT_EXIT(3): it was to exit with status 3, "
+                        "but it exited with status 4\n"));
+    TEST_ASSERT(printed(": FAIL: TEST_EXPECT_EXIT(0): it was to exit with status 0, "
+                        "but it returned\n"));
+    TEST_ASSERT(printed(": FAIL: seven == 8\nRUN  demo_signal_but_skips\n"
+                        "  SKIP: before the death it expected\nRUN  demo_no_such_signal\n"));
+    TEST_ASSERT(printed(": FAIL: TEST_EXPECT_SIGNAL(0) (not a signal from 1 to 64)\n"));
+    TEST_ASSERT(printed(": FAIL: demo_exits_unexpectedly exited with status 0 before it "
+                        "returned, after "));
+    TEST_ASSERT(printed("Tests run:     8\nTests passed:  0\nTests failed:  7\n"
+                        "Tests skipped: 1\n"));
+    show_output_if_failed();
+}
+
+/* ===== What a test changes stays in its process =====
+ *
+ * demo_changes_state sets a variable, installs a handler and leaves a
+ * thread running; demo_sees_no_change finds none of it. demo_forked_returns
+ * forks a process that fails a TEST_REQUIRE and so returns from the test:
+ * it exits there, with status 1, instead of running the rest of the suite,
+ * and its failure counts for no test.
+ */
+
+static int state_variable;
+static _Atomic(int32_t) thread_spins;
+
+static void note_signal(int signo) {
+    (void)signo;
+}
+
+static int32_t spin_for_ever(void *arg) {
+    (void)arg;
+    for (;;) {
+        atomic_fetch_add(&thread_spins, 1);
+        lc_timespec ms = { 0, 1000000 };
+        (void)lc_kernel_sleep(&ms);
+    }
+    return 0;
+}
+
+static void demo_changes_state(void) {
+    state_variable = 1;
+    TEST_REQUIRE_OK(lc_signal_handle(LC_SIGUSR1, note_signal));
+    lc_thread thread;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, spin_for_ever, NULL));
+    while (atomic_load(&thread_spins) == 0) {
+        lc_timespec ms = { 0, 1000000 };
+        (void)lc_kernel_sleep(&ms);
+    }
+}
+
+static void demo_sees_no_change(void) {
+    TEST_ASSERT_EQ(state_variable, 0);
+    lc_kernel_sigaction installed;
+    TEST_REQUIRE_EQ(lc_syscall4(SYS_rt_sigaction, LC_SIGUSR1, 0, (int64_t)&installed, 8), 0);
+    TEST_ASSERT(installed.handler == SIG_DFL);
+    int32_t spins = atomic_load(&thread_spins);
+    lc_timespec ms = { 0, 20000000 };
+    (void)lc_kernel_sleep(&ms);
+    TEST_ASSERT_EQ(atomic_load(&thread_spins), spins);   /* no thread spins here */
+}
+
+static void demo_forked_returns(void) {
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        TEST_REQUIRE(seven == 8);   /* returns from the test, in the forked process */
+        lc_kernel_exit(99);
+    }
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    TEST_REQUIRE_EQ(lc_kernel_wait_for_child((int32_t)pid, &status, 0), pid);
+    TEST_ASSERT_EQ(status, 1 << 8);
+}
+
+static void demo_no_limit(void) {}
+
+static int demo_processes(void) {
+    demo_init();
+    TEST_RUN(demo_changes_state);
+    TEST_RUN(demo_sees_no_change);
+    TEST_RUN(demo_forked_returns);
+    TEST_RUN_TIMEOUT(demo_no_limit, 0);
+    return test_main();
+}
+
+static void test_tests_run_in_processes_of_their_own(void) {
+    run_demo(demo_processes);
+    TEST_ASSERT_EQ(run.status, 0);    /* the forked process's FAIL line counts for no test */
+    TEST_ASSERT_EQ(times_printed("RUN  "), 4);
+    TEST_ASSERT_EQ(times_printed(": FAIL: "), 1);
+    TEST_ASSERT(printed("RUN  demo_changes_state\n  OK\nRUN  demo_sees_no_change\n  OK\n"));
+    TEST_ASSERT(printed("RUN  demo_forked_returns\n  " __FILE__ ":"));
+    TEST_ASSERT(printed(": FAIL: seven == 8\n  OK\nRUN  demo_no_limit\n  OK\n"));
+    TEST_ASSERT(printed("Tests run:     4\nTests passed:  4\nTests failed:  0\n"));
+    show_output_if_failed();
+}
+
+/* ===== LIGHTC_TEST_CASE_TIMEOUT's values ===== */
+
+static void test_case_timeout_values(void) {
+    TEST_ASSERT_EQ(TEST_TIMEOUT_MS, 10000);
+    int64_t ms = -1;
+    TEST_ASSERT(_test_parse_timeout("0", &ms));
+    TEST_ASSERT_EQ(ms, (int64_t)0);
+    TEST_ASSERT(_test_parse_timeout("15", &ms));
+    TEST_ASSERT_EQ(ms, (int64_t)15000);
+    TEST_ASSERT(_test_parse_timeout("99999999", &ms));
+    TEST_ASSERT_EQ(ms, (int64_t)99999999000);
+    ms = -1;
+    TEST_ASSERT(!_test_parse_timeout("100000000", &ms));
+    TEST_ASSERT(!_test_parse_timeout("", &ms));
+    TEST_ASSERT(!_test_parse_timeout("1.5", &ms));
+    TEST_ASSERT(!_test_parse_timeout("-1", &ms));
+    TEST_ASSERT(!_test_parse_timeout(" 1", &ms));
+    TEST_ASSERT(!_test_parse_timeout("10s", &ms));
+    TEST_ASSERT_EQ(ms, (int64_t)-1);       /* a refused value sets nothing */
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -1010,6 +1398,12 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_near_fails);
     TEST_RUN(test_array_reports_worst);
     TEST_RUN(test_float_require_ends_only_its_test);
+
+    TEST_RUN(test_deaths_end_only_their_test);
+    TEST_RUN(test_expected_deaths_pass);
+    TEST_RUN(test_unexpected_ends_fail);
+    TEST_RUN(test_tests_run_in_processes_of_their_own);
+    TEST_RUN(test_case_timeout_values);
 
     return test_main();
 }
