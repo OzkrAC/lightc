@@ -10,7 +10,8 @@
 # theirs. A program that failed with no failed test, as one killed by a
 # signal or out of time, gets its last lines and the reason tests/run.sh's
 # summary gives. A program that failed to compile, before any ran, gets the
-# lines ninja printed after FAILED:. A FILE.diff, as the qemu job's skip
+# lines ninja printed after FAILED:, but for the compiler's warnings. Each
+# of these names the log it is from. A FILE.diff, as the qemu job's skip
 # comparisons write, is given whole when it is not empty.
 #
 # CI_LABEL, such as "debug, gcc 14", goes in each title. GitHub keeps at most
@@ -80,13 +81,13 @@ awk -v label="${CI_LABEL:-}" '
             if (base in why) title = title ": " why[base]
             text = sec_failed[s]
             if (text == "") text = "No test printed a failure. Its last lines:\n" sec_tail[s]
-            add(title, text)
+            add(title, "In " file ":\n" text)
             delete why[base]
         }
         # A failed program the summary names that printed no section.
         for (base in why) add(base " failed" (label != "" ? " (" label ")" : "") ": " why[base], "It printed no section in " file ".")
         for (base in why) delete why[base]
-        if (build_err != "") add("the build failed" (label != "" ? " (" label ")" : ""), build_err)
+        if (build_err != "") add("the build failed" (label != "" ? " (" label ")" : ""), "In " file ":\n" build_err)
         sections = 0; in_summary = 0; in_failed = 0; build_err = ""; in_err = 0
     }
     FNR == 1 {
@@ -104,12 +105,20 @@ awk -v label="${CI_LABEL:-}" '
         next
     }
     # Before the programs run, ninja builds them: a step that failed to
-    # compile one prints FAILED: and the lines of the compiler.
+    # compile one prints FAILED: and the lines of the compiler. Its
+    # warnings are left out, each with the lines up to the next diagnostic
+    # that is not a note, so that the errors fit.
     prog == "" && !in_summary {
-        if ($0 ~ /^FAILED: /) { build_err = build_err $0 "\n"; in_err = 1; err_lines = 0; next }
+        if ($0 ~ /^FAILED: /) {
+            build_err = build_err $0 "\n"; in_err = 1; err_lines = 0; in_warning = 0
+            next
+        }
         if (in_err) {
-            if ($0 ~ /^\[[0-9]+\/[0-9]+\] / || $0 ~ /^ninja: /) in_err = 0
-            else if (err_lines < 40) { build_err = build_err $0 "\n"; err_lines++ }
+            if ($0 ~ /^\[[0-9]+\/[0-9]+\] / || $0 ~ /^ninja: /) { in_err = 0; next }
+            if ($0 ~ /: warning: /) in_warning = 1
+            else if ($0 ~ /: (fatal )?error: / || $0 ~ /^In file included from / ||
+                     $0 ~ /: In function / || $0 ~ /^[0-9]+ (warning|error)s? /) in_warning = 0
+            if (!in_warning && err_lines < 40) { build_err = build_err $0 "\n"; err_lines++ }
         }
         next
     }
@@ -134,9 +143,11 @@ awk -v label="${CI_LABEL:-}" '
         }
         # test.h ends a program with its totals, after a line of =.
         if ($0 ~ /^=+$/) { end_block(); next }
+        # A failed check prints "FILE:LINE: FAIL: ...", and FAIL stands
+        # alone, so RELOC_FAILED, which a test may print, is no failure.
         if (in_block) {
             block = block $0 "\n"
-            if ($0 ~ /FAIL/) block_failed = 1
+            if ($0 ~ /(^|[ \t])FAIL([: ]|$)/) block_failed = 1
         } else if ($0 ~ /(^|[ \t])FAIL([: ]|$)/ && $0 !~ /^RESULT: FAIL$/) {
             failed_text = failed_text $0 "\n"
         }

@@ -215,13 +215,19 @@ static volatile float builtin_inputs[] = { 0.5f, -3.25f, 1e5f, -0x1p100f, 0x1p-1
 
 /* GCC and clang turn __builtin_sinf into a call to sinf, and so on, which
  * links to liblightc.a's, the lc_ function under its standard name; at -O2
- * both join the sine and the cosine of x below into one call of sincosf. */
+ * both join the sine and the cosine of x below into one call of sincosf.
+ * clang has __builtin_sincosf only from 20 on, so before that sincosf
+ * itself is called. */
 static void test_builtins_call_these(void) {
     for (size_t i = 0; i < COUNT(builtin_inputs); i++) {
         float x = builtin_inputs[i], s, c;
         TEST_ASSERT_EXACT(__builtin_sinf(x), lc_sinf(x));
         TEST_ASSERT_EXACT(__builtin_cosf(x), lc_cosf(x));
+#if __has_builtin(__builtin_sincosf)
         __builtin_sincosf(x, &s, &c);
+#else
+        sincosf(x, &s, &c);
+#endif
         TEST_ASSERT_EXACT(s, lc_sinf(x));
         TEST_ASSERT_EXACT(c, lc_cosf(x));
     }

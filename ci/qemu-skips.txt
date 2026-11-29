@@ -59,6 +59,12 @@ regress/NET-uring-sigpipe        1
 regress/lio-4                    1
 regress/v-lio-noserver-spin      2
 
+# qemu-user 8.2 hangs the child of a fork made while another thread was
+# starting one, at the child's first thread start, and HEAP-fork-locks
+# makes such forks by design, so its two tests skip under qemu-user and
+# the job's LIGHTC_TEST_ALLOW_SKIP names it. The native aarch64 jobs run it.
+regress/HEAP-fork-locks          2
+
 # Under qemu-user, VmRSS in /proc/self/status is the emulator's, which
 # counts memory that none of the program's mappings holds, so the three
 # tests of HEAP-thread-exit-leak that check VmRSS skip. The program tells

@@ -32,8 +32,16 @@
  * that left out that lock hangs children too: CI runs this program so as
  * well.
  *
- * Under qemu-user, which runs a guest's fork as a host fork and its
- * threads as host threads, the test runs as it does natively, only slower.
+ * Under qemu-user both tests skip, as ci/qemu-skips.txt counts, and the
+ * native aarch64 jobs run them. qemu-user 8.2, CI's, hangs the child of a
+ * fork made while another thread of the guest was starting a thread, at
+ * the child's own first thread start, heap or no heap: in a program that
+ * only started and joined threads beside its forks, 5 of 5 such children
+ * hung under 8.2.2, and none of 40 when the other threads only spun, nor
+ * of 40 either way under 11.1.3. This program makes such forks by design,
+ * so there it cannot tell a held heap lock from the emulator's hang.
+ * qemu-user makes CLONE_VFORK a fork, which tells it apart from a kernel,
+ * as in test_heap.
  */
 
 #include "test.h"
@@ -42,6 +50,7 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
+#include "../src/kernel.h"   /* CLONE_VM, CLONE_VFORK */
 
 #define CHILDREN        200
 #define CHILD_LIMIT_MS  2000    /* a child takes about 1 ms; generous for an emulator */
@@ -156,7 +165,29 @@ static int reap(int32_t pid) {
     return 2;
 }
 
+static int32_t vfork_probe(void *arg) {
+    *(volatile int32_t *)arg = 1;
+    return 0;
+}
+
+/* Whether a vfork is one here: a child that shares the memory while its
+ * parent waits. Under qemu-user, which makes CLONE_VFORK a fork, the child
+ * writes its own copy. */
+static bool vfork_shares_memory(void) {
+    static uint8_t stack[4096];
+    volatile int32_t wrote = 0;
+    lc_sysret pid = lc_kernel_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, stack + sizeof stack,
+                                    vfork_probe, (void *)&wrote);
+    if (pid < 0) return false;
+    int32_t status = 0;
+    while (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == -LC_ERR_INTR) {}
+    return status == 0 && wrote == 1;
+}
+
 static void make_children(how_made how) {
+    if (!vfork_shares_memory())
+        TEST_SKIP("CLONE_VFORK does not hold the parent: under qemu-user, whose 8.2 hangs "
+                  "a child forked while a thread starts, at its own first thread start");
     atomic_store(&churn_stop, 0);
     atomic_store(&churn_rounds, 0);
     lc_thread churn[2 + THREAD_CHURNERS];

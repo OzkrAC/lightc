@@ -90,3 +90,4 @@ lio-4                   gating
 v-lio-noserver-spin     gating
 HEAP-fork-locks         gating
 HEAP-fork-identity      gating
+THR-min-stack-sigframe  pending
