@@ -368,6 +368,9 @@ static lc_sysret submit_and_wait(lc_async_ring *ring) {
     return lc_kernel_io_ring_enter(ring->fd, unconsumed(ring), 1, IORING_ENTER_GETEVENTS);
 }
 
+/* It waits through a signal, for callers that want a completion: one that
+ * must see what a signal handler did waits with lc_async_wait_ex, as
+ * async.h says, and this keeps its retry. */
 uint32_t lc_async_wait(lc_async_ring *ring,
                        lc_async_result *results, uint32_t max_results) {
     lc_sysret ret;

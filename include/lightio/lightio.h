@@ -30,31 +30,45 @@ typedef void (*lio_handler)(lio_stream *stream);
 
 /* --- Event Loop --- */
 
-/* Create an event loop with its own io_uring ring. */
+/* Create an event loop with its own io_uring ring, and an eventfd by which
+ * lio_loop_stop wakes it. Both fds are close-on-exec. */
 lio_loop *lio_loop_create(void);
 
 /* Create an event loop as lio_loop_create does, and say why one cannot be
  * made, where lio_loop_create returns NULL. .error is LC_ERR_NOMEM, or the
  * errno of io_uring_setup: LC_ERR_NOSYS or LC_ERR_PERM where io_uring is
  * not available or not allowed, and LC_ERR_MFILE at the fd limit, as
- * lc_async_ring_create gives them. */
+ * lc_async_ring_create gives them. The eventfd can meet the fd limit too,
+ * with LC_ERR_MFILE or LC_ERR_NFILE. */
 [[nodiscard]] lc_result_ptr lio_loop_create_ex(void);
 
 /* Destroy the loop and free what it holds. */
 void lio_loop_destroy(lio_loop *loop);
 
 /* Run the loop until lio_loop_stop, or until io_uring fails with an error it
- * cannot wait out, such as EBADF; lio_loop_error then gives the errno. */
+ * cannot wait out, such as EBADF; lio_loop_error then gives the errno. It
+ * returns at once for a stop made before it, and soon after one made while
+ * it runs, idle or not, from any thread or signal handler. */
 void lio_loop_run(lio_loop *loop);
 
-/* Ask the loop to stop. */
+/* Ask the loop to stop, from any thread or from a signal handler. The loop's
+ * run, of lio_loop_run or lio_loop_run_threaded, returns soon after: the
+ * stop writes the loop's eventfd, which ends its wait. Made while no run is
+ * going, the stop is kept for the next, which returns at once; a run clears
+ * it as it returns, so it stops one run only. It sets an atomic flag and
+ * makes one write(2), taking no lock and allocating nothing, so a signal
+ * handler may call it whatever the thread it interrupts was doing, even
+ * running this loop. */
 void lio_loop_stop(lio_loop *loop);
 
 /* Return the errno that made the last lio_loop_run or lio_loop_run_threaded
  * return, or 0 when it returned because the loop was stopped or had no work.
  * EINTR, EAGAIN and EBUSY never stop it. For lio_loop_run_threaded it is the
  * errno of the first worker joined that stopped on one; that worker stops
- * alone, and the call still returns only after lio_loop_stop. */
+ * alone, and the call still returns only after lio_loop_stop. The one
+ * exception: lio_loop_run_threaded also returns, its workers stopped, when
+ * the read of the eventfd it waits in fails, as when the program closed that
+ * fd, and this is then that read's errno. */
 int32_t lio_loop_error(const lio_loop *loop);
 
 /* Run the loop's listener on thread_count worker threads until lio_loop_stop,
@@ -69,7 +83,14 @@ int32_t lio_loop_error(const lio_loop *loop);
  * When none starts it returns at once, with the errno of the first that
  * failed, such as LC_ERR_MFILE for a loop or LC_ERR_AGAIN for a thread, and
  * with LC_ERR_BADF when the loop has no listener, as when lio_tcp_serve was
- * not called or failed. lio_loop_error then gives that errno too. */
+ * not called or failed. lio_loop_error then gives that errno too.
+ *
+ * The calling thread waits for the stop in read(2) of the loop's eventfd,
+ * which lio_loop_stop writes, then stops each worker's loop the same way,
+ * and joins the workers: it returns soon after the stop, with no connection
+ * to its own listener, so on port 0 too, and in a network namespace whose
+ * loopback is down. A stop made before the call is kept: the workers start,
+ * stop at once and are joined, and the call returns their number. */
 [[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
 
 /* --- TCP Server --- */

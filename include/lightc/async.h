@@ -81,7 +81,12 @@ uint32_t lc_async_flush(lc_async_ring *ring);
 
 /* Submit pending ops and wait for at least one completion.
  * Returns number of completions written to results (up to max_results).
- * EINTR is retried, and another error is kept for the next _ex call. */
+ * EINTR is retried, and another error is kept for the next _ex call.
+ * So a signal does not end the wait. A loop that a signal handler stops,
+ * by a flag it sets, waits with lc_async_wait_ex, which returns on a signal
+ * in the thread it interrupts; for a stop from another thread, or from a
+ * handler that runs on one, it keeps a read of an eventfd in flight, which
+ * the stop writes. lightio's loop does both. */
 uint32_t lc_async_wait(lc_async_ring *ring,
                        lc_async_result *results, uint32_t max_results);
 

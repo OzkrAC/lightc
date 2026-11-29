@@ -91,16 +91,10 @@ static bool test_echo(void) {
     bool ok = (!lc_is_err(rr) && rr.value == (int64_t)(sizeof(msg) - 1) &&
                lc_string_equal(buf, (size_t)rr.value, msg, sizeof(msg) - 1));
 
-    /* Stop the server */
+    /* Stop the server. The loop is blocked in io_uring_enter, waiting for a
+     * completion: the stop writes the loop's eventfd, whose read the loop
+     * keeps in flight, and that ends the wait. */
     lio_loop_stop(loop);
-
-    /*
-     * The event loop might be blocked in io_uring_enter (waiting for CQEs).
-     * Connect briefly to trigger an accept completion and unblock it.
-     */
-    r = lc_socket_connect_to(127, 0, 0, 1, TEST_PORT);
-    if (!lc_is_err(r)) lc_socket_close((int32_t)r.value);
-
     lc_thread_join(&t);
     lio_loop_destroy(loop);
 
@@ -174,9 +168,6 @@ static bool test_concurrent(void) {
 
     /* Stop server */
     lio_loop_stop(loop);
-    lc_result wr = lc_socket_connect_to(127, 0, 0, 1, port);
-    if (!lc_is_err(wr)) lc_socket_close((int32_t)wr.value);
-
     lc_thread_join(&server);
     lio_loop_destroy(loop);
 
@@ -273,13 +264,9 @@ static bool test_threaded(void) {
 
     bool ok = (atomic_load(&mt_clients_passed) == MT_CLIENTS);
 
-    /* Stop server. lio_loop_run_threaded sets running once it has started
-     * its workers, so a stop before that is lost: stop until it returns. */
-    for (int i = 0; i < 50 && !atomic_load(&sargs.returned); i++) {
-        lio_loop_stop(loop);
-        lc_time_sleep_milliseconds(100);
-    }
-
+    /* Stop server: lio_loop_run_threaded stops each worker, and returns
+     * once it has joined them. */
+    lio_loop_stop(loop);
     lc_thread_join(&server);
     lio_loop_destroy(loop);
 

@@ -11,6 +11,7 @@
 #include "test.h"
 #include <lightio/lightio.h>
 #include <lightc/async.h>
+#include <lightc/format.h>
 #include <lightc/socket.h>
 #include <lightc/signal.h>
 #include <lightc/string.h>
@@ -41,12 +42,10 @@ static int32_t server_thread(void *arg) {
 }
 
 /* Stop a running loop and join its thread. The loop may be parked in
- * io_uring_enter, so a throwaway connection triggers an accept completion to
- * wake it (same technique the lightio examples use). */
-static void stop_and_join(lio_loop *loop, lc_thread *t, uint16_t port) {
+ * io_uring_enter: the stop's write to the loop's eventfd wakes it, so no
+ * connection is needed (tests/regress/lio-1 checks that). */
+static void stop_and_join(lio_loop *loop, lc_thread *t) {
     lio_loop_stop(loop);
-    lc_result r = lc_socket_connect_to(127, 0, 0, 1, port);
-    if (!lc_is_err(r)) lc_socket_close((int32_t)r.value);
     lc_thread_join(t);
 }
 
@@ -84,7 +83,7 @@ static void test_lightio_echo_roundtrip(void) {
     const char msg[] = "hello lightio";
     TEST_ASSERT(echo_once(port, msg, sizeof(msg) - 1));
 
-    stop_and_join(loop, &t, port);
+    stop_and_join(loop, &t);
     TEST_ASSERT_EQ(lio_loop_error(loop), 0);   /* stopped, not failed */
     lio_loop_destroy(loop);
 }
@@ -121,7 +120,7 @@ static void test_lightio_sequential_reuse(void) {
         TEST_ASSERT(echo_once(port, msg, (size_t)len));
     }
 
-    stop_and_join(loop, &t, port);
+    stop_and_join(loop, &t);
     lio_loop_destroy(loop);
 }
 
@@ -165,7 +164,7 @@ static void test_lightio_concurrent_clients(void) {
 
     TEST_ASSERT_EQ(atomic_load(&passed), LIO_TEST_CLIENTS);
 
-    stop_and_join(loop, &server, port);
+    stop_and_join(loop, &server);
     lio_loop_destroy(loop);
 }
 
@@ -226,7 +225,7 @@ static void test_lightio_handler_stack_alignment(void) {
     lc_time_sleep_milliseconds(50);
 
     connect_and_wait(port, &probe_ran);
-    stop_and_join(loop, &server, port);
+    stop_and_join(loop, &server);
     lio_loop_destroy(loop);
 
     TEST_ASSERT_EQ(atomic_load(&probe_ran), 1);
@@ -332,8 +331,8 @@ static void test_lightio_loop_create_ex(void) {
  * Once stopped, it returns the number of workers that started: as many as
  * asked for, and 4 for 0. It echoes through them first. It returns at once
  * only when none started, which tests/regress/lio-4 and
- * v-lio-noserver-spin check. A stop that comes before it has started its
- * workers is lost, so the test stops it until it returns.
+ * v-lio-noserver-spin check. One stop ends it, and the test waits 5 s at
+ * most for it to return, so that the join cannot wait for ever.
  */
 
 typedef struct {
@@ -377,10 +376,8 @@ static void check_threaded_count(uint16_t port, uint32_t workers, int64_t starte
         TEST_ASSERT(echo_once(port, msg, sizeof(msg) - 1));
     }
 
-    for (int i = 0; i < 50 && !atomic_load(&run.returned); i++) {
-        lio_loop_stop(loop);
-        lc_time_sleep_milliseconds(100);
-    }
+    lio_loop_stop(loop);
+    for (int i = 0; i < 500 && !atomic_load(&run.returned); i++) lc_time_sleep_milliseconds(10);
     TEST_REQUIRE(atomic_load(&run.returned));   /* else the join would wait for ever */
     lc_thread_join(&server);
 
@@ -394,6 +391,170 @@ static void test_lightio_threaded_counts_its_workers(void) {
     if (!io_uring_available) TEST_SKIP(NO_IO_URING);
     check_threaded_count(19920, 3, 3);
     check_threaded_count(19921, 0, 4);
+}
+
+/* ===== A loop's fds =====
+ *
+ * A loop holds two fds, its ring's and the eventfd by which lio_loop_stop
+ * wakes it, and both are close-on-exec. lio_loop_run_threaded closes its
+ * workers' fds as it returns, and lio_loop_destroy closes the loop's: the
+ * fds open after each are those open before the loop, and its listener.
+ */
+
+#define FD_SCAN    1024
+#define F_GETFD_OP 1
+#define CLOEXEC    1
+
+/* Whether fd is open; when it is, what it is in kind, as readlink of
+ * /proc/self/fd gives it, such as "anon_inode:[eventfd]". */
+static bool fd_open(int32_t fd, char *kind, size_t size) {
+    if (lc_syscall3(SYS_fcntl, fd, F_GETFD_OP, 0) < 0) return false;
+    char path[32];
+    lc_format f = lc_format_start(path, sizeof path);
+    lc_format_add_text(&f, "/proc/self/fd/");
+    lc_format_add_signed(&f, fd);
+    lc_format_finish(&f);
+    lc_sysret len = lc_kernel_readlinkat(AT_FDCWD, path, kind, size - 1);
+    kind[len > 0 ? len : 0] = 0;
+    return true;
+}
+
+static void open_fds(bool open[FD_SCAN]) {
+    char kind[64];
+    for (int32_t fd = 0; fd < FD_SCAN; fd++) open[fd] = fd_open(fd, kind, sizeof kind);
+}
+
+/* The fds open now and not in before: how many, and of them how many are
+ * close-on-exec, rings and eventfds. */
+typedef struct { int32_t count, close_on_exec, rings, eventfds; } new_fds;
+
+static new_fds fds_since(const bool before[FD_SCAN]) {
+    new_fds found = { 0, 0, 0, 0 };
+    char kind[64];
+    for (int32_t fd = 0; fd < FD_SCAN; fd++) {
+        if (before[fd] || !fd_open(fd, kind, sizeof kind)) continue;
+        found.count++;
+        if (lc_syscall3(SYS_fcntl, fd, F_GETFD_OP, 0) & CLOEXEC) found.close_on_exec++;
+        size_t n = lc_string_length(kind);
+        if (lc_string_equal(kind, n, "anon_inode:[io_uring]", 21)) found.rings++;
+        if (lc_string_equal(kind, n, "anon_inode:[eventfd]", 20)) found.eventfds++;
+    }
+    return found;
+}
+
+static void test_lightio_loop_fds(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    static bool before[FD_SCAN], serving[FD_SCAN];
+    open_fds(before);
+
+    lio_loop *loop = lio_loop_create();
+    TEST_REQUIRE_NOT_NULL(loop);
+    new_fds made = fds_since(before);
+    TEST_ASSERT_EQ(made.count, 2);
+    TEST_ASSERT_EQ(made.rings, 1);
+    TEST_ASSERT_EQ(made.eventfds, 1);
+    TEST_ASSERT_EQ(made.close_on_exec, 2);
+
+    /* A threaded run, which a stop made before it ends once its workers
+     * have started: their rings and eventfds are closed when it returns. */
+    lc_result served = lio_tcp_serve(loop, 0, echo_handler);
+    TEST_ASSERT_OK(served);
+    if (lc_is_ok(served)) {
+        open_fds(serving);
+        lio_loop_stop(loop);
+        lc_result run = lio_loop_run_threaded(loop, 3);
+        TEST_ASSERT_OK(run);
+        TEST_ASSERT_EQ(run.value, (int64_t)3);
+        TEST_ASSERT_EQ(fds_since(serving).count, 0);
+    }
+
+    lio_loop_destroy(loop);
+    TEST_ASSERT_EQ(fds_since(before).count, 0);
+}
+
+/* ===== A loop whose eventfd the program closed =====
+ *
+ * Closed before the run, the loop's read of its eventfd fails, with EBADF,
+ * and the loop stops, with that errno in lio_loop_error, instead of arming
+ * the read again at once for ever, at full CPU. Closed while the run waits,
+ * with the read in flight, a stop's write fails, but a stop from a handler
+ * on the loop's thread still ends the wait by its signal, and the run
+ * returns, with 0, without waiting for the read on its way out. Each runs
+ * in a child under a watchdog of 5 s, which exits 0 when the run returned
+ * as it should.
+ */
+
+static lio_loop *closed_loop;
+
+static void stop_closed_loop(int signo) {
+    (void)signo;
+    lio_loop_stop(closed_loop);
+}
+
+static int32_t run_closed_loop(void *arg) {
+    (void)arg;
+    lio_loop_run(closed_loop);
+    return 0;
+}
+
+/* A loop listening on port 0, and in *eventfd the fd of its eventfd. */
+static lio_loop *loop_and_its_eventfd(int32_t *eventfd) {
+    static bool before[FD_SCAN];
+    open_fds(before);
+    lio_loop *loop = lio_loop_create();
+    if (!loop) return NULL;
+    char kind[64];
+    *eventfd = -1;
+    for (int32_t fd = 0; fd < FD_SCAN; fd++) {
+        if (before[fd] || !fd_open(fd, kind, sizeof kind)) continue;
+        if (lc_string_equal(kind, lc_string_length(kind), "anon_inode:[eventfd]", 20)) *eventfd = fd;
+    }
+    if (*eventfd < 0 || lc_is_err(lio_tcp_serve(loop, 0, echo_handler))) return NULL;
+    return loop;
+}
+
+static int32_t eventfd_closed_before_the_run(void) {
+    int32_t eventfd;
+    lio_loop *loop = loop_and_its_eventfd(&eventfd);
+    if (!loop) return 10;
+    lc_kernel_close_file(eventfd);
+    lio_loop_run(loop);   /* returns, or the watchdog ends the child */
+    return lio_loop_error(loop) == LC_ERR_BADF ? 0 : 11;
+}
+
+static int32_t eventfd_closed_while_the_run_waits(void) {
+    int32_t eventfd;
+    closed_loop = loop_and_its_eventfd(&eventfd);
+    if (!closed_loop) return 10;
+    if (lc_is_err(lc_signal_handle(LC_SIGUSR1, stop_closed_loop))) return 11;
+    lc_thread runner;
+    lc_result started = lc_thread_create(&runner, run_closed_loop, NULL);
+    if (lc_is_err(started)) return 12;
+    lc_time_sleep_milliseconds(50);   /* the run waits, its read in flight */
+    lc_kernel_close_file(eventfd);
+    (void)lc_kernel_send_thread_signal(lc_kernel_get_process_id(), (int32_t)started.value, LC_SIGUSR1);
+    lc_thread_join(&runner);   /* returns, or the watchdog ends the child */
+    return lio_loop_error(closed_loop) == 0 ? 0 : 13;
+}
+
+static void expect_returns_in_child(int32_t (*body)(void)) {
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        int64_t watchdog[4] = { 0, 0, 5, 0 };   /* struct itimerval: 5 s, once */
+        (void)lc_syscall3(SYS_setitimer, 0 /* ITIMER_REAL */, (int64_t)watchdog, 0);
+        lc_kernel_exit(body());
+    }
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status & 0x7f, 0);          /* 14, SIGALRM: the run did not return */
+    TEST_ASSERT_EQ((status >> 8) & 0xff, 0);   /* the run returned with the wrong errno */
+}
+
+static void test_lightio_closed_eventfd_stops_the_loop(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(eventfd_closed_before_the_run);
+    expect_returns_in_child(eventfd_closed_while_the_run_waits);
 }
 
 /* ===== main ===== */
@@ -413,6 +574,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_handler_stack_overflow_faults);
     TEST_RUN(test_lightio_loop_create_ex);
     TEST_RUN(test_lightio_threaded_counts_its_workers);
+    TEST_RUN(test_lightio_loop_fds);
+    TEST_RUN(test_lightio_closed_eventfd_stops_the_loop);
 
     return test_main();
 }

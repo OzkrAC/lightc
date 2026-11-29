@@ -3,6 +3,7 @@
 #include <lightc/string.h>
 #include <lightc/format.h>
 #include <lightc/syscall.h>
+#include <lightc/signal.h>
 
 #define S(literal) literal, sizeof(literal) - 1
 
@@ -33,6 +34,16 @@ static void handle_echo(lio_stream *stream) {
     lc_format_add_text(&fmt, ")");
     lc_format_finish(&fmt);
     lc_print_line(STDOUT, msg, lc_format_length(&fmt));
+}
+
+/* The loop that SIGINT and SIGTERM stop. lio_loop_stop is async-signal-safe,
+ * so the handler may call it whatever the loop is doing: lio_loop_run then
+ * returns, and main closes the server. */
+static lio_loop *server_loop;
+
+static void stop_server(int signo) {
+    (void)signo;
+    lio_loop_stop(server_loop);
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -67,8 +78,13 @@ int main(int argc, char **argv, char **envp) {
     lc_format_finish(&fmt);
     lc_print_line(STDOUT, msg, lc_format_length(&fmt));
 
+    /* Ctrl-C, or a SIGTERM, stops the server */
+    server_loop = loop;
+    lc_on_shutdown(stop_server);
+
     lio_loop_run(loop);
 
+    lc_print_line(STDOUT, S("lightio echo server stopped"));
     lio_loop_destroy(loop);
     return 0;
 }

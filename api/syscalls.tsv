@@ -447,6 +447,7 @@ lc_writer_put_unsigned	write	x86_64 aarch64
 lio_close	close	x86_64 aarch64
 lio_loop_create	arch_prctl	x86_64
 lio_loop_create	close	x86_64 aarch64
+lio_loop_create	eventfd2	x86_64 aarch64
 lio_loop_create	exit_group	x86_64 aarch64
 lio_loop_create	gettid	x86_64 aarch64
 lio_loop_create	io_uring_setup	x86_64 aarch64
@@ -456,6 +457,7 @@ lio_loop_create	munmap	x86_64 aarch64
 lio_loop_create	write	x86_64 aarch64
 lio_loop_create_ex	arch_prctl	x86_64
 lio_loop_create_ex	close	x86_64 aarch64
+lio_loop_create_ex	eventfd2	x86_64 aarch64
 lio_loop_create_ex	exit_group	x86_64 aarch64
 lio_loop_create_ex	gettid	x86_64 aarch64
 lio_loop_create_ex	io_uring_setup	x86_64 aarch64
@@ -478,12 +480,11 @@ lio_loop_run	io_uring_enter	x86_64 aarch64
 lio_loop_run	mmap	x86_64 aarch64
 lio_loop_run	mprotect	x86_64 aarch64
 lio_loop_run	munmap	x86_64 aarch64
+lio_loop_run	write	x86_64 aarch64
 lio_loop_run_threaded	arch_prctl	x86_64
-lio_loop_run_threaded	clock_gettime	x86_64 aarch64
-lio_loop_run_threaded	clock_nanosleep	x86_64 aarch64
 lio_loop_run_threaded	clone	x86_64 aarch64
 lio_loop_run_threaded	close	x86_64 aarch64
-lio_loop_run_threaded	connect	x86_64 aarch64
+lio_loop_run_threaded	eventfd2	x86_64 aarch64
 lio_loop_run_threaded	exit	x86_64 aarch64
 lio_loop_run_threaded	exit_group	x86_64 aarch64
 lio_loop_run_threaded	futex	x86_64 aarch64
@@ -494,8 +495,9 @@ lio_loop_run_threaded	madvise	x86_64 aarch64
 lio_loop_run_threaded	mmap	x86_64 aarch64
 lio_loop_run_threaded	mprotect	x86_64 aarch64
 lio_loop_run_threaded	munmap	x86_64 aarch64
-lio_loop_run_threaded	socket	x86_64 aarch64
+lio_loop_run_threaded	read	x86_64 aarch64
 lio_loop_run_threaded	write	x86_64 aarch64
+lio_loop_stop	write	x86_64 aarch64
 lio_read	io_uring_enter	x86_64 aarch64
 lio_sleep	io_uring_enter	x86_64 aarch64
 lio_tcp_serve	bind	x86_64 aarch64

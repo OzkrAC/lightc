@@ -68,6 +68,7 @@ A plugin cannot call these functions: it must not link `liblightc.a`, and `lc_li
 | A handler of `lc_signal_action` gets the `lc_signal_info` that a read of a signalfd gives for the same signal: lightc's own handler fills it from the kernel's `siginfo_t` field by field as the kernel fills a signalfd's record, the sender's pid of a kill among them. That handler makes no system call, takes no lock and allocates nothing. | `test_signal`: `test_signal_action_sees_sender_pid`, `test_signal_action_info_matches_signalfd_for_kill`, `test_signal_action_info_matches_signalfd_for_sigchld`, `test_signal_action_fills_each_kind` |
 | Each function of `<lightc/signal.h>` that takes a signal number refuses one outside 1 to 64 with `LC_ERR_INVAL` and makes no system call for it, so a block or an unblock of a number that is no signal leaves the thread's mask as it was. | `regress/RT-signal-block-range`, `test_signal`: `test_signal_numbers_out_of_range` |
 | A function that `api/index.md` marks clone-safe touches no state of the library: it reads no thread pointer and writes no variable of the library. Nothing it uses is shared with the code a signal interrupts, then, but the objects it is passed. | `test_index`, which runs each clone-safe function of the main headers with the program's writable data read-only and the thread pointer at a page that cannot be read |
+| `lio_loop_stop` is async-signal-safe: it stores to a lock-free atomic flag and makes one `write(2)` of the loop's eventfd, and takes no lock and allocates nothing. So a handler may call it whatever the thread it interrupts is doing, even running that loop, unlike the other functions that take a loop. The loop returns soon after, on whichever thread the handler ran. | `regress/lio-1`, `regress/lio-5` |
 
 A signal handler may call a clone-safe function when the objects it passes are not ones the interrupted code is using: a writer, a ring, a lightio stream or its loop, or a lock, since a handler that takes a lock the interrupted code holds waits for ever. `lc_log`, the `lc_print_*` functions and the `lc_kernel_*` wrappers but `lc_kernel_fork` and `lc_kernel_clone` take no such object, so a handler can call them at any time. A handler must not call a function the index marks `no`: the heap and everything that allocates, `lc_tls_*`, the coroutine scheduler, `lc_thread_create`, and `lc_kernel_fork` and `lc_kernel_clone`, which take the heap's locks (see [Fork](#fork)). `lc_exit` is one of these too, but for the [shutdown signals](#exit); `lc_kernel_exit` ends the process from anywhere.
 
@@ -86,6 +87,7 @@ A signal handler may call a clone-safe function when the objects it passes are n
 | `lc_time_sleep_milliseconds`, `lc_time_sleep_microseconds`, and `lc_time_sleep_until`, which they sleep with | sleep on to the same deadline, so signals cannot keep them from ending | `regress/TIME-sleep-eintr` |
 | `lc_async_wait` | waits again | `test_async`: `test_async_wait_retries_a_signal` |
 | `lc_async_wait_ex` | returns with error 0, so a loop can look at what its handler set | `test_async`: `test_async_wait_ex_returns_on_a_signal` |
+| `lio_loop_run`, `lio_loop_run_threaded` | return soon after, if the handler called `lio_loop_stop` for that loop, on whatever thread it ran; else wait on | `regress/lio-1` |
 
 ### SIGPIPE {#sigpipe}
 
@@ -106,6 +108,7 @@ A `write(2)` to a pipe, or to a socket, whose reading end has closed still raise
 | Plugins: the fd `lc_library_open` holds while it reads the file. | `regress/LIB-cloexec` |
 | Rings: the fd of `lc_async_ring_create`, as the kernel makes every io_uring fd. | `test_async`: `test_async_ring_fd_close_on_exec` |
 | Event counters, signals and timers: the fds of `lc_event_fd_create`, `lc_signal_fd_create` and `lc_timer_fd_create`. `LC_EVENT_FD_INHERIT`, `LC_SIGNAL_FD_INHERIT` and `LC_TIMER_FD_INHERIT` opt one out, as `LC_SOCK_INHERIT` does a socket. Each is blocking unless its `LC_*_FD_NONBLOCK` flag is given. | `test_fd`: `test_fds_close_on_exec_unless_inherit` |
+| Loops: a lightio loop's ring, and the eventfd by which `lio_loop_stop` wakes it, each worker's of `lio_loop_run_threaded` too. The call closes its workers' as it returns, and `lio_loop_destroy` the loop's. | `test_lightio`: `test_lightio_loop_fds` |
 
 The `lc_kernel_*` wrappers pass the flags the caller gives, as the system call does: `lc_kernel_open_file(path, O_RDONLY, 0)` is not close-on-exec.
 
@@ -163,6 +166,7 @@ A thread ends when its function returns, and only that thread does. Its return v
 - **A lightio loop belongs to the thread that runs it.** `lio_loop_run_threaded` gives each worker a ring and a coroutine pool of its own. `lio_read`, `lio_write` and `lio_sleep` are called only from a handler's coroutine.
 - **An entry stays queued until the kernel takes it.** An `io_uring_enter` that fails with `EAGAIN` or `EBUSY` leaves its entries for the next flush or wait, and `lc_async_flush_ex` and `lc_async_wait_ex` report its errno. See [Async & lightio](async.html#async).
 - **A threaded loop says what it started.** `lio_loop_run_threaded` creates each worker's loop in the calling thread before it starts the worker, and returns the number of workers that started. When none starts it fails at once with the first errno, and with `LC_ERR_BADF` for a loop with no listener, instead of waiting for `lio_loop_stop` with nothing served, or spinning. `regress/lio-4` and `regress/v-lio-noserver-spin` check both. See [Async & lightio](async.html#lio_loop_run).
+- **A stop wakes the loop, and is kept.** `lio_loop_stop`, from any thread or signal handler, writes the loop's eventfd, which ends the wait of `lio_loop_run`, and of `lio_loop_run_threaded` and its workers, so an idle loop returns soon after it, without a connection to its listener: on port 0 too, and in a network namespace whose loopback is down. A stop made before the run is kept for it, and a run clears it as it returns. `regress/lio-1` and `regress/lio-5` check that an idle loop returns within 100 ms of each kind of stop. See [Async & lightio](async.html#lio_loop_run).
 
 ## Kernel {#kernel}
 

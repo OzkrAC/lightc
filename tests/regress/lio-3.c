@@ -92,8 +92,9 @@ static int32_t run(void) {
     if (lc_is_err(lio_tcp_serve(loop, PORT, serve_nothing))) return 11;
     lc_thread runner;
     if (lc_is_err(lc_thread_create(&runner, run_threaded, loop))) return 12;
-    /* lio_loop_run_threaded sets running after it has made the workers, so
-     * stop until it returns. */
+    /* Stop until it returns. One stop would do now, as a stop made before
+     * the workers have started is kept (lio-5); this was written when
+     * lio_loop_run_threaded discarded one. */
     for (int i = 0; i < 40 && !atomic_load(&returned); i++) {
         lc_time_sleep_milliseconds(100);
         lio_loop_stop(loop);

@@ -15,8 +15,8 @@
  * listens:
  *
  *   - every worker's ring fails with EMFILE: RLIMIT_NOFILE is set to the
- *     lowest free fd, which is 5 when only 0, 1 and 2 were open before the
- *     loop's ring and listener;
+ *     lowest free fd, which is 6 when only 0, 1 and 2 were open before the
+ *     loop's ring, its eventfd and its listener;
  *   - every worker's thread fails with EAGAIN: a fault rule fails every
  *     SYS_clone from the call on;
  *   - only the second worker's thread fails: three workers start, serve,
@@ -211,8 +211,9 @@ static void echo(lio_stream *stream) {
 }
 
 /* Started before the rule is armed. Echoes once through the workers, then
- * stops the loop until the call returns: a stop before it has started its
- * workers is lost. */
+ * stops the loop until the call returns. One stop would do now, as a stop
+ * made before the workers have started is kept (lio-5); this was written
+ * when such a stop was lost. */
 static int32_t client_then_stop(void *arg) {
     (void)arg;
     lc_time_sleep_milliseconds(100);
