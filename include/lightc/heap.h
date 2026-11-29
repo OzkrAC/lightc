@@ -22,6 +22,13 @@
  * thread holds the heap's lock just then, by the time that thread has
  * released it, as each holder of the lock applies such frees before it
  * releases it and looks for more after.
+ *
+ * The heap works in the child of lc_kernel_fork, and of lc_kernel_clone
+ * without CLONE_VM, also when other threads were using it at the fork: the
+ * child's thread keeps its heap state, under its new id, and the blocks of
+ * the threads the child does not have stay valid, on pages that the
+ * child's allocations adopt as they adopt those of threads that exited.
+ * <lightc/syscall.h> gives what each clone flag does to the heap.
  */
 
 /* Allocate `size` bytes. */

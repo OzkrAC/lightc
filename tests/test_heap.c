@@ -10,6 +10,7 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
+#include "../src/kernel.h"   /* CLONE_VM, CLONE_VFORK */
 
 /* ===== lc_heap_allocate — basic ===== */
 
@@ -773,6 +774,384 @@ static void test_heap_waiting_free_is_applied_without_an_exit(void) {
 #endif
 }
 
+/* ===== Fork: the heap of a child with a copy of the memory =====
+ *
+ * The child of lc_kernel_fork, or of lc_kernel_clone without CLONE_VM, has
+ * one thread. Its fork hook orphans the pages of every other thread, as
+ * each one's exit would, and lc_kernel_clone's parent hook applies the
+ * frees that other threads parked while the clone held the heap's lock.
+ * The tests use size classes that no other test of this suite allocates
+ * from a thread, so the abandoned pages they see are their own: 2560 bytes
+ * and 1792 bytes.
+ */
+
+#define FORK_HELD_SIZE   2500    /* the 2560-byte class */
+#define FORK_WAIT_SIZE   1700    /* the 1792-byte class: 36 blocks a page */
+#define FORK_WAIT_BLOCKS 36
+#define FORK_WAIT_PAGES  8
+#define FORK_STACK_SIZE  (64 * 1024)
+#define FORK_LIMIT_MS    10000
+
+#if LC_STATS
+static bool fork_wait_flag(_Atomic(int32_t) *flag, int32_t value) {
+    int64_t start = lc_time_start_timer();
+    while (atomic_load_explicit(flag, memory_order_acquire) != value) {
+        if (lc_time_elapsed_milliseconds(start) > FORK_LIMIT_MS) return false;
+        lc_time_sleep_microseconds(100);
+    }
+    return true;
+}
+#endif
+
+static int32_t fork_exit_status(lc_sysret pid) {
+    int32_t status = -1;
+    if (pid > 0)
+        while (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == -LC_ERR_INTR) {}
+    return status;
+}
+
+static int fork_vfork_probe(void *arg) {
+    *(volatile int32_t *)arg = 1;
+    return 0;
+}
+
+/* Whether a vfork is one here: a child that shares the memory while its
+ * parent waits. qemu-user makes CLONE_VFORK a fork, whose child writes its
+ * own copy, so a test that needs one skips there, always. */
+static bool vfork_shares_memory(void) {
+    static uint8_t stack[4096];
+    volatile int32_t wrote = 0;
+    lc_sysret pid = lc_kernel_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, stack + sizeof stack,
+                                    fork_vfork_probe, (void *)&wrote);
+    return fork_exit_status(pid) == 0 && wrote == 1;
+}
+
+#if LC_STATS
+typedef struct {
+    void            *block;
+    _Atomic(int32_t) ready;
+    _Atomic(int32_t) done;
+} fork_holder_state;
+
+/* Holds one block, alone on its page, until main is done. */
+static int32_t fork_holder(void *arg) {
+    fork_holder_state *h = arg;
+    h->block = lc_heap_allocate(FORK_HELD_SIZE).value;
+    atomic_store_explicit(&h->ready, 1, memory_order_release);
+    (void)fork_wait_flag(&h->done, 1);
+    lc_heap_free(h->block);
+    return 0;
+}
+#endif
+
+/* A live thread's page with one block in it is abandoned in the child, so
+ * the child's free of that block, an orphan free there, gives the page
+ * back to its segment. Without the hook, the page stayed the thread's, and
+ * the free waited on its remote list for an owner the child does not have. */
+static void test_heap_fork_child_orphans_another_threads_page(void) {
+#if LC_STATS
+    fork_holder_state h = { 0 };
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, fork_holder, &h));
+    TEST_REQUIRE(fork_wait_flag(&h.ready, 1));
+    TEST_REQUIRE_NOT_NULL(h.block);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        lc_heap_stats before, after;
+        lc_heap_get_stats(&before);
+        lc_heap_free(h.block);
+        lc_heap_get_stats(&after);
+        lc_kernel_exit(after.heap_pages_reclaimed == before.heap_pages_reclaimed + 1 ? 0 : 1);
+    }
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(fork_exit_status(pid), 0);
+    atomic_store_explicit(&h.done, 1, memory_order_release);
+    lc_thread_join(&t);
+#endif
+}
+
+#if LC_STATS
+static void *fork_wait_blocks[FORK_WAIT_PAGES];
+
+/* Leaves FORK_WAIT_PAGES abandoned pages with one block each. */
+static int32_t fork_wait_holder(void *arg) {
+    int32_t *ok = arg;
+    static void *blocks[FORK_WAIT_PAGES][FORK_WAIT_BLOCKS];
+    *ok = 1;
+    for (int p = 0; p < FORK_WAIT_PAGES; p++) {
+        for (int i = 0; i < FORK_WAIT_BLOCKS; i++) {
+            blocks[p][i] = lc_heap_allocate(FORK_WAIT_SIZE).value;
+            if (blocks[p][i] == NULL || !same_page(blocks[p][i], blocks[p][0])) *ok = 0;
+        }
+    }
+    for (int p = 0; p < FORK_WAIT_PAGES; p++) {
+        fork_wait_blocks[p] = blocks[p][0];
+        for (int i = 1; i < FORK_WAIT_BLOCKS; i++) lc_heap_free(blocks[p][i]);
+    }
+    return 0;
+}
+
+typedef struct {
+    int32_t          started[2];   /* the child writes when it runs */
+    int32_t          freed[2];     /* the freer writes when it has freed */
+    _Atomic(int32_t) ready;        /* the freer has its local */
+    _Atomic(int32_t) done;
+} fork_wait_state;
+
+/* A thread that has a local frees the abandoned pages' last blocks while
+ * the vfork child runs, which is while its parent holds the heap's locks,
+ * then waits until main is done, so that its exit applies nothing. Its
+ * local must exist before the clone: its first allocation takes
+ * heap_local_table_lock, which the parent holds until the child exits,
+ * and the child waits for this thread. */
+static int32_t fork_wait_freer(void *arg) {
+    fork_wait_state *s = arg;
+    lc_heap_free(lc_heap_allocate(64).value);
+    atomic_store_explicit(&s->ready, 1, memory_order_release);
+    char byte;
+    if (lc_kernel_read_retry(s->started[0], &byte, 1) == 1) {
+        for (int p = 0; p < FORK_WAIT_PAGES; p++) lc_heap_free(fork_wait_blocks[p]);
+    }
+    (void)lc_kernel_write_bytes(s->freed[1], "f", 1);
+    (void)fork_wait_flag(&s->done, 1);
+    return 0;
+}
+
+static int fork_wait_child(void *arg) {
+    fork_wait_state *s = arg;
+    char byte;
+    if (lc_kernel_write_bytes(s->started[1], "s", 1) != 1) return 1;
+    return lc_kernel_read_retry(s->freed[0], &byte, 1) == 1 ? 0 : 1;
+}
+#endif
+
+/*
+ * A free that finds heap_global_lock held by a fork is parked on the heap's
+ * list of orphan frees, and the parent's hook applies it as it releases
+ * the lock. CLONE_VFORK without CLONE_VM holds the parent, and the locks
+ * its hooks took, until the child exits; the child waits until another
+ * thread has freed the last block of each of 8 abandoned pages, so each of
+ * those frees finds the lock held. When lc_kernel_clone returns, before
+ * any other heap call, the 8 pages must be back.
+ */
+static void test_heap_fork_parent_applies_frees_that_waited(void) {
+#if LC_STATS
+    if (!vfork_shares_memory()) TEST_SKIP("CLONE_VFORK does not hold the parent: qemu-user makes it a fork");
+    int32_t ok = 0;
+    lc_thread holder;
+    TEST_REQUIRE_OK(lc_thread_create(&holder, fork_wait_holder, &ok));
+    lc_thread_join(&holder);
+    TEST_REQUIRE(ok);
+
+    fork_wait_state s = { 0 };
+    TEST_REQUIRE(lc_kernel_create_pipe(s.started, O_CLOEXEC) == 0);
+    TEST_REQUIRE(lc_kernel_create_pipe(s.freed, O_CLOEXEC) == 0);
+    lc_thread freer;
+    TEST_REQUIRE_OK(lc_thread_create(&freer, fork_wait_freer, &s));
+    TEST_REQUIRE(fork_wait_flag(&s.ready, 1));
+    static uint8_t stack[FORK_STACK_SIZE];   /* the child's copy of it */
+
+    lc_heap_stats before, after;
+    lc_heap_get_stats(&before);
+    lc_sysret pid = lc_kernel_clone(CLONE_VFORK | SIGCHLD, stack + sizeof stack, fork_wait_child, &s);
+    lc_heap_get_stats(&after);
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(fork_exit_status(pid), 0);
+    atomic_store_explicit(&s.done, 1, memory_order_release);
+    lc_thread_join(&freer);
+    for (int i = 0; i < 2; i++) {
+        lc_kernel_close_file(s.started[i]);
+        lc_kernel_close_file(s.freed[i]);
+    }
+    _test_print_text("  ");
+    lc_print_unsigned(TEST_FD, after.heap_pages_reclaimed - before.heap_pages_reclaimed);
+    _test_print_text(" pages came back by the time lc_kernel_clone returned\n");
+    TEST_ASSERT_EQ(after.heap_pages_reclaimed - before.heap_pages_reclaimed, (uint64_t)FORK_WAIT_PAGES);
+#endif
+}
+
+#if LC_STATS
+/* The hook that lc_kernel_fork runs in its child, from heap.c: the test
+ * below calls it in the child of a raw fork. */
+void lc_heap_fork_child(void);
+
+typedef struct {
+    fork_wait_state wait;           /* as for the test above */
+    uint64_t        reclaimed;      /* heap_pages_reclaimed before the clone */
+    int32_t         child_status;   /* the raw fork's child's wait status */
+} fork_parked_state;
+
+/* The child of a raw fork, made while the parent held the heap's locks with
+ * 8 frees parked: its copy has the locks held and the frees on the list of
+ * orphan frees, as the child of lc_kernel_fork has one when another thread
+ * parks a free between the prepare hook and the clone. It runs the child's
+ * hook, which must apply them as it releases heap_global_lock; then its
+ * next take of that lock, for a class it has no page of, finds none left
+ * to apply, and gives no page back. Returns its exit status. */
+static int fork_parked_child(uint64_t before) {
+    lc_heap_fork_child();
+    lc_heap_stats hooked, later;
+    lc_heap_get_stats(&hooked);
+    lc_result_ptr r = lc_heap_allocate(900);
+    lc_heap_get_stats(&later);
+    lc_heap_free(r.value);
+    if (lc_ptr_is_err(r)) return 3;
+    if (hooked.heap_pages_reclaimed < before + FORK_WAIT_PAGES) return 4;
+    return later.heap_pages_reclaimed == hooked.heap_pages_reclaimed ? 0 : 5;
+}
+
+/* As fork_wait_freer, and once it has freed, a raw fork, which runs no
+ * hook, while the parent still holds the locks. */
+static int32_t fork_parked_freer(void *arg) {
+    fork_parked_state *s = arg;
+    lc_heap_free(lc_heap_allocate(64).value);
+    atomic_store_explicit(&s->wait.ready, 1, memory_order_release);
+    char byte;
+    lc_sysret pid = -1;
+    if (lc_kernel_read_retry(s->wait.started[0], &byte, 1) == 1) {
+        for (int p = 0; p < FORK_WAIT_PAGES; p++) lc_heap_free(fork_wait_blocks[p]);
+        pid = lc_syscall5(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) lc_kernel_exit(fork_parked_child(s->reclaimed));
+    }
+    (void)lc_kernel_write_bytes(s->wait.freed[1], "f", 1);
+    s->child_status = fork_exit_status(pid);
+    (void)fork_wait_flag(&s->wait.done, 1);
+    return 0;
+}
+#endif
+
+/*
+ * The child's hook, too, releases heap_global_lock by applying the frees
+ * parked on the list of orphan frees: those that other threads made while
+ * the fork held the lock, before the clone copied the memory, are applied
+ * in the child as they are in the parent. lc_kernel_fork leaves no time
+ * to park one between its prepare hook and its clone, so the test makes
+ * that copy itself: during a CLONE_VFORK hold as in the test above, which
+ * uses that test's class and the pages it gave back, the freer parks its 8
+ * frees and then makes a raw fork, whose child calls the hook. Under
+ * qemu-user, which makes CLONE_VFORK a fork, it skips.
+ */
+static void test_heap_fork_child_applies_frees_parked_in_its_copy(void) {
+#if LC_STATS
+    if (!vfork_shares_memory()) TEST_SKIP("CLONE_VFORK does not hold the parent: qemu-user makes it a fork");
+    int32_t ok = 0;
+    lc_thread holder;
+    TEST_REQUIRE_OK(lc_thread_create(&holder, fork_wait_holder, &ok));
+    lc_thread_join(&holder);
+    TEST_REQUIRE(ok);
+
+    fork_parked_state s = { 0 };
+    TEST_REQUIRE(lc_kernel_create_pipe(s.wait.started, O_CLOEXEC) == 0);
+    TEST_REQUIRE(lc_kernel_create_pipe(s.wait.freed, O_CLOEXEC) == 0);
+    lc_thread freer;
+    TEST_REQUIRE_OK(lc_thread_create(&freer, fork_parked_freer, &s));
+    TEST_REQUIRE(fork_wait_flag(&s.wait.ready, 1));
+    static uint8_t stack[FORK_STACK_SIZE];   /* the child's copy of it */
+
+    lc_heap_stats before;
+    lc_heap_get_stats(&before);
+    s.reclaimed = before.heap_pages_reclaimed;
+    lc_sysret pid = lc_kernel_clone(CLONE_VFORK | SIGCHLD, stack + sizeof stack, fork_wait_child, &s.wait);
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(fork_exit_status(pid), 0);
+    atomic_store_explicit(&s.wait.done, 1, memory_order_release);
+    lc_thread_join(&freer);
+    for (int i = 0; i < 2; i++) {
+        lc_kernel_close_file(s.wait.started[i]);
+        lc_kernel_close_file(s.wait.freed[i]);
+    }
+    if (s.child_status != 0) {
+        _test_print_text("  the raw fork's child ended with wait status ");
+        lc_print_signed(TEST_FD, s.child_status);
+        _test_print_text(" (exit 4: the hook applied fewer than 8; exit 5: it left some parked)\n");
+    }
+    TEST_ASSERT_EQ(s.child_status, 0);
+#endif
+}
+
+#if LC_STATS
+#define FORK_OWN_SIZE   400      /* the 448-byte class: 146 blocks a page */
+#define FORK_OWN_BLOCKS 146
+
+/* Fills two fresh pages of its own, then forks: the child frees every
+ * block of the second page, which its frees, its own ones, give back to
+ * its segment, as the page is not the class's only one. Had the hook left
+ * the pages keyed by the parent thread's id, each free would have gone
+ * onto the page's remote list, where no thread's allocation of the class
+ * drained it, and the page would have stayed. */
+static int32_t fork_own_frees(void *arg) {
+    int32_t *status = arg;
+    static void *blocks[2 * FORK_OWN_BLOCKS];
+    *status = 2;
+    for (int i = 0; i < 2 * FORK_OWN_BLOCKS; i++) {
+        blocks[i] = lc_heap_allocate(FORK_OWN_SIZE).value;
+        if (blocks[i] == NULL) return 0;
+    }
+    void *last = blocks[2 * FORK_OWN_BLOCKS - 1];
+    for (int i = 0; i < FORK_OWN_BLOCKS; i++)
+        if (!same_page(blocks[FORK_OWN_BLOCKS + i], last) || same_page(blocks[i], last)) return 0;
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        lc_heap_stats before, after;
+        lc_heap_get_stats(&before);
+        for (int i = FORK_OWN_BLOCKS; i < 2 * FORK_OWN_BLOCKS; i++) lc_heap_free(blocks[i]);
+        lc_heap_get_stats(&after);
+        lc_kernel_exit(after.heap_pages_reclaimed == before.heap_pages_reclaimed + 1 ? 0 : 1);
+    }
+    *status = fork_exit_status(pid);
+    for (int i = 0; i < 2 * FORK_OWN_BLOCKS; i++) lc_heap_free(blocks[i]);
+    return 0;
+}
+#endif
+
+/* The forking thread's pages are its own in the child too: its free of a
+ * block there is a free of its own. */
+static void test_heap_fork_child_frees_its_own_blocks_as_its_own(void) {
+#if LC_STATS
+    int32_t status = -1;
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, fork_own_frees, &status));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(status, 0);
+#endif
+}
+
+typedef struct {
+    void **slots;
+    void  *block;
+} fork_vfork_state;
+
+static int fork_vfork_child(void *arg) {
+    fork_vfork_state *s = arg;
+    s->slots = lc_heap_tls_slots();
+    s->block = lc_heap_allocate(300).value;
+    return 0;
+}
+
+/* A vfork child, which shares the memory while its parent waits, runs on
+ * the caller's heap state: no TLS of its own, no fork hook. What it
+ * allocates is the caller's, which frees it as its own. */
+static void test_heap_vfork_child_runs_on_the_callers_local(void) {
+    if (!vfork_shares_memory()) TEST_SKIP("the vfork child shares no memory: qemu-user makes CLONE_VFORK a fork");
+    fork_vfork_state s = { 0 };
+    void **mine = lc_heap_tls_slots();
+    TEST_REQUIRE_NOT_NULL(mine);
+    uint8_t *stack = lc_kernel_map_memory(NULL, FORK_STACK_SIZE, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(stack != MAP_FAILED);
+    lc_sysret pid = lc_kernel_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, stack + FORK_STACK_SIZE,
+                                    fork_vfork_child, &s);
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(fork_exit_status(pid), 0);
+    lc_kernel_unmap_memory(stack, FORK_STACK_SIZE);
+    TEST_ASSERT(s.slots == mine);
+    TEST_REQUIRE_NOT_NULL(s.block);
+    lc_heap_free(s.block);
+    lc_result_ptr again = lc_heap_allocate(300);   /* the bit its own free cleared */
+    TEST_ASSERT(again.value == s.block);
+    lc_heap_free(again.value);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -838,6 +1217,13 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_exit_adopts_only_a_page_with_room);
     TEST_RUN(test_heap_exit_reclaims_pages);
     TEST_RUN(test_heap_waiting_free_is_applied_without_an_exit);
+
+    /* Fork: the heap of a child with a copy of the memory, and a vfork */
+    TEST_RUN(test_heap_fork_child_orphans_another_threads_page);
+    TEST_RUN(test_heap_fork_child_frees_its_own_blocks_as_its_own);
+    TEST_RUN(test_heap_fork_parent_applies_frees_that_waited);
+    TEST_RUN(test_heap_fork_child_applies_frees_parked_in_its_copy);
+    TEST_RUN(test_heap_vfork_child_runs_on_the_callers_local);
 
     return test_main();
 }

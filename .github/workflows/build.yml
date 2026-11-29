@@ -220,6 +220,13 @@ jobs:
       - name: Run regress programs
         if: ${{ !cancelled() }}
         run: ninja regress
+      # The fork hooks take heap_local_table_lock, which a thread holds for
+      # a few instructions only, so without the chaos points a fork seldom
+      # comes while another thread holds it; seeded, they stretch each hold,
+      # and HEAP-fork-locks checks that lock as well as the other two.
+      - name: Run HEAP-fork-locks with the chaos points seeded
+        if: ${{ !cancelled() }}
+        run: LC_CHAOS="$CHAOS_SEED" sh tests/run.sh build/regress/HEAP-fork-locks
       - name: Run examples
         if: ${{ !cancelled() }}
         run: ninja smoke

@@ -435,7 +435,7 @@ lightc/syscall.h: static inline _Noreturn void lc_kernel_exit(int32_t code);
 lightc/syscall.h: static inline lc_sysret lc_kernel_faccessat2(int32_t dirfd, const char *path, int32_t mode, int32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_fchmodat(int32_t dirfd, const char *path, int32_t mode, int32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_fchownat(int32_t dirfd, const char *path, uint32_t uid, uint32_t gid, int32_t flags);
-lightc/syscall.h: static inline lc_sysret lc_kernel_fork(void);
+lightc/syscall.h: lc_sysret lc_kernel_fork(void);
 lightc/syscall.h: static inline lc_sysret lc_kernel_futex_wait(int32_t *addr, int32_t expected);
 lightc/syscall.h: static inline lc_sysret lc_kernel_futex_wake(int32_t *addr, int32_t count);
 lightc/syscall.h: static inline lc_sysret lc_kernel_get_clock(int32_t clock_id, lc_timespec *ts);

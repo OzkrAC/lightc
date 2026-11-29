@@ -148,6 +148,10 @@ lc_kernel_chdir	chdir	x86_64 aarch64
 lc_kernel_clock_sleep	clock_nanosleep	x86_64 aarch64
 lc_kernel_clone	clone	x86_64 aarch64
 lc_kernel_clone	exit_group	x86_64 aarch64
+lc_kernel_clone	gettid	x86_64 aarch64
+lc_kernel_clone	madvise	x86_64 aarch64
+lc_kernel_clone	munmap	x86_64 aarch64
+lc_kernel_clone	write	x86_64 aarch64
 lc_kernel_close_file	close	x86_64 aarch64
 lc_kernel_create_event_fd	eventfd2	x86_64 aarch64
 lc_kernel_create_pipe	pipe2	x86_64 aarch64
@@ -163,6 +167,11 @@ lc_kernel_fchmodat	fchmodat	x86_64 aarch64
 lc_kernel_fchmodat	fchmodat2	x86_64 aarch64
 lc_kernel_fchownat	fchownat	x86_64 aarch64
 lc_kernel_fork	clone	x86_64 aarch64
+lc_kernel_fork	exit_group	x86_64 aarch64
+lc_kernel_fork	gettid	x86_64 aarch64
+lc_kernel_fork	madvise	x86_64 aarch64
+lc_kernel_fork	munmap	x86_64 aarch64
+lc_kernel_fork	write	x86_64 aarch64
 lc_kernel_futex_wait	futex	x86_64 aarch64
 lc_kernel_futex_wake	futex	x86_64 aarch64
 lc_kernel_get_clock	clock_gettime	x86_64 aarch64

@@ -23,6 +23,7 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
+#include "../src/kernel.h"   /* CLONE_VM, CLONE_VFORK */
 
 #ifndef LC_FAULTINJECT
 #error "test_fault.c tests the faultinject build: ./configure faultinject"
@@ -772,6 +773,190 @@ static void test_heap_thread_without_a_local(void) {
     lc_heap_free(again.value);
 }
 
+/* ===== The heap's fork hooks, when the clone or the child's calls fail =====
+ *
+ * lc_kernel_fork, and lc_kernel_clone without CLONE_VM, run the heap's fork
+ * hooks around their clone: the prepare hook takes the heap's three locks,
+ * the parent's releases them, and the child's gives the child's thread its
+ * new id (gettid) and unmaps the other threads' locals (munmap).
+ */
+
+#define FORK_FAULT_STACK (64 * 1024)
+#define FORK_FAULT_MS    10000
+
+static bool wait_flag_set(_Atomic(int32_t) *flag) {
+    int64_t start = lc_time_start_timer();
+    while (atomic_load_explicit(flag, memory_order_acquire) == 0) {
+        if (lc_time_elapsed_milliseconds(start) > FORK_FAULT_MS) return false;
+        lc_time_sleep_microseconds(100);
+    }
+    return true;
+}
+
+static int32_t wait_child_status(lc_sysret pid) {
+    int32_t status = -1;
+    if (pid > 0)
+        while (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == -LC_ERR_INTR) {}
+    return status;
+}
+
+typedef struct {
+    _Atomic(int32_t) done;
+    bool             allocated;
+} lock_check;
+
+/* Takes each of the heap's locks: its first allocation makes its local,
+ * under heap_local_table_lock; a class it has no page of takes a page under
+ * heap_global_lock; a large block takes large_cache_lock. */
+static int32_t take_each_heap_lock(void *arg) {
+    lock_check *c = arg;
+    lc_result_ptr a = lc_heap_allocate(64);
+    lc_result_ptr b = lc_heap_allocate(2200);
+    lc_result_ptr large = lc_heap_allocate(200000);
+    c->allocated = lc_ptr_is_ok(a) && lc_ptr_is_ok(b) && lc_ptr_is_ok(large);
+    lc_heap_free(a.value);
+    lc_heap_free(b.value);
+    lc_heap_free(large.value);
+    atomic_store_explicit(&c->done, 1, memory_order_release);
+    return 0;
+}
+
+/* A clone that a SYS_clone rule fails still runs the parent's hook, which
+ * releases the locks the prepare hook took: a new thread then takes each
+ * of them, and the next fork makes a child. A CLONE_VM clone runs no hook,
+ * and the rule fails it too. */
+static void test_failed_fork_and_clone_release_the_heap_locks(void) {
+    uint8_t *stack = lc_kernel_map_memory(NULL, FORK_FAULT_STACK, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(stack != MAP_FAILED);
+    int64_t id = arm(SYS_clone, 1, 3, LC_ERR_AGAIN);
+    TEST_REQUIRE(id >= 0);
+    TEST_ASSERT_EQ(lc_kernel_fork(), -LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(lc_kernel_clone(SIGCHLD, stack + FORK_FAULT_STACK, clone_child, NULL), -LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(lc_kernel_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, stack + FORK_FAULT_STACK,
+                                   clone_child, NULL), -LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(lc_fault_hits(id), 3u);
+    lc_fault_reset();
+    lc_kernel_unmap_memory(stack, FORK_FAULT_STACK);
+
+    lock_check c = { 0 };
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, take_each_heap_lock, &c));
+    bool done = wait_flag_set(&c.done);
+    TEST_ASSERT(done);
+    if (!done) return;   /* it spins on a lock left held: a join would wait for ever */
+    lc_thread_join(&t);
+    TEST_ASSERT(c.allocated);
+
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(lc_ptr_is_ok(lc_heap_allocate(2200)) ? 9 : 1);
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(exit_status(wait_child_status(pid)), 9);
+}
+
+typedef struct {
+    void *theirs;     /* a block of the child's main thread, which the thread frees */
+    void *slots;
+    bool  allocated;
+} fork_fault_probe;
+
+static int32_t fork_fault_prober(void *arg) {
+    fork_fault_probe *p = arg;
+    p->slots = lc_heap_tls_slots();
+    lc_heap_free(p->theirs);
+    lc_result_ptr r = lc_heap_allocate(64);
+    p->allocated = lc_ptr_is_ok(r);
+    lc_heap_free(r.value);
+    return 0;
+}
+
+/* When the child's gettid fails, as only a rule makes it, the hook keys the
+ * forking thread's local by an id no thread has: the child goes on
+ * allocating and freeing on it, and a thread it starts once gettid works
+ * has a local of its own, whose free of the main thread's block is a
+ * remote one, which the main thread's next allocation drains. */
+static void test_fork_child_when_gettid_fails(void) {
+    void **mine = lc_heap_tls_slots();
+    TEST_REQUIRE_NOT_NULL(mine);
+    int64_t id = arm(SYS_gettid, 1, 0, LC_ERR_PERM);
+    TEST_REQUIRE(id >= 0);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        int32_t status = lc_fault_hits(id) >= 1 ? 0 : 2;   /* the hook asked */
+        lc_fault_reset();
+        lc_result_ptr theirs = lc_heap_allocate(300);
+        if (lc_ptr_is_err(theirs)) lc_kernel_exit(3);
+        fork_fault_probe p = { .theirs = theirs.value };
+        lc_thread t;
+        if (lc_is_err(lc_thread_create(&t, fork_fault_prober, &p))) lc_kernel_exit(4);
+        lc_thread_join(&t);
+        if (p.slots == NULL || p.slots == (void *)mine || !p.allocated) status = 5;
+        lc_result_ptr again = lc_heap_allocate(300);
+        if (again.value != theirs.value) status = 6;
+        lc_heap_free(again.value);
+        lc_kernel_exit(status);
+    }
+    lc_fault_reset();
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(wait_child_status(pid), 0);
+}
+
+typedef struct {
+    void            *slots;
+    _Atomic(int32_t) ready;
+    _Atomic(int32_t) done;
+} fork_fault_other;
+
+static int32_t fork_fault_other_thread(void *arg) {
+    fork_fault_other *o = arg;
+    o->slots = lc_heap_tls_slots();
+    atomic_store_explicit(&o->ready, 1, memory_order_release);
+    (void)wait_flag_set(&o->done);
+    return 0;
+}
+
+typedef struct {
+    void   *slots;
+    int64_t rule;
+} fork_fault_spare;
+
+/* With every mmap failing, a thread can make its local only from a spare. */
+static int32_t take_a_spare_local(void *arg) {
+    fork_fault_spare *s = arg;
+    s->rule = arm(SYS_mmap, 1, 0, LC_ERR_NOMEM);
+    s->slots = lc_heap_tls_slots();
+    lc_fault_disarm(s->rule);
+    return 0;
+}
+
+/* When the child's munmap of another thread's local fails, the local is
+ * kept as a spare, which a thread of the child then takes, with no mmap. */
+static void test_fork_child_keeps_a_local_whose_munmap_failed(void) {
+    fork_fault_other o = { 0 };
+    lc_thread other;
+    TEST_REQUIRE_OK(lc_thread_create(&other, fork_fault_other_thread, &o));
+    TEST_REQUIRE(wait_flag_set(&o.ready));
+    int64_t id = arm(SYS_munmap, 1, 0, LC_ERR_NOMEM);
+    TEST_REQUIRE(id >= 0);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        int32_t status = lc_fault_hits(id) >= 1 ? 0 : 2;
+        lc_fault_reset();
+        fork_fault_spare s = { 0 };
+        lc_thread t;
+        if (lc_is_err(lc_thread_create(&t, take_a_spare_local, &s))) lc_kernel_exit(3);
+        lc_thread_join(&t);
+        if (s.slots == NULL) status = 4;
+        else if (s.slots != o.slots) status = 5;   /* the other thread's, kept */
+        lc_kernel_exit(status);
+    }
+    lc_fault_reset();
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(wait_child_status(pid), 0);
+    atomic_store_explicit(&o.done, 1, memory_order_release);
+    lc_thread_join(&other);
+}
+
 #if defined(__x86_64__)
 /* When arch_prctl fails at the exit, FS still points at the local, which
  * then stays mapped, out of the table and with no page; the next thread
@@ -844,6 +1029,11 @@ int main(int argc, char **argv, char **envp) {
 #if defined(__x86_64__)
     TEST_RUN(test_heap_exit_survives_failed_arch_prctl);
 #endif
+
+    /* The heap's fork hooks, when the clone or the child's calls fail */
+    TEST_RUN(test_failed_fork_and_clone_release_the_heap_locks);
+    TEST_RUN(test_fork_child_when_gettid_fails);
+    TEST_RUN(test_fork_child_keeps_a_local_whose_munmap_failed);
 
     return test_main();
 }

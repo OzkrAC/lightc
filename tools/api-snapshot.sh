@@ -1290,7 +1290,7 @@ BEGIN {
     for (i in list) not_call[list[i]] = 1
     # The functions written in assembly: what each makes, and whether it
     # calls one it is given. lc_syscallN make the call their caller names.
-    asm_sys["lc_kernel_clone"] = "clone exit_group"; asm_cb["lc_kernel_clone"] = 1
+    asm_sys["lc_clone_start"] = "clone exit_group";  asm_cb["lc_clone_start"] = 1
     asm_sys["lc_thread_start"] = "clone exit";       asm_cb["lc_thread_start"] = 1
     asm_sys["lc_coroutine_switch"] = ""
     asm_sys["_start"] = "exit_group";                asm_cb["_start"] = 1

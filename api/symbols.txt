@@ -48,6 +48,7 @@ T lc_atexit
 T lc_barrier_init
 T lc_barrier_wait
 T lc_call_once
+T lc_clone_start
 T lc_condvar_broadcast
 T lc_condvar_signal
 T lc_condvar_wait
@@ -105,6 +106,9 @@ T lc_hashmap_set
 T lc_heap_allocate
 T lc_heap_allocate_zeroed
 T lc_heap_bootstrap_main_tls
+T lc_heap_fork_child
+T lc_heap_fork_parent
+T lc_heap_fork_prepare
 T lc_heap_free
 T lc_heap_get_stats
 T lc_heap_reallocate
@@ -113,6 +117,7 @@ T lc_heap_thread_exit
 T lc_heap_tls_sentinel
 T lc_heap_tls_slots
 T lc_kernel_clone
+T lc_kernel_fork
 T lc_library_close
 T lc_library_find_symbol
 T lc_library_open

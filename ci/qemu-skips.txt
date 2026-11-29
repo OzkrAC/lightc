@@ -65,3 +65,14 @@ regress/v-lio-noserver-spin      2
 # by VmSize, which is then more than 64 MiB above the size of the
 # mappings /proc/self/maps lists. Its two tests of the mapping counts run.
 regress/HEAP-thread-exit-leak    3
+
+# qemu-user makes CLONE_VFORK a fork, whose child shares no memory and does
+# not hold its parent, so test_heap's three tests of a vfork skip.
+test_heap                        3
+
+# HEAP-fork-identity makes thread ids collide in new pid namespaces of
+# tests/sandbox.h, which qemu-user's clone refuses, and qemu-user refuses
+# CLONE_VM without CLONE_THREAD: five of its seven tests skip. The other
+# two, that lc_kernel_clone refuses CLONE_THREAD and CLONE_VM | CLONE_NEWPID
+# without CLONE_VFORK, make no clone and run.
+regress/HEAP-fork-identity       5

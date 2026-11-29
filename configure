@@ -143,8 +143,8 @@ case "$MODE" in
         ;;
     # Fault injection, for tests. LC_FAULTINJECT, in both the C and the
     # assembler flags, renames the assembly entry points that make system
-    # calls, and src/fault.c defines lc_syscall0 to lc_syscall6,
-    # lc_kernel_clone and the thread start as C functions that check the
+    # calls, and src/fault.c defines lc_syscall0 to lc_syscall6, the clone
+    # of lc_kernel_clone and the thread start as C functions that check the
     # rules lc_fault_arm armed before they call those. It also compiles the
     # chaos points that lc_chaos_seed turns on. Every other mode compiles
     # none of it: src/fault.c is then empty. As in ubsan: -O1 -g, not
@@ -499,10 +499,11 @@ build \$builddir/fault.o: cc src/fault.c
 build \$builddir/math_exact.o: cc src/math_exact.c
 build \$builddir/event.o: cc src/event.c
 build \$builddir/math_exp.o: cc src/math_exp.c
+build \$builddir/process.o: cc src/process.c
 
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o
 
 # --- Math objects ---
 

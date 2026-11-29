@@ -193,6 +193,11 @@ struct iovec {
 
 #define CLONE_SETTLS          0x00080000
 
+/* --- clone (<linux/sched.h>), for process.c: a child that runs while its
+ * parent waits, until it execs or exits --- */
+
+#define CLONE_VFORK           0x00004000
+
 /* --- arch_prctl (<asm/prctl.h>, x86_64 only), for heap.c --- */
 
 #if defined(__x86_64__)

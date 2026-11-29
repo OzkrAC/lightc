@@ -88,3 +88,5 @@ HEAP-thread-exit-leak   gating
 RT-signal-block-range   gating
 lio-4                   gating
 v-lio-noserver-spin     gating
+HEAP-fork-locks         gating
+HEAP-fork-identity      gating

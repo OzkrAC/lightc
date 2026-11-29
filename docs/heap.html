@@ -70,6 +70,20 @@ A free into an abandoned page clears the block's bit at once, under the heap's g
 
 A thread that ends itself with a raw `SYS_exit` skips this, and its local and pages stay until a thread that gets its id takes them over. A signal handler that allocates on a thread after that thread has given its heap state back starts a local that nothing gives back.
 
+### Fork {#fork}
+
+The child of `lc_kernel_fork`, or of `lc_kernel_clone` without `CLONE_VM`, has a copy of the heap and one thread, the one that made it. Around the clone, the heap's fork hooks keep that copy whole and give it to the child's thread alone:
+
+- **Before the clone**, the prepare hook takes the heap's three locks in their order, waiting for any thread that holds one, so that the copy has none held by a thread the child does not have.
+- **In the parent**, once the clone has made the child or failed, the parent hook releases them. It releases the global lock as every holder does, so a free that another thread parked while the fork held it is applied by the time the call returns.
+- **In the child**, before anything else, which for `lc_kernel_clone` is on the child's stack before its function, the child hook gives the forking thread's local, and every page it owns, the thread's id in the child. It orphans the pages of every other thread, as that thread's exit would: a page that still holds a block is abandoned, for an allocation of the child to adopt, and an empty one goes back to its segment. It finds them by looking at every page of the heap once, so it also finds a page that a thread had taken off its lists when the fork came. It unmaps every other thread's local, so that a thread of the child that gets the id of one, as it can in a new pid namespace or once the ids wrap round, starts a local of its own. Then it releases the locks, as the parent does.
+
+The blocks that other threads allocated stay valid in the child, which may go on using them and free them. A child of a process whose threads never allocated has nothing to change, and its hook makes no system call. The hooks are not async-signal-safe: a signal handler that forks while its thread is in a heap call waits for ever on the lock that call holds. A raw `lc_syscall5(SYS_clone, …)` runs none of them.
+
+`lc_kernel_clone` refuses `CLONE_THREAD` with `-EINVAL`: such a thread would run on the caller's local. A child with `CLONE_VM` shares the heap instead of copying it, and no hook runs. Without `CLONE_VFORK` it runs beside the caller, and gets the heap's TLS sentinel, so its first allocation makes a local of its own, keyed by its thread id; at its exit it keeps that local, as a thread that ends itself with `SYS_exit` does, for a later thread of its id. That id is the one `gettid` gives in the child's pid namespace, so the child must be in the caller's, where no live thread has it: in a new pid namespace the child's id is 1, or one that a live thread of the caller's namespace holds, and its first allocation would take over that thread's local. `lc_kernel_clone` therefore refuses `CLONE_VM` with `CLONE_NEWPID` and without `CLONE_VFORK` with `-EINVAL`, making no clone. A caller that has moved its children into another pid namespace with `unshare(CLONE_NEWPID)` or `setns` cannot be told apart without system calls of its own, and is not checked: it must not make a `CLONE_VM` child without `CLONE_VFORK`. With `CLONE_VFORK`, the caller waits until the child execs or exits, and the child runs on the caller's local: what it allocates is the caller's, and stays allocated unless it frees it. With `CLONE_VFORK` and without `CLONE_VM`, the caller holds the heap's locks until the child execs or exits: each other thread of the caller that needs one of them spins on it at full CPU until then, so that child must not wait for one.
+
+A program reaches the hooks through weak references, so one that never allocates links no `heap.o` for them, and then none runs: on aarch64 such a program links neither `heap.o` nor `thread.o`, while on x86_64 `_start` links `heap.o` into every program.
+
 ### Page states {#states}
 
 Each slab page in use is in one of four states, and a page in none of them is free in its segment, held by no size class. This release has two of the states, owned and abandoned. Full and reserve belong to the same model and are for a later release, which uses them to bound the allocation walk and the cost of reclaiming.
@@ -88,13 +102,14 @@ The transitions:
 - **owned to abandoned:** the owner exits while the page still holds a block. From then on a free into the page does not push onto it: it is applied under the global lock, as above.
 - **abandoned to owned:** an allocation that finds no free block in its own pages of the class adopts an abandoned page of the class with at least a quarter of its blocks free, before it takes a fresh one. A page with fewer is left: it would give the adopter a few blocks, then sit full in its list.
 - **abandoned to free:** the free of the page's last block is applied.
+- **owned to abandoned or free, in the child of a fork:** each page of a thread other than the one that forked, which the child does not have, as at that thread's exit ([Fork](#fork)).
 - **later:** owned to full, when the allocation walk finds the page full, and back to owned when a block is freed into it; owned to reserve, when a free empties a page other than the head of its class; reserve to owned, when an allocation reuses it; and reserve to free after the purge delay.
 
 The purge delay counts operations, not time: a reserve page goes back to its segment once `LC_HEAP_PURGE_OPS` allocations and frees of its owner, 4096 to start with, have passed without reusing it. Reading a clock on the free path would cost a system call.
 
-No step of these looks at more pages than it changes: an adoption takes the head of a list, and an exit costs its own pages and the frees waiting to be applied, however many pages are abandoned.
+No step of these looks at more pages than it changes: an adoption takes the head of a list, and an exit costs its own pages and the frees waiting to be applied, however many pages are abandoned. Only the child of a fork looks at every page, once.
 
-The heap has three locks: the global lock, for the segment list, fresh pages and the abandoned lists; the table lock, for the table of locals; and the large-block cache's lock. No heap call holds two of them at once, and code that must hold more than one takes them in that order: table, global, large cache.
+The heap has three locks: the global lock, for the segment list, fresh pages and the abandoned lists; the table lock, for the table of locals; and the large-block cache's lock. Only the fork hooks hold more than one: they hold all three, taken in that order: table, global, large cache. No other heap call holds two of them at once.
 
 ## Types {#types}
 

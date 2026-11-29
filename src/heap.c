@@ -190,6 +190,11 @@ typedef struct lc_free_node {
  *   ABANDONED -> FREE   when the free of its last block is applied, by the
  *                       thread that freed it, or by the thread that held the
  *                       lock then (below). heap_global_lock.
+ *   OWNED -> ABANDONED  in the child of a fork (lc_heap_fork_child), for each
+ *   or FREE             page of a thread other than the one that forked,
+ *                       which does not exist in the child: as at that
+ *                       thread's exit, with every lock held. The forking
+ *                       thread's own pages stay owned, by its new id.
  *
  * The full and reserve states add OWNED <-> FULL, OWNED -> RESERVE, and
  * RESERVE -> OWNED or FREE, and the exit is to treat full and reserve pages
@@ -228,11 +233,11 @@ typedef struct lc_free_node {
  *
  * Lock order: heap_local_table_lock, then heap_global_lock, then
  * large_cache_lock. A path that holds more than one takes them in that
- * order; none of the heap's paths holds two at once now, and a fork hook
- * that takes all three, so that the child of a fork finds none held, takes
- * them in that order. The abandoned lists are under heap_global_lock, which
- * an allocation takes anyway for a fresh page, so they add no lock, and
- * orphan_frees takes none.
+ * order. Only the fork hooks hold more than one: lc_heap_fork_prepare takes
+ * all three, in that order, so that the child of a fork finds none held by
+ * a thread it does not have, and no other path holds two at once. The
+ * abandoned lists are under heap_global_lock, which an allocation takes
+ * anyway for a fresh page, so they add no lock, and orphan_frees takes none.
  */
 enum {
     PAGE_FREE = 0,
@@ -1000,6 +1005,26 @@ static void remote_free(lc_heap_page *page, lc_heap_header *header) {
 }
 
 /*
+ * OWNED -> ABANDONED, or FREE when it is empty: `page`, whose owner is
+ * gone, swaps its remote list for the mark and frees what the list held, so
+ * that every later free of one of its blocks is an orphan free, then goes
+ * back to its segment if that left it empty, or onto an abandoned list.
+ * Caller holds heap_global_lock and has taken the page out of its owner's
+ * list, or has no list to take it out of. True when the page went back to
+ * its segment, which may then have been unmapped.
+ */
+static bool page_orphan(lc_heap_page *page) {
+    drain_list(page, atomic_exchange_explicit(&page->remote_free_list, PAGE_ABANDONED_MARK,
+                                              memory_order_acquire));
+    if (page->used_count == 0) {
+        page_reclaim(page, false);
+        return true;
+    }
+    page_abandon(page);
+    return false;
+}
+
+/*
  * Give back the heap state of the calling thread, which is exiting: the
  * thread entry of thread.c calls this after the thread's function returns,
  * as the thread's last heap call before SYS_exit. It drains the remote
@@ -1056,10 +1081,7 @@ void lc_heap_thread_exit(void) {
     }
     while (held != NULL) {
         lc_heap_page *next = held->next;
-        drain_list(held, atomic_exchange_explicit(&held->remote_free_list, PAGE_ABANDONED_MARK,
-                                                  memory_order_acquire));
-        if (held->used_count == 0) page_reclaim(held, false);
-        else page_abandon(held);
+        (void)page_orphan(held);   /* may unmap the segment: `next` is read */
         held = next;
     }
     heap_global_unlock();
@@ -1081,6 +1103,145 @@ void lc_heap_thread_exit(void) {
         spare_locals = local;
         lc_spinlock_release(&heap_local_table_lock);
     }
+}
+
+/* --- Fork --- */
+
+/*
+ * The fork hooks. src/process.c calls them around the clone of
+ * lc_kernel_fork, and of lc_kernel_clone without CLONE_VM, whose child has
+ * a copy of the parent's memory and one thread, the one that made the
+ * clone: lc_heap_fork_prepare just before the clone; lc_heap_fork_parent
+ * just after it in the parent, whether it made a child or failed; and
+ * lc_heap_fork_child in the child before anything else, which for
+ * lc_kernel_clone is on the child's stack, before its fn. process.c names
+ * them as weak references, so a program that never allocates links no
+ * heap.o for them, and then none runs.
+ *
+ * lc_heap_fork_prepare takes the three locks in their order, waiting for
+ * any thread that holds one to release it, so that the child's copy has
+ * none held by a thread it does not have, and the state under each is
+ * whole. lc_heap_fork_parent releases them, heap_global_lock through
+ * heap_global_unlock, so that a free that another thread parked on
+ * orphan_frees while the fork held that lock is applied by the time the
+ * hook returns. lc_heap_fork_child, in a process of one thread, gives the
+ * forking thread's local, and its pages, the thread's new id; orphans the
+ * pages of every other thread, as each one's exit would, so that their
+ * blocks stay valid and an allocation of the child can adopt them; unmaps
+ * the other locals, so that no thread of the child that gets the id of one
+ * takes it over; and then releases the locks it inherited held, as the
+ * parent does. A thread of the child that then gets the id the forking
+ * thread had in the parent starts a local of its own.
+ *
+ * None of this is async-signal-safe: a signal handler that forks while its
+ * thread is in a heap call waits for ever on the lock that call holds.
+ */
+
+/* The id of the forking thread's local in a child where gettid failed, as
+ * only a fault rule or a seccomp filter makes it: no thread id is below 1,
+ * so no thread's own free or table lookup matches it, and the local stays
+ * out of the table. */
+#define HEAP_TID_UNKNOWN (-1)
+
+void lc_heap_fork_prepare(void) {
+    lc_spinlock_acquire(&heap_local_table_lock);
+    lc_spinlock_acquire(&heap_global_lock);
+    lc_spinlock_acquire(&large_cache_lock);
+}
+
+void lc_heap_fork_parent(void) {
+    lc_spinlock_release(&large_cache_lock);
+    heap_global_unlock();
+    lc_spinlock_release(&heap_local_table_lock);
+}
+
+/*
+ * The child's pages. With `mine` set, each owned page whose owner is `old`,
+ * the forking thread's id in its local, gets `tid` instead; each other owned
+ * page belongs to a thread that the child does not have, and is orphaned
+ * (page_orphan). It walks the segments rather than the other locals' lists,
+ * so it also finds a page that a thread had taken off its list when the
+ * fork came: one that it was giving back, a fresh one it had not linked
+ * yet, or one that its exit had sorted before taking the lock. The forking
+ * thread was in no heap call, so each of its pages is on its lists. Abandoned
+ * and free pages stay as they are. Holds every lock, in a process of one
+ * thread, so the orders of the atomics do not matter.
+ */
+static void fork_child_pages(bool mine, int32_t old, int32_t tid) {
+    lc_heap_segment *next;
+    for (lc_heap_segment *seg = all_segments; seg != NULL; seg = next) {
+        next = seg->next;   /* read while seg is mapped */
+        for (uint32_t i = 0; i < seg->page_count; i++) {
+            lc_heap_page *page = &seg->pages[i];
+            if (page->state != PAGE_OWNED) continue;
+            if (mine && atomic_load_explicit(&page->owner_tid, memory_order_relaxed) == old) {
+                atomic_store_explicit(&page->owner_tid, tid, memory_order_relaxed);
+                continue;
+            }
+            bool last = seg->used_page_count == 1;
+            if (page_orphan(page) && last) break;   /* seg is all free, or unmapped */
+        }
+    }
+}
+
+/*
+ * The child's table: only `own`, the forking thread's local, stays, keyed
+ * by `tid` under that id's slot, or out of the table when tid is
+ * HEAP_TID_UNKNOWN. Each other local belongs to a thread the child does not
+ * have, whose pages fork_child_pages has orphaned: it is unmapped, or put on
+ * spare_locals, which get_local clears before it hands one out, when munmap
+ * fails. Holds every lock.
+ */
+static void fork_child_locals(lc_heap_local *own, int32_t tid) {
+    lc_heap_local *others = NULL;
+    for (uint32_t slot = 0; slot < HEAP_LOCAL_TABLE_SIZE; slot++) {
+        lc_heap_local *local = heap_local_table[slot];
+        heap_local_table[slot] = NULL;
+        while (local != NULL) {
+            lc_heap_local *next = local->next;
+            if (local != own) {
+                local->next = others;
+                others = local;
+            }
+            local = next;
+        }
+    }
+    if (own != NULL) {
+        own->tid = tid;
+        own->next = NULL;
+        if (tid > HEAP_NO_OWNER) heap_local_table[(uint32_t)tid % HEAP_LOCAL_TABLE_SIZE] = own;
+    }
+    while (others != NULL) {
+        lc_heap_local *next = others->next;
+        if (lc_kernel_unmap_memory(others, sizeof(lc_heap_local)) < 0) {
+            others->next = spare_locals;
+            spare_locals = others;
+        }
+        others = next;
+    }
+}
+
+void lc_heap_fork_child(void) {
+    /* The TLS register is the forking thread's: its local, or the sentinel
+     * when it has none, as when it never allocated or the clone set it.
+     * gettid is only for a local to re-key, so in a program whose threads
+     * never allocated, which has no page and no local, the hook makes no
+     * system call. */
+    lc_heap_local *own = tls_read();
+    int32_t tid = HEAP_TID_UNKNOWN;
+    if (own != NULL) {
+        tid = lc_kernel_get_thread_id();
+        if (tid <= HEAP_NO_OWNER) tid = HEAP_TID_UNKNOWN;
+        fork_child_pages(true, own->tid, tid);
+    } else {
+        fork_child_pages(false, HEAP_NO_OWNER, HEAP_NO_OWNER);
+    }
+    fork_child_locals(own, tid);
+
+    /* Held in the copy, as the parent held them at the clone. */
+    lc_spinlock_release(&large_cache_lock);
+    heap_global_unlock();   /* and applies the frees parked on orphan_frees */
+    lc_spinlock_release(&heap_local_table_lock);
 }
 
 /* --- Public API --- */

@@ -134,10 +134,27 @@ static inline int32_t lc_kernel_get_process_id(void) {
     return (int32_t)lc_syscall0(SYS_getpid);
 }
 
-/* Fork the current process. Returns 0 in child, child pid in parent. */
-static inline lc_sysret lc_kernel_fork(void) {
-    return lc_syscall5(SYS_clone, SIGCHLD, 0, 0, 0, 0);
-}
+/*
+ * Fork the current process. Returns 0 in child, child pid in parent.
+ *
+ * The child has a copy of the memory and one thread, the caller, and the
+ * heap works in it as before the fork, also when other threads were using
+ * it then: around the clone, lc_kernel_fork runs the heap's fork hooks,
+ * which take its locks, so that the child finds none held, and give the
+ * child's thread a heap state of its own, which no later thread of the
+ * child can share, even one that gets the id the caller had. The blocks
+ * other threads allocated stay valid in the child, which may free them.
+ * See docs/heap.html#fork.
+ *
+ * It takes the heap's locks, so it is not async-signal-safe: a signal
+ * handler that forks while its thread is in a heap call waits for ever.
+ * lc_syscall5(SYS_clone, SIGCHLD, 0, 0, 0, 0) stays the raw fork, which
+ * runs no hook: its child may call only the clone-safe functions of
+ * api/index.md. lc_kernel_fork is a function of the library, not inline
+ * as it was before 0.2.0, so a program built with an older header needs a
+ * rebuild.
+ */
+lc_sysret lc_kernel_fork(void);
 
 /*
  * Clone a new process with the given flags and stack.
@@ -153,7 +170,40 @@ static inline lc_sysret lc_kernel_fork(void) {
  * and pass stack_top = base + size (stacks grow downward).
  *
  * In the faultinject build, the SYS_clone rules of <lightc/fault.h> are
- * checked first, as for a clone made through lc_syscall5.
+ * checked before the clone is made, as for a clone made through
+ * lc_syscall5: after the heap's prepare hook, whose locks the parent's
+ * hook releases when a rule fails the clone.
+ *
+ * What the flags do to the heap:
+ *   - CLONE_THREAD gives -EINVAL, and no clone: a thread of the caller's
+ *     would run on its heap state, and its exit would end the whole
+ *     process. lc_thread_create makes a thread.
+ *   - Without CLONE_VM the child has a copy of the memory, and the heap's
+ *     fork hooks run as for lc_kernel_fork, the child's on the child's
+ *     stack before fn. Then, as lc_kernel_fork, it is not
+ *     async-signal-safe. With CLONE_VFORK too, the caller holds the heap's
+ *     locks until the child execs or exits: every other thread of the
+ *     caller that needs one spins on it, at full CPU, until then, so the
+ *     child must not wait for such a thread.
+ *   - With CLONE_VM and without CLONE_VFORK, the child shares the memory
+ *     and runs beside the caller: it gets CLONE_SETTLS with the heap's
+ *     sentinel, so its first allocation makes a heap state of its own,
+ *     keyed by its thread id in its pid namespace, which it keeps at its
+ *     exit, as a thread that ends itself with SYS_exit keeps it, for a
+ *     later thread of its id to take over. The child must be in the
+ *     caller's pid namespace, where no live thread has its id: in another,
+ *     its id can be one that a live thread of the caller's has, whose
+ *     heap state it would take over. So CLONE_NEWPID with it gives
+ *     -EINVAL, and no clone. A caller that has moved its children into
+ *     another pid namespace, with unshare(CLONE_NEWPID) or setns, is not
+ *     told apart, as that would take system calls of its own: such a
+ *     caller must not make a CLONE_VM child without CLONE_VFORK.
+ *   - With CLONE_VM and CLONE_VFORK, the caller waits until the child
+ *     execs or exits, and the child runs on the caller's heap state: what
+ *     it allocates is the caller's, and stays allocated unless it frees it.
+ * lc_kernel_clone has no TLS argument: with CLONE_SETTLS in flags, the
+ * child's TLS register is the heap's sentinel, or 0 in a program that
+ * links no heap.o, as on aarch64 one that never allocates does.
  */
 lc_sysret lc_kernel_clone(int64_t flags, void *stack_top,
                            int (*fn)(void *), void *arg);

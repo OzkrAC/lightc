@@ -19,11 +19,17 @@
 #     library's must stop at config.h's #error; and a -fPIC plugin compiled
 #     with the installed headers must load and run;
 #   - a call to a deprecated function, lc_socket_create, must warn, with the
-#     message that names its replacement, and still build.
+#     message that names its replacement, and still build;
 #   - the Cflags must give -fno-math-errno, and tests/test_math_builtins.c,
 #     which calls each math builtin that GCC may turn into a call to a
 #     standard name such as floorf, must link and pass at -O0 and -O2, with
-#     those Cflags and with -fmath-errno after them.
+#     those Cflags and with -fmath-errno after them;
+#   - a program that forks and clones but never allocates must link no
+#     heap.o for lc_kernel_fork and lc_kernel_clone, which reach the heap's
+#     fork hooks through weak references: the installed process.o must name
+#     each hook and the heap's TLS sentinel as a weak reference (nm type w),
+#     and on aarch64, where _start needs no heap.o, the program's link map
+#     must have neither heap.o nor thread.o. It must run and exit 0.
 #
 # Usage, from a configured tree (the built programs are run, so CC must
 # target this machine; it defaults to gcc):
@@ -312,5 +318,70 @@ for level in -O0 -O2; do
     done
 done
 echo "ok: each math builtin links and gives its result at -O0 and -O2, with and without -fno-math-errno"
+
+# --- A program that forks and clones but never allocates links no heap.o ---
+
+cat > "$work/forker.c" << 'EOF'
+#include <lightc/syscall.h>
+
+static int child(void *arg) {
+    (void)arg;
+    return 3;
+}
+
+static unsigned char stack[16384];
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv; (void)envp;
+    int32_t status = 0;
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(5);
+    if (pid < 0 || lc_kernel_wait_for_child((int32_t)pid, &status, 0) != pid || status != 5 << 8)
+        return 1;
+    pid = lc_kernel_clone(SIGCHLD, stack + sizeof stack, child, 0);
+    if (pid < 0 || lc_kernel_wait_for_child((int32_t)pid, &status, 0) != pid || status != 3 << 8)
+        return 2;
+    return 0;
+}
+EOF
+$CC $cflags "$work/forker.c" $libs -Wl,-Map,"$work/forker.map" -o "$work/forker" ||
+    fail "the program that forks and clones did not build"
+# The archive members of the link, one per line: the member, then what it
+# was linked for. ld breaks a line after a long member name.
+awk '/^Archive member included/ { on = 1; next }
+     on && /^$/ { if (n) exit; next }
+     on && /^[^ \t]/ { if (n) print line; line = $0; n++; next }
+     on { line = line " " $0 }
+     END { if (n) print line }' "$work/forker.map" | tr -s ' \t' ' ' > "$work/forker.members"
+# The line of member $1, not those of the members linked for it.
+member() {
+    grep "^[^ ]*liblightc\.a($1) " "$work/forker.members" || true
+}
+[ -n "$(member process.o)" ] || fail "the program that forks and clones links no process.o"
+# On x86_64 _start links heap.o into every program, so there the map
+# cannot show what process.o refers to: the check below of its symbols,
+# which runs on every arch, does.
+case "$($CC -dumpmachine)" in
+    aarch64*)
+        if [ -n "$(member heap.o)$(member thread.o)" ]; then
+            cat "$work/forker.members" >&2
+            fail "a program that forks and clones but never allocates links heap.o or thread.o"
+        fi
+        echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o"
+        ;;
+esac
+# process.o names the heap's fork hooks and its TLS sentinel as weak
+# references (nm type w), which pull in no heap.o; a strong one (U) would.
+nm_tool=${NM:-$($CC -print-prog-name=nm)}
+"$nm_tool" "$lib" > "$work/lib.nm" 2>/dev/null || fail "$nm_tool cannot read $lib"
+for hook in lc_heap_fork_prepare lc_heap_fork_parent lc_heap_fork_child lc_heap_tls_sentinel; do
+    type=$(awk -v hook="$hook" '/^process\.o:$/ { on = 1; next }
+                                /^[^ ].*:$/ { on = 0 }
+                                on && $NF == hook { print $(NF - 1) }' "$work/lib.nm")
+    [ "$type" = w ] || fail "process.o refers to $hook as '${type:-nothing}', not as a weak reference (w)"
+done
+echo "ok: process.o refers to the heap's fork hooks and TLS sentinel by weak references"
+"$work/forker" || fail "the program that forks and clones exited with status $?"
+echo "ok: the program that forks and clones runs"
 
 echo "PASS: pkg-config consumer"

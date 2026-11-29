@@ -4,9 +4,9 @@
  * <lightc/fault.h> says what they do. ./configure faultinject defines
  * LC_FAULTINJECT for the C sources and the assembly. With it, the assembly
  * names its entry points that make system calls lc_fault_raw_syscall0 to
- * lc_fault_raw_syscall6, lc_fault_raw_kernel_clone and
+ * lc_fault_raw_syscall6, lc_fault_raw_clone_start and
  * lc_fault_raw_thread_start, and this file defines lc_syscall0 to
- * lc_syscall6, lc_kernel_clone and lc_thread_start, under the names the
+ * lc_syscall6, lc_clone_start and lc_thread_start, under the names the
  * rest of lightc calls, as C functions that check the armed rules before
  * they call those. Every other build compiles nothing of this file, which
  * then only includes headers.
@@ -37,10 +37,15 @@ lc_sysret lc_fault_raw_syscall5(int64_t nr, int64_t a0, int64_t a1, int64_t a2, 
                                 int64_t a4);
 lc_sysret lc_fault_raw_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3,
                                 int64_t a4, int64_t a5);
-lc_sysret lc_fault_raw_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), void *arg);
+lc_sysret lc_fault_raw_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
+                                   void *tls, void (*child_hook)(void));
 int64_t lc_fault_raw_thread_start(uint64_t flags, uint8_t *stack_top,
                                   int32_t *parent_tid, int32_t *child_tid, void *tls,
                                   lc_thread_func func, void *arg);
+
+/* What process.c calls to clone, as process.c declares it. */
+lc_sysret lc_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
+                         void *tls, void (*child_hook)(void));
 
 /* What thread.c calls to start a thread, as thread.c declares it. */
 int64_t lc_thread_start(uint64_t flags, uint8_t *stack_top,
@@ -244,12 +249,16 @@ lc_sysret lc_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3
 
 /* clone.S and thread.S make their clone themselves, so the SYS_clone rules
  * are checked here. A child never returns into these: it runs fn or func
- * on the stack it was given, and exits from the assembly. */
+ * on the stack it was given, and exits from the assembly. lc_kernel_clone,
+ * in process.c, calls lc_clone_start between its fork hooks, so a clone
+ * that a rule fails still runs the parent's hook, which releases the
+ * locks the prepare hook took. */
 
-lc_sysret lc_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), void *arg) {
+lc_sysret lc_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
+                         void *tls, void (*child_hook)(void)) {
     lc_sysret fault = fault_check(SYS_clone);
     if (fault < 0) return fault;
-    return lc_fault_raw_kernel_clone(flags, stack_top, fn, arg);
+    return lc_fault_raw_clone_start(flags, stack_top, fn, arg, tls, child_hook);
 }
 
 int64_t lc_thread_start(uint64_t flags, uint8_t *stack_top,
