@@ -992,15 +992,27 @@ static void test_float_require_ends_only_its_test(void) {
  * test. LIGHTC_TEST_CASE_TIMEOUT, which test_init reads, would replace the
  * limits the demos set, so they drop it: a 0 there would let demo_hang run
  * for ever.
+ *
+ * The demos die on purpose, so they make their process not dumpable, which
+ * the tests' children inherit: a death then dumps no core, on any machine.
+ * On CI's runners the deaths dumped cores: each wait status had the core
+ * bit, the harness added " (core dumped)" to its line, which the checks
+ * here do not expect, and each core cost tens of milliseconds, hundreds
+ * under qemu-user. An RLIMIT_CORE of 0 would not stop them where
+ * kernel.core_pattern pipes cores to a program, as the kernel then
+ * ignores it.
  */
 
 #define AFTER_DEATH      "  reached the line after what ends the process\n"
 #define DEMO_HANG_MS     200     /* demo_hang's limit */
+#define PR_SET_DUMPABLE  4       /* <linux/prctl.h> */
 
 static void demo_init(void) {
     char *argv[] = { "test_harness", NULL };
     test_init(1, argv);
     _test_timeout_override_ms = -1;
+    if (lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        _test_print_text("  prctl(PR_SET_DUMPABLE, 0) failed\n");
 }
 
 /* A store to a page that allows no access: SIGSEGV, in every build, where a
