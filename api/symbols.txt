@@ -3,8 +3,10 @@ T ceil
 T ceilf
 T copysignf
 T cosf
+T erff
 T exp2f
 T expf
+T expm1f
 T fabsf
 T floor
 T floorf
@@ -62,12 +64,14 @@ T lc_directory_close
 T lc_directory_next
 T lc_directory_open
 T lc_env_get
+T lc_erff
 T lc_event_fd_create
 T lc_event_fd_read
 T lc_event_fd_write
 T lc_exit
 T lc_exp2f
 T lc_expf
+T lc_expm1f
 T lc_file_get_size
 T lc_file_read_all
 T lc_file_stat
@@ -137,6 +141,7 @@ T lc_list_push_back
 T lc_list_push_front
 T lc_list_remove
 T lc_log
+T lc_log1pf
 T lc_log2f
 T lc_log_begin
 T lc_log_commit
@@ -146,11 +151,15 @@ T lc_log_set_level
 T lc_log_set_output
 T lc_log_string
 T lc_logf
+R lc_math_exp_table
+R lc_math_log_inverse
+R lc_math_log_table
 T lc_mutex_lock
 T lc_mutex_try_lock
 T lc_mutex_unlock
 T lc_on_crash
 T lc_on_shutdown
+T lc_powf
 T lc_print_byte_hex
 T lc_print_char
 T lc_print_double
@@ -253,6 +262,7 @@ T lc_syscall3
 T lc_syscall4
 T lc_syscall5
 T lc_syscall6
+T lc_tanhf
 T lc_thread_create
 T lc_thread_create_with_stack
 T lc_thread_join
@@ -305,6 +315,7 @@ T lio_sleep
 T lio_stream_fd
 T lio_tcp_serve
 T lio_write
+T log1pf
 T log2f
 T logf
 T lrintf
@@ -315,6 +326,7 @@ T memmove
 T memset
 T nearbyint
 T nearbyintf
+T powf
 T rint
 T rintf
 T round
@@ -325,5 +337,6 @@ T sinf
 T sqrt
 T sqrtf
 T strlen
+T tanhf
 T trunc
 T truncf

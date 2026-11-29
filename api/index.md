@@ -115,8 +115,10 @@ Every public function of lightc, one row each. `sh tools/api-snapshot.sh` writes
 | `lc_double_isnan` | `lightc/math.h` | `[[gnu::const]] static inline bool lc_double_isnan(double x);` | Whether `x` is a NaN: lc_isnan for a double. | — | module | none | yes |
 | `lc_double_signbit` | `lightc/math.h` | `[[gnu::const]] static inline bool lc_double_signbit(double x);` | Whether the sign bit of `x` is set: lc_signbit for a double. | — | module | none | yes |
 | `lc_double_to_bits` | `lightc/math.h` | `[[gnu::const]] static inline uint64_t lc_double_to_bits(double x);` | The bits of `x`: the sign in bit 63, the exponent in bits 62 to 52 and the fraction in bits 51 to 0. | — | module | none | yes |
+| `lc_erff` | `lightc/math.h` | `[[gnu::const]] float lc_erff(float x);` | The error function of `x`, 2/sqrt(pi) times the integral of e^(-t^2) from 0 to `x`, correctly rounded. | — | module | none | yes |
 | `lc_exp2f` | `lightc/math.h` | `[[gnu::const]] float lc_exp2f(float x);` | 2 to the power `x`, correctly rounded. | — | module | none | yes |
 | `lc_expf` | `lightc/math.h` | `[[gnu::const]] float lc_expf(float x);` | e to the power `x`, correctly rounded. | — | module | none | yes |
+| `lc_expm1f` | `lightc/math.h` | `[[gnu::const]] float lc_expm1f(float x);` | e to the power `x`, less 1, correctly rounded, also where that is near 0. | — | module | none | yes |
 | `lc_fabsf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_fabsf(float x);` | `x` with its sign bit clear: a NaN keeps its other bits, a signalling one too. | — | module | none | yes |
 | `lc_float_from_bits` | `lightc/math.h` | `[[gnu::const]] static inline float lc_float_from_bits(uint32_t bits);` | The float whose bits are `bits`, laid out as lc_float_to_bits gives them. | — | module | none | yes |
 | `lc_float_isfinite` | `lightc/math.h` | `[[gnu::const]] static inline bool lc_float_isfinite(float x);` | Whether `x` is neither a NaN nor an infinity: lc_isfinite for a float. | — | module | none | yes |
@@ -134,11 +136,13 @@ Every public function of lightc, one row each. `sh tools/api-snapshot.sh` writes
 | `lc_fminf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_fminf(float x, float y);` | The smaller of `x` and `y`: the number when one is a NaN, -0 for -0 and +0 in either order, and a quiet NaN when both are NaNs or either is a signalling NaN. | — | module | none | yes |
 | `lc_frexpf` | `lightc/math.h` | `static inline float lc_frexpf(float x, int *exponent);` | `x` split into a fraction and a power of 2: the result has the sign of `x` and a magnitude in [0.5, 1), and `x` is the result times 2 to the power stored in *exponent. | — | module | none | yes |
 | `lc_ldexpf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_ldexpf(float x, int n);` | `x` times 2 to the power `n`, rounded once: exact unless the result is subnormal, and an infinity or ±0, of the sign of `x`, when it is too large or too small for a float. | — | module | none | yes |
+| `lc_log1pf` | `lightc/math.h` | `[[gnu::const]] float lc_log1pf(float x);` | The natural logarithm of 1 + `x`, correctly rounded, also where 1 + `x` is not a float. | — | module | none | yes |
 | `lc_log2f` | `lightc/math.h` | `[[gnu::const]] float lc_log2f(float x);` | The base-2 logarithm of `x`, correctly rounded. | — | module | none | yes |
 | `lc_logf` | `lightc/math.h` | `[[gnu::const]] float lc_logf(float x);` | The natural logarithm of `x`, correctly rounded. | — | module | none | yes |
 | `lc_lrintf` | `lightc/math.h` | `[[gnu::const]] static inline long lc_lrintf(float x);` | The long nearest `x`, ties to even, saturated: 0 for a NaN, LONG_MAX for 2^63, +infinity and every float between, and LONG_MIN for -infinity and every float below -2^63; -2^63 itself is LONG_MIN, exactly. | — | module | none | yes |
 | `lc_nearbyint` | `lightc/math.h` | `[[gnu::const]] static inline double lc_nearbyint(double x);` | The integer nearest `x`, ties to even: lc_rint. | — | module | none | yes |
 | `lc_nearbyintf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_nearbyintf(float x);` | The integer nearest `x`, as a float, ties to even: lc_rintf. | — | module | none | yes |
+| `lc_powf` | `lightc/math.h` | `[[gnu::const]] float lc_powf(float x, float y);` | `x` to the power `y`, within 1 ulp, with C23 Annex F's special values. | — | module | none | yes |
 | `lc_rint` | `lightc/math.h` | `[[gnu::const]] static inline double lc_rint(double x);` | The integer nearest `x`, ties to even: lc_rintf for a double. | — | module | none | yes |
 | `lc_rintf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_rintf(float x);` | The integer nearest `x`, as a float, ties to even: 2 for 2.5 and for 1.5, with the sign of `x`. | — | module | none | yes |
 | `lc_round` | `lightc/math.h` | `[[gnu::const]] static inline double lc_round(double x);` | The integer nearest `x`, ties away from zero: lc_roundf for a double. | — | module | none | yes |
@@ -148,6 +152,7 @@ Every public function of lightc, one row each. `sh tools/api-snapshot.sh` writes
 | `lc_sinf` | `lightc/math.h` | `[[gnu::const]] float lc_sinf(float x);` | The sine of `x`, correctly rounded. | — | module | none | yes |
 | `lc_sqrt` | `lightc/math.h` | `[[gnu::const]] static inline double lc_sqrt(double x);` | The square root of `x`, correctly rounded: lc_sqrtf for a double. | — | module | none | yes |
 | `lc_sqrtf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_sqrtf(float x);` | The square root of `x`, correctly rounded: -0 for -0, and a NaN for any x below 0. | — | module | none | yes |
+| `lc_tanhf` | `lightc/math.h` | `[[gnu::const]] float lc_tanhf(float x);` | The hyperbolic tangent of `x`, correctly rounded. | — | module | none | yes |
 | `lc_trunc` | `lightc/math.h` | `[[gnu::const]] static inline double lc_trunc(double x);` | `x` rounded toward zero to an integer: lc_truncf for a double. | — | module | none | yes |
 | `lc_truncf` | `lightc/math.h` | `[[gnu::const]] static inline float lc_truncf(float x);` | `x` rounded toward zero to an integer, as a float, with the sign of `x`: -0 for -0.5. | — | module | none | yes |
 | `lc_allocate_pages` | `lightc/memory.h` | `[[nodiscard]] lc_result_ptr lc_allocate_pages(size_t count);` | Allocate `count` pages. | `.error` | module | mmap | yes |

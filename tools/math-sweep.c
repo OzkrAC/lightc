@@ -12,7 +12,8 @@
  * one of a list of special values and one drawn from the float. fmaf, and
  * every double function, are checked on random samples, drawn from kinds
  * of input that reach their hard cases, the same samples whatever the
- * threads.
+ * threads. So is powf, of the kind F_FFR, on random pairs drawn to reach
+ * its hard regions.
  *
  * ninja math-sweep builds it, as build/math-sweep, from this file twice
  * and the library's math objects, which tools/math-objects.sh renames:
@@ -50,6 +51,12 @@
  * results against the oracle's sincosf, by its rule and bound, and both
  * against the bits of lightc's sinf and cosf (PAIRS below), which it must
  * give.
+ * For F_FFR, a pair where both forms are beyond the bound of the oracle
+ * still passes when they give the correctly rounded result by the
+ * reference, the host's long double function (EXTRAS below), which then
+ * stands for the oracle: glibc's powf gives the largest float for some
+ * pairs whose exact power rounds to infinity. The line counts such pairs
+ * "by the reference".
  *
  * Each line reports, for a function, the inputs checked, the mismatches of
  * each form, how many lightc's rule decided, the largest ulp distance, a
@@ -65,9 +72,12 @@
  *                    [NAME...]
  *       Sweep each NAME, or every function. THREADS defaults to the online
  *       CPUs. Random samples are 2^32 of fmaf and 2^30 of each double
- *       function, or 2^LOG2 of each with -n, drawn from SEED (default 1).
+ *       function, or 2^LOG2 of each with -n, drawn from SEED (default 1),
+ *       and as many of powf's pairs as of fmaf's triples.
  *       -e takes 2^LOG2 first arguments, spread over all the floats,
- *       instead of every one (default 32), for a quick run. For a function
+ *       instead of every one (default 32), for a quick run; for F_FFR, it
+ *       takes 2^LOG2 such first arguments, each with a second drawn from
+ *       its index, in place of the random pairs. For a function
  *       with a reference (EXTRAS below), -r also counts the results of
  *       each form, and the oracle's, that are not the correctly rounded
  *       one, and -h prints the COUNT inputs, up to 64, whose exact results
@@ -92,6 +102,8 @@
  *       tests/data/math_trig_cases.h is that of tests/test_math_trig.c,
  *       for sinf and cosf; -c prints no case of sincosf, which that suite
  *       checks on theirs.
+ *       tests/data/math_hyp_cases.h, for tests/test_math_hyp.c, holds
+ *       powf's pairs, of F_FFR, as CASE_F_FF lines.
  *
  * A new function, of a kind below, takes a line in SWEEP_FUNCTIONS: its
  * standard name, which must be both libm's and the one lightc defines, its
@@ -111,6 +123,7 @@
  *   F_FI  float (float, int)       F_FF   float (float, float)
  *   D_DD  double (double, double)  F_FFF  float (float, float, float)
  *   D_DDD double (double, double, double)
+ *   F_FFR float (float, float), on random pairs: powf
  *   V_FPP void (float, float *, float *): two results of one float, as
  *         sincosf gives sin x and cos x; PAIRS below names the two
  *         functions of the table whose bits they must be.
@@ -148,7 +161,12 @@
     X(F_F,   log2f,      1, NAN_QUIET)      \
     X(F_F,   sinf,       1, NAN_QUIET)      \
     X(F_F,   cosf,       1, NAN_QUIET)      \
-    X(V_FPP, sincosf,    1, NAN_QUIET)
+    X(V_FPP, sincosf,    1, NAN_QUIET)      \
+    X(F_F,   tanhf,      2, NAN_QUIET)      \
+    X(F_F,   erff,       2, NAN_QUIET)      \
+    X(F_F,   log1pf,     2, NAN_QUIET)      \
+    X(F_F,   expm1f,     2, NAN_QUIET)      \
+    X(F_FFR, powf,       2, NAN_QUIET)
 
 #if defined(MATH_SWEEP_LC)
 
@@ -166,6 +184,7 @@
 #define WRAP_F_FFF(name) float sweep_lc_##name(float x, float y, float z) { return lc_##name(x, y, z); }
 #define WRAP_D_DDD(name) double sweep_lc_##name(double x, double y, double z) { return lc_##name(x, y, z); }
 #define WRAP_V_FPP(name) void sweep_lc_##name(float x, float *a, float *b) { lc_##name(x, a, b); }
+#define WRAP_F_FFR(name) WRAP_F_FF(name)
 
 #define WRAP(kind, name, ulps, rule) WRAP_##kind(name)
 SWEEP_FUNCTIONS(WRAP)
@@ -205,17 +224,19 @@ SWEEP_FUNCTIONS(WRAP)
                             void sweep_lc_##name(float, float *, float *);
 /* glibc's sincosf, which <math.h> declares only under _GNU_SOURCE. */
 void sincosf(float, float *, float *);
+#define DECLARE_F_FFR(name) DECLARE_F_FF(name)
 #define DECLARE(kind, name, ulps, rule) DECLARE_##kind(name)
 SWEEP_FUNCTIONS(DECLARE)
 
-enum { F_F, D_D, L_F, F_FE, F_FI, F_FF, D_DD, F_FFF, D_DDD };
-enum { V_FPP = D_DDD + 1 };
+enum { F_F, D_D, L_F, F_FE, F_FI, F_FF, D_DD, F_FFF, D_DDD, F_FFR };
+enum { V_FPP = F_FFR + 1 };
 enum { NAN_QUIET, NAN_BITS, MIN, MAX, SATURATE };
 
 static const char *const kind_names[] = {
     "float(float)", "double(double)", "long(float)", "float(float, int *)",
     "float(float, int)", "float(float, float)", "double(double, double)",
     "float(float, float, float)", "double(double, double, double)",
+    "float(float, float), sampled",
     "void(float, float *, float *)",
 };
 static const char *const rule_names[] = { "NAN_QUIET", "NAN_BITS", "MIN", "MAX", "SATURATE" };
@@ -293,6 +314,7 @@ typedef struct {
     uint64_t inputs;
     uint64_t mismatches[2];
     uint64_t by_rule;       /* inputs where lightc's rule stood for the oracle */
+    uint64_t by_reference;  /* F_FFR: where the reference showed the oracle wrong */
     uint64_t max_ulps;
     uint64_t hash;
     int      kept;
@@ -699,6 +721,138 @@ static void double_triple_sample(uint64_t *s, uint64_t i, uint64_t in[3]) {
     }
 }
 
+/* --- powf's pairs: F_FFR --- */
+
+/*
+ * A pair for powf, of kind i % 8:
+ *   0  any bits;
+ *   1  x positive, of any exponent, and y such that y log2 x, the log2 of
+ *      the result, is drawn from -152 to 130: every result from 0 through
+ *      the subnormals to infinity, as y rounded to a float leaves it;
+ *   2  x within 2^-7 of 1, down to its neighbours, and y as in 1, which is
+ *      then large;
+ *   3  x below 0 and y an integer near the y of 1, odd or even;
+ *   4  as 1, with the log2 within 2^-10 of where the result overflows,
+ *      becomes subnormal, or rounds to 2^-149 or to 0: 128, -126, -149 and
+ *      -150;
+ *   5  y an integer from -32 to 32 but 0, and x of either sign with 1 to 12
+ *      significant bits: results that are exact, or halfway between two
+ *      floats;
+ *   6  x and y from a list of special values, or one of them any bits;
+ *   7  y a common power, from a list, and x any bits.
+ */
+static const uint32_t pow_specials[] = {
+    0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x00800000u, 0x3e800000u, 0x3f000000u,
+    0xbf000000u, 0x3f800000u, 0xbf800000u, 0x3f800001u, 0x3f7fffffu, 0xbf800001u, 0x3fc00000u,
+    0xbfc00000u, 0x40000000u, 0xc0000000u, 0x40400000u, 0xc0400000u, 0x4b000001u, 0xcb000001u,
+    0x4b800000u, 0x4b800001u, 0xcb800001u, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u,
+    0x7fc00000u, 0xffc00000u, 0x7fa00000u,
+};
+#define POW_SPECIALS (sizeof pow_specials / sizeof pow_specials[0])
+
+static const float pow_common[] = {
+    2.0f, 3.0f, 4.0f, 0.5f, -0.5f, -1.0f, -2.0f, 1.0f / 3, 1.5f, 0.25f, 10.0f, -0.75f,
+};
+#define POW_COMMON (sizeof pow_common / sizeof pow_common[0])
+
+/* A positive finite float, neither 0 nor 1, of any exponent. */
+static uint32_t pow_base(uint64_t *s) {
+    uint32_t u;
+    do u = (uint32_t)next_random(s) & 0x7fffffffu; while (u >= 0x7f800000u || u == 0x3f800000u || u == 0);
+    return u;
+}
+
+/* log2 x, by lightc's log2f, correctly rounded: unlike the host's log2,
+ * it gives the same bits on every arch, and so do the pairs. */
+static double pow_log2(float x) {
+    return (double)lightc_log2f(x);
+}
+
+/* The float y near t / log2 x, so that x^y is about 2^t. */
+static float pow_exponent(float x, double t) {
+    return (float)(t / pow_log2(x));
+}
+
+static void pow_pair_sample(uint64_t *s, uint64_t i, uint32_t *x, uint32_t *y) {
+    double t = -152 + (double)(next_random(s) % (UINT64_C(282) << 20)) * 0x1p-20;
+    switch (i % 8) {
+    case 0:
+        *x = (uint32_t)next_random(s);
+        *y = (uint32_t)next_random(s);
+        return;
+    case 1:
+        *x = pow_base(s);
+        *y = fbits(pow_exponent(ffrom(*x), t));
+        return;
+    case 2: {
+        int bits = 1 + (int)(next_random(s) % 16);
+        float d = (float)(1 + (next_random(s) >> (64 - bits)));
+        float v = next_random(s) & 1 ? 1.0f + d * 0x1p-23f : 1.0f - d * 0x1p-24f;
+        *x = fbits(v);
+        *y = fbits(pow_exponent(v, t));
+        return;
+    }
+    case 3: {
+        uint32_t u = pow_base(s);
+        double n = nearbyint(t / pow_log2(ffrom(u))) + (double)(next_random(s) & 1);
+        *x = u | 0x80000000u;
+        *y = fbits((float)n);
+        return;
+    }
+    case 4: {
+        static const double edges[] = { 128, -126, -149, -150 };
+        double edge = edges[next_random(s) % 4] + ((double)(next_random(s) % 2049) - 1024) * 0x1p-20;
+        *x = pow_base(s);
+        *y = fbits(pow_exponent(ffrom(*x), edge));
+        return;
+    }
+    case 5: {
+        int n = (int)(next_random(s) % 64) - 32;
+        if (n >= 0) n++;
+        int b = 1 + (int)(next_random(s) % 12);
+        uint64_t m = random_odd(s, b);
+        int range = 120 / (n < 0 ? -n : n);
+        int e = (int)(next_random(s) % (uint64_t)(2 * range + 1)) - range - (b - 1);
+        float v = ldexpf((float)m, e);
+        *x = fbits(v) | (uint32_t)(next_random(s) & 1) << 31;
+        *y = fbits((float)n);
+        return;
+    }
+    case 6:
+        *x = pow_specials[next_random(s) % POW_SPECIALS];
+        *y = pow_specials[next_random(s) % POW_SPECIALS];
+        switch (next_random(s) % 4) {
+        case 0: *x = (uint32_t)next_random(s); break;
+        case 1: *y = (uint32_t)next_random(s); break;
+        default: break;
+        }
+        return;
+    default:
+        *x = (uint32_t)next_random(s);
+        *y = fbits(pow_common[next_random(s) % POW_COMMON]);
+        return;
+    }
+}
+
+/*
+ * The second argument that -e pairs with first argument number i, by
+ * integer operations alone, as tests/test_math_hyp.c computes it: of kind
+ * h % 4, an integer from -16 to 16; a float from 2^-6 up to 32, of either
+ * sign; a half-integer from -15.5 to 15.5; or any bits.
+ */
+static uint32_t spread_second(uint32_t i) {
+    uint32_t h = i * 0x85ebca6bu;
+    h ^= h >> 15;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 13;
+    switch (h & 3) {
+    case 0:  return fbits((float)((int32_t)((h >> 2) % 33) - 16));
+    case 1:  return ((h & 4) << 29) | ((121 + (h >> 3) % 11) << 23) | (h >> 9);
+    case 2:  return fbits((float)((int32_t)((h >> 2) % 32) - 16) + 0.5f);
+    default: return h * 0x9e3779b1u;
+    }
+}
+
 /* --- Per function: a reference and inputs of its own --- */
 
 /*
@@ -810,11 +964,112 @@ static const uint32_t cosf_inputs[] = {
     0x39800000u, 0xb9800000u, 0x424790ceu, 0xc24790ceu, 0x3a544395u, 0xba544395u,
 };
 
+/* tanhf: below 2^-12, where it is x, and 2^-12; where 2|x| reaches
+ * ln2/128 and the reduction starts to use the table; the last float below
+ * 1 and the first 1, at 9.01091; 10, from where it is 1; and the hardest to
+ * round. */
+static const uint32_t tanhf_inputs[] = {
+    0x397fffffu, 0x39800000u, 0x3b317217u, 0x3b317218u, 0x41102cb3u, 0x41102cb4u, 0x411fffffu,
+    0x41200000u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0x3ac37de2u, 0xbac37de2u, 0x3eee0566u, 0xbeee0566u, 0x3cd41b91u, 0xbcd41b91u,
+    0x40acb4d0u, 0xc0acb4d0u, 0x40c5e8cau, 0xc0c5e8cau, 0x3d7c3055u, 0xbd7c3055u,
+    0x3c96ae2eu, 0xbc96ae2eu, 0x40a6ef82u, 0xc0a6ef82u, 0x3f20b67fu, 0xbf20b67fu,
+    0x3ff8bc7eu, 0xbff8bc7eu, 0x4013cd84u, 0xc013cd84u, 0x3bc8b605u, 0xbbc8b605u,
+};
+
+/* erff: the subnormals' last and the normals' first, where the result is
+ * rounded to odd below; 1/8, where the odd polynomial gives way to the
+ * intervals, and the edges of some intervals; the last float below 1 and
+ * the first 1, at 3.91921; 3.9375, from where it is 1; and the hardest to
+ * round. */
+static const uint32_t erff_inputs[] = {
+    0x007fffffu, 0x00800000u, 0x3dffffffu, 0x3e000000u, 0x3e7fffffu, 0x3e800000u, 0x3f7fffffu,
+    0x3f800000u, 0x3fbfffffu, 0x3fc00000u, 0x407ad444u, 0x407ad445u, 0x407bffffu, 0x407c0000u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0x3940ead6u, 0xb940ead6u, 0x39c0057du, 0xb9c0057du, 0x358e9d2du, 0xb58e9d2du,
+    0x36aea466u, 0xb6aea466u, 0x00aa320cu, 0x80aa320cu, 0x3b25a39du, 0xbb25a39du,
+    0x3f043a75u, 0xbf043a75u, 0x37ee85c4u, 0xb7ee85c4u, 0x3425c046u, 0xb425c046u,
+    0x3aa60e18u, 0xbaa60e18u, 0x3c7c9e9fu, 0xbc7c9e9fu, 0x35023216u, 0xb5023216u,
+};
+
+/* log1pf: -1, where it is -infinity, and above it; below 2^-25, where it is
+ * x, and 2^-25; the edges of the interval of 1 + x that holds 1, at -2^-8
+ * and 2^-7; where 1 + x reaches 0.70703125 and its power of 2 changes;
+ * 0.70703125 * 2^30, from where c - 1 is not exact; the largest float; and
+ * the hardest to round. */
+static const uint32_t log1pf_inputs[] = {
+    0xbf7fffffu, 0xbf7ffffeu, 0x32ffffffu, 0x33000000u, 0xb2ffffffu, 0xb3000000u, 0xbb800000u,
+    0xbb7fffffu, 0x3c000000u, 0x3bffffffu, 0xbe960000u, 0xbe95ffffu, 0x4e350000u, 0x4e34ffffu,
+    0x7f7fffffu,
+    /* the hardest to round, nearest first, by "-h 24", but for the two
+     * that log1pl does not decide, 0x35400003 and 0xb53ffffd */
+    0x65d890d3u, 0x3efd81adu, 0x3710001bu, 0xb70fffe5u, 0x55185f82u, 0x41078febu,
+    0x66a8c860u, 0xbb0ec8c4u, 0x6f31a8ecu, 0x3770004bu, 0xb76fffb5u, 0x4665a5a6u,
+    0x5ee8984eu, 0x79e7ec37u, 0x3ebe9143u, 0x3ddbfec3u, 0x464d572bu, 0x36dedaceu,
+    0x66abbd63u, 0x5d800341u, 0x62b467bau, 0x5f64c24au,
+};
+
+/* expm1f: below 2^-25, where it is x, and 2^-25; where the reduction starts
+ * to use the table, at ±ln2/128; the last float above -1 and the first -1,
+ * at -17.3287; -18, from where it is -1; the last finite result and the
+ * first infinite one, at 88.7228, and 89; 36.7314, from where h - 1 is not
+ * exact; and the hardest to round. */
+static const uint32_t expm1f_inputs[] = {
+    0x32ffffffu, 0x33000000u, 0xb2ffffffu, 0xb3000000u, 0x3bb17217u, 0x3bb17218u, 0xbbb17217u,
+    0xbbb17218u, 0xc18aa122u, 0xc18aa123u, 0xc18fffffu, 0xc1900000u, 0x42b17217u, 0x42b17218u,
+    0x42b1ffffu, 0x42b20000u, 0x4212ecf0u, 0x4212ecf1u,
+    /* the hardest to round, nearest first, by "-h 24" */
+    0x3dc252ddu, 0x3a254e7au, 0x34ca62c1u, 0xb675cbfcu, 0x33b504f3u, 0xbb7b3b6cu,
+    0x36322b1bu, 0xb3800000u, 0x40315b33u, 0x4001b249u, 0x37b61385u, 0x4288942bu,
+    0x3b643f1bu, 0x350f1bbcu, 0x3b234e53u, 0x35c542deu, 0xc169ee19u, 0x3fe67199u,
+    0x3cbc3c2au, 0x34000000u, 0x3b2401fdu, 0xbdb4065du, 0xbcde0d30u, 0x3e35bec5u,
+};
+
+/*
+ * powf: pairs at its thresholds, the largest float and infinity, 2^-126,
+ * 2^-149 and 0, through 2 and through 1 + 2^-23 with large powers; powers
+ * of 2 to the extremes; x near 1 with large y of both signs; negative x
+ * with odd and even integers, and with 1/3; subnormal x; and results
+ * halfway between two floats, exactly: (1 + 2^-12)^2, 4097^2, 257^3, and
+ * 66049^1.5, which is 257^3 too, and more of those below.
+ */
+static const uint32_t powf_pairs[][2] = {
+    { 0x40000000u, 0x43000000u }, { 0x40000000u, 0x42ffffffu }, { 0x40000000u, 0xc2fc0000u },
+    { 0x40000000u, 0xc2fc0001u }, { 0x40000000u, 0xc3150000u }, { 0x40000000u, 0xc3160000u },
+    { 0x40000000u, 0xc3158000u }, { 0x40000000u, 0xc3154000u }, { 0x3f800001u, 0x4cb17218u },
+    { 0x3f800001u, 0x4cb17217u }, { 0x3f800001u, 0xcd8a7fffu }, { 0x3f7fffffu, 0x4e317218u },
+    { 0x3f7fffffu, 0xce317218u }, { 0x7f7fffffu, 0x3f800000u }, { 0x7f7fffffu, 0x3f000000u },
+    { 0x7f7fffffu, 0xbf800000u }, { 0x00000001u, 0x3f000000u }, { 0x00000001u, 0xbf800000u },
+    { 0x00000001u, 0xbe800000u }, { 0x00400000u, 0x3f800000u }, { 0x00800000u, 0xbf800000u },
+    { 0xc0000000u, 0x40400000u }, { 0xc0000000u, 0x40000000u }, { 0xbf000000u, 0xc0400000u },
+    { 0xc0400000u, 0x41700000u }, { 0xbf800000u, 0x4b800000u }, { 0xbf800000u, 0x4b7fffffu },
+    { 0xc1000000u, 0x3eaaaaabu }, { 0xc0000000u, 0xc3150000u }, { 0xc0000000u, 0x43000000u },
+    { 0xc0000000u, 0x42fe0000u }, { 0x3f800800u, 0x40000000u }, { 0x45800800u, 0x40000000u },
+    { 0x43808000u, 0x40400000u }, { 0x47810080u, 0x3fc00000u }, { 0x3f3504f3u, 0x43000000u },
+    { 0x41200000u, 0x42180000u }, { 0x41200000u, 0xc2340000u }, { 0x461c4000u, 0xbfa00000u },
+    /* from the random pairs: exact powers halfway between two floats, of
+     * y = 1.5, and 29^5 of y = 1.25; and a power above where it rounds to
+     * infinity by 3.3e-12 of itself, which glibc rounds to the largest
+     * float */
+    { 0x4fc1cc80u, 0x3fc00000u }, { 0x16bf5880u, 0x3fc00000u }, { 0x156a7900u, 0x3fc00000u },
+    { 0x3c93b480u, 0x3fc00000u }, { 0x4493b480u, 0x3fc00000u }, { 0x492cad10u, 0x3fa00000u },
+    { 0x413a464fu, 0x42109487u },
+};
+
 typedef struct {
     const char     *name;
     long double   (*reference)(long double);
     const uint32_t *inputs;
     size_t          input_count;
+    /* for F_FFR: the host's long double function of two arguments, and
+     * pairs of its own */
+    long double   (*reference2)(long double, long double);
+    const uint32_t (*pairs)[2];
+    size_t          pair_count;
+    /* the function's value is never halfway between two floats, as
+     * tanhf's: a reference value that is one is too near it to decide */
+    bool            no_ties;
 } extra;
 
 #define EXTRA(name_, reference_, inputs_) \
@@ -827,6 +1082,16 @@ static const extra extras[] = {
     EXTRA(log2f, log2l, log2f_inputs),
     EXTRA(sinf, sinl, sinf_inputs),
     EXTRA(cosf, cosl, cosf_inputs),
+    { .name = "tanhf", .reference = tanhl, .inputs = tanhf_inputs,
+      .input_count = sizeof tanhf_inputs / sizeof tanhf_inputs[0], .no_ties = true },
+    { .name = "erff", .reference = erfl, .inputs = erff_inputs,
+      .input_count = sizeof erff_inputs / sizeof erff_inputs[0], .no_ties = true },
+    { .name = "log1pf", .reference = log1pl, .inputs = log1pf_inputs,
+      .input_count = sizeof log1pf_inputs / sizeof log1pf_inputs[0], .no_ties = true },
+    { .name = "expm1f", .reference = expm1l, .inputs = expm1f_inputs,
+      .input_count = sizeof expm1f_inputs / sizeof expm1f_inputs[0], .no_ties = true },
+    { .name = "powf", .reference2 = powl, .pairs = powf_pairs,
+      .pair_count = sizeof powf_pairs / sizeof powf_pairs[0] },
 };
 
 /* Each function's line of EXTRAS, or NULL: main fills it in. */
@@ -905,7 +1170,9 @@ static inline void check_pair(const function *f, tally *t, const uint64_t in[3],
  * for a float, and near 0 for a value that is hard to round. *undecided
  * when that is within 2^-60 of the value, and the value is neither a float
  * nor a halfway point: one of those, of 24 or 25 bits, is taken for the
- * exact value, as 2^-150 is exp2f(-150)'s, which ties to 0.
+ * exact value, as 2^-150 is exp2f(-150)'s, which ties to 0. For a function
+ * whose EXTRAS line has no_ties, a halfway point is undecided too: log1pl
+ * gives one for log1pf(0x1.800006p-21), which lies 2^-66 above it.
  */
 static uint32_t reference_float(const extra *e, uint32_t x, double *distance, bool *undecided) {
     long double y = e->reference((long double)ffrom(x));
@@ -921,10 +1188,40 @@ static uint32_t reference_float(const extra *e, uint32_t x, double *distance, bo
     long double high = below == FLT_MAX ? 0x1p128L : (long double)nextafterf(below, INFINITY);
     long double half = (low + high) / 2;        /* exact: a float has 24 bits */
     *distance = (double)(fabsl(a - half) / (high - low));
-    *undecided = a != low && a != half && fabsl(a - half) <= a * 0x1p-60L;
+    *undecided = a != low && (a != half || e->no_ties) && fabsl(a - half) <= a * 0x1p-60L;
     uint32_t low_bits = fbits(below);
     bool up = a > half || (a == half && (low_bits & 1));
     return sign | (up ? low_bits + 1 : low_bits);   /* FLT_MAX's next is infinity */
+}
+
+/*
+ * reference_float for F_FFR: the float nearest the reference's value at
+ * the pair of floats of bits x and y, as near a halfway point, and whether
+ * the value is too near one to decide. A signalling NaN gives the default
+ * quiet NaN, also for y = ±0 and x = 1, as IEEE 754 has it: the reference
+ * would see it quiet, converted to a long double, and give 1.
+ */
+static uint32_t reference_pair(const extra *e, uint32_t x, uint32_t y, double *distance, bool *undecided) {
+    *distance = 0.5;
+    *undecided = false;
+    if (((x & 0x7fc00000u) == 0x7f800000u && (x & 0x003fffffu))
+        || ((y & 0x7fc00000u) == 0x7f800000u && (y & 0x003fffffu)))
+        return 0x7fc00000u;
+    long double v = e->reference2((long double)ffrom(x), (long double)ffrom(y));
+    if (isnan(v)) return 0x7fc00000u;
+    uint32_t sign = signbit(v) ? 0x80000000u : 0;
+    long double a = fabsl(v);
+    if (isinf(a)) return sign | 0x7f800000u;
+    float below = (float)a;
+    if ((long double)below > a) below = nextafterf(below, 0.0f);
+    long double low = below;
+    long double high = below == FLT_MAX ? 0x1p128L : (long double)nextafterf(below, INFINITY);
+    long double half = (low + high) / 2;
+    *distance = (double)(fabsl(a - half) / (high - low));
+    *undecided = a != low && a != half && fabsl(a - half) <= a * 0x1p-60L;
+    uint32_t low_bits = fbits(below);
+    bool up = a > half || (a == half && (low_bits & 1));
+    return sign | (up ? low_bits + 1 : low_bits);
 }
 
 /* -r and -h, set by main. */
@@ -992,7 +1289,7 @@ static uint64_t float_samples = UINT64_C(1) << 32;
 static uint64_t double_samples = UINT64_C(1) << 30;
 
 static uint64_t samples_of(const function *f) {
-    return f->kind == F_FFF ? float_samples : double_samples;
+    return f->kind == F_FFF || f->kind == F_FFR ? float_samples : double_samples;
 }
 
 /* The floats a first argument takes: all 2^32, or 2^float_log2 of them
@@ -1013,6 +1310,9 @@ static uint64_t chunk_count(const function *f) {
     case F_F: case L_F: case F_FE: case F_FI: case F_FF:
     case V_FPP:
         return float_log2 >= CHUNK_BITS ? UINT64_C(1) << (float_log2 - CHUNK_BITS) : 1;
+    case F_FFR:
+        if (float_log2 < 32) return float_log2 >= CHUNK_BITS ? UINT64_C(1) << (float_log2 - CHUNK_BITS) : 1;
+        return (samples_of(f) + SAMPLE_CHUNK - 1) / SAMPLE_CHUNK;
     default:
         return (samples_of(f) + SAMPLE_CHUNK - 1) / SAMPLE_CHUNK;
     }
@@ -1217,6 +1517,55 @@ static void sweep_chunk(const function *f, uint64_t chunk, tally *t) {
         }
         return;
     }
+    case F_FFR: {
+        float (*a)(float, float) = (float (*)(float, float))f->lightc;
+        float (*b)(float, float) = (float (*)(float, float))f->lc;
+        float (*o)(float, float) = (float (*)(float, float))f->oracle;
+        const extra *e = extra_of(f);
+        bool reference = check_rounding && e && e->reference2;
+        /* -e's spread pairs, or random ones */
+        uint64_t count = float_log2 < 32 ? size : SAMPLE_CHUNK;
+        for (uint64_t i = 0; i < count && (float_log2 < 32 || chunk * SAMPLE_CHUNK + i < samples_of(f)); i++) {
+            uint32_t x, y;
+            if (float_log2 < 32) {
+                x = float_input(first + i);
+                y = spread_second((uint32_t)(first + i));
+            } else {
+                pow_pair_sample(&state, i, &x, &y);
+            }
+            float u = ffrom(x), v = ffrom(y);
+            uint32_t got0 = fbits(a(u, v)), got1 = fbits(b(u, v)), want = fbits(o(u, v));
+            in[0] = x; in[1] = y;
+            /* Beyond the bound of the oracle, as glibc's powf is at the
+             * largest float for some pairs whose exact power is above
+             * where it rounds to infinity, both forms pass when they are
+             * the correctly rounded result by the reference. */
+            uint64_t ulps;
+            if (e && e->reference2 && got0 == got1 && got0 != want && !float_passes(f, got0, want, &ulps)) {
+                double distance;
+                bool undecided;
+                uint32_t correct = reference_pair(e, x, y, &distance, &undecided);
+                if (!undecided && rounds_correctly(got0, correct)) {
+                    want = got0;
+                    t->by_reference++;
+                }
+            }
+            check_float(f, t, in, 0, want, got0, got1);
+            if (reference) {
+                double distance;
+                bool undecided;
+                uint32_t correct = reference_pair(e, x, y, &distance, &undecided);
+                if (undecided) {
+                    t->undecided++;
+                } else {
+                    t->not_rounded[0] += !rounds_correctly(got0, correct);
+                    t->not_rounded[1] += !rounds_correctly(got1, correct);
+                    t->not_rounded[2] += !rounds_correctly(want, correct);
+                }
+            }
+        }
+        return;
+    }
     }
 }
 
@@ -1257,7 +1606,7 @@ static void print_value(int kind, uint64_t bits, int argument) {
 
 static int argument_count(int kind) {
     switch (kind) {
-    case F_FF: case D_DD: return 2;
+    case F_FF: case D_DD: case F_FFR: return 2;
     case F_FFF: case D_DDD: return 3;
     default: return 1;
     }
@@ -1320,6 +1669,7 @@ static bool sweep(const function *f, int threads) {
         all.mismatches[0] += t->mismatches[0];
         all.mismatches[1] += t->mismatches[1];
         all.by_rule += t->by_rule;
+        all.by_reference += t->by_reference;
         all.hash += t->hash;
         if (t->max_ulps > all.max_ulps) all.max_ulps = t->max_ulps;
         for (int k = 0; k < t->kept && shown < 8; k++, shown++) {
@@ -1331,10 +1681,11 @@ static bool sweep(const function *f, int threads) {
            (unsigned long long)all.inputs, (unsigned long long)all.mismatches[0], f->name,
            (unsigned long long)all.mismatches[1]);
     if (all.by_rule) printf("  (%llu by lightc's rule)", (unsigned long long)all.by_rule);
+    if (all.by_reference) printf("  (%llu by the reference)", (unsigned long long)all.by_reference);
     if (f->ulps)
         printf("  max %llu ulp, %llu not the oracle's", (unsigned long long)all.max_ulps,
                (unsigned long long)all.differ);
-    if (check_rounding && e && e->reference && f->kind == F_F)
+    if (check_rounding && e && ((e->reference && f->kind == F_F) || (e->reference2 && f->kind == F_FFR)))
         printf("  not correctly rounded %llu, lc_%s %llu, oracle %llu, undecided %llu",
                (unsigned long long)all.not_rounded[0], f->name, (unsigned long long)all.not_rounded[1],
                (unsigned long long)all.not_rounded[2], (unsigned long long)all.undecided);
@@ -1535,6 +1886,29 @@ static void print_case_f_f(const function *f, uint32_t x) {
            (double)ffrom(r));
 }
 
+/* A case of F_FFR: the reference's correctly rounded result, which must
+ * decide for a listed pair; a random one it does not decide is left out. */
+static void print_case_pair(const function *f, uint32_t x, uint32_t y, bool listed) {
+    const extra *e = extra_of(f);
+    uint32_t r;
+    if (e && e->reference2) {
+        double distance;
+        bool undecided;
+        r = reference_pair(e, x, y, &distance, &undecided);
+        if (undecided && !listed) return;
+        if (undecided) {
+            fprintf(stderr, "math-sweep: %s's reference does not decide 0x%08x, 0x%08x: leave it out\n",
+                    f->name, x, y);
+            exit(1);
+        }
+    } else {
+        r = fbits(((float (*)(float, float))f->oracle)(ffrom(x), ffrom(y)));
+    }
+    r = float_case_result(f, r);
+    printf("CASE_F_FF(%s, 0x%08x, 0x%08x, 0x%08x) /* %.9g, %.9g: %.9g */\n", f->name, x, y, r,
+           (double)ffrom(x), (double)ffrom(y), (double)ffrom(r));
+}
+
 static void print_cases(const function *f) {
     tally ignored = { 0 };
     printf("\n/* %s: %s, %s */\n", f->name, kind_names[f->kind], rule_names[f->rule]);
@@ -1626,6 +2000,23 @@ static void print_cases(const function *f) {
         const function *one, *two;
         pair_of(f, &one, &two);
         printf("/* none: a suite checks %s on the cases of %s and %s */\n", f->name, one->name, two->name);
+        return;
+    }
+    case F_FFR: {
+        /* Each special value with each, written as the F_FF cases they are
+         * to a suite; the function's own pairs; and 24 random pairs of each
+         * kind of pow_pair_sample but the first, from a seed of its own. */
+        for (size_t i = 0; i < POW_SPECIALS; i++)
+            for (size_t j = 0; j < POW_SPECIALS; j++) print_case_pair(f, pow_specials[i], pow_specials[j], true);
+        const extra *e = extra_of(f);
+        for (size_t i = 0; e && i < e->pair_count; i++) print_case_pair(f, e->pairs[i][0], e->pairs[i][1], true);
+        uint64_t state = mix(0x706f776675u);
+        for (uint64_t kind = 1; kind < 8; kind++)
+            for (int n = 0; n < 24; n++) {
+                uint32_t x, y;
+                pow_pair_sample(&state, kind, &x, &y);
+                print_case_pair(f, x, y, false);
+            }
         return;
     }
     }
@@ -1730,8 +2121,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("math-sweep: %zu functions, %ld threads, 2^%d floats, 2^%d samples of fmaf and 2^%d of each "
-           "double function, seed %llu, against glibc %s\n", count, threads, float_log2,
+    printf("math-sweep: %zu functions, %ld threads, 2^%d floats, 2^%d samples of fmaf and powf and 2^%d of "
+           "each double function, seed %llu, against glibc %s\n", count, threads, float_log2,
            __builtin_ctzll(float_samples), __builtin_ctzll(double_samples), (unsigned long long)seed,
            gnu_get_libc_version());
     double start = now();

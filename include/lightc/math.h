@@ -605,4 +605,69 @@ float lc_cosf(float x);
  * and clang call for a sine and a cosine of the same argument. */
 void lc_sincosf(float x, float *sine, float *cosine);
 
+/* --- Hyperbolic tangent, error function, powers, ln(1 + x) and e^x - 1 --- */
+
+/*
+ * lc_tanhf, lc_erff, lc_powf, lc_log1pf and lc_expm1f are <math.h>'s
+ * tanhf, erff, powf, log1pf and expm1f. lc_tanhf, lc_erff, lc_log1pf and
+ * lc_expm1f are correctly rounded for every float, as lc_expf is; lc_powf
+ * is within half an ulp and 2^-27 of one of the exact value, so within
+ * 1 ulp, where lightc promises 2 ulp for each. lc_powf is correctly
+ * rounded on each of the 2^32 random pairs that tools/math-sweep.c draws
+ * from its hard regions, and for each pair whose exact power is halfway
+ * between two floats, such as 257^3 and 66049^1.5, which round to even,
+ * but that is not known for every pair of floats. The special values are C23 Annex F's, and the bits are the same
+ * on x86_64 and aarch64. No errno is set and no FP flag is read, and the
+ * default FP environment is assumed: rounding to nearest, subnormals kept.
+ * A NaN in gives a quiet NaN out, of no particular sign or payload.
+ *
+ * As lc_expf is, each is a function of liblightc.a, not inline, so no
+ * compiler flag changes its results, and a call on constants is not
+ * folded. liblightc.a also defines tanhf, erff, powf, log1pf and expm1f,
+ * the same functions under the standard names, which GCC and clang call
+ * for __builtin_tanhf and the like, and which no lightc header declares.
+ */
+
+/* The hyperbolic tangent of `x`, correctly rounded. It is odd, `x` itself
+ * for |x| below 2^-12, ±1 from about 9.011 on in magnitude, and ±1 for
+ * ±infinity. */
+[[gnu::const]]
+float lc_tanhf(float x);
+
+/* The error function of `x`, 2/sqrt(pi) times the integral of e^(-t^2)
+ * from 0 to `x`, correctly rounded. It is odd, ±0 for ±0, ±1 from about
+ * 3.9192 on in magnitude, and ±1 for ±infinity. */
+[[gnu::const]]
+float lc_erff(float x);
+
+/*
+ * `x` to the power `y`, within 1 ulp, with C23 Annex F's special values.
+ * It is 1 for `y` = ±0 and for `x` = 1, whatever the other, a quiet NaN
+ * too, but a quiet NaN for a signalling one, as IEEE 754 has it; and 1
+ * for `x` = -1 and `y` = ±infinity. For `y` = -infinity it is +infinity
+ * when |x| is below 1 and +0 when above, and the reverse for +infinity.
+ * For `x` = ±0 and `y` below 0 it is -infinity when `x` is -0 and `y` an
+ * odd integer, and +infinity otherwise; for `y` above 0, -0 and +0 the
+ * same way. For `x` = ±infinity and `y` below 0 it is -0 when `x` is
+ * -infinity and `y` an odd integer, and +0 otherwise; for `y` above 0,
+ * -infinity and +infinity the same way. For `x` below 0 and `y` finite,
+ * it is a NaN when `y` is not an integer, and has the sign of `x` when `y`
+ * is an odd one. Results beyond the largest float are infinite, and those
+ * below half the smallest subnormal are 0, each with that sign.
+ */
+[[gnu::const]]
+float lc_powf(float x, float y);
+
+/* The natural logarithm of 1 + `x`, correctly rounded, also where 1 + `x`
+ * is not a float. It is -infinity for -1, a NaN below -1, -infinity
+ * included, `x` itself for |x| below 2^-25, and +infinity for +infinity. */
+[[gnu::const]]
+float lc_log1pf(float x);
+
+/* e to the power `x`, less 1, correctly rounded, also where that is near
+ * 0. It is `x` itself for |x| below 2^-25, -1 from about -17.33 down and
+ * for -infinity, and +infinity from about 88.72 and for +infinity. */
+[[gnu::const]]
+float lc_expm1f(float x);
+
 #endif /* LIGHTC_MATH_H */

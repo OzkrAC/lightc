@@ -28,6 +28,7 @@ static volatile double d_quarter = 2.25, d_pos = 2.5, d_neg = -2.5, d_half = 0.5
 static volatile double d_minus_one = -1.0;
 static volatile int    i_three = 3, i_minus_one = -1;
 static volatile float  f_one = 1.0f, f_three = 3.0f;
+static volatile float  f_minus_three_halves = -1.5f;
 
 static void test_sqrt(void) {
     TEST_ASSERT_EXACT(__builtin_sqrtf(f_four), 2.0f);
@@ -109,6 +110,18 @@ static void test_sin_cos_joined(void) {
     TEST_ASSERT_EXACT(c, 0x1.c1528p-1f);
 }
 
+/* These too are always calls, to the lc_ functions under their standard
+ * names. Each result is the correctly rounded one, as
+ * tests/data/math_hyp_cases.h has it: tanh 0.5, erf 0.5, ln 2, e - 1 and
+ * 3^-1.5, a power GCC rewrites into nothing else. */
+static void test_hyp_pow(void) {
+    TEST_ASSERT_EXACT(__builtin_tanhf(f_half), 0x1.d9353ep-2f);
+    TEST_ASSERT_EXACT(__builtin_erff(f_half), 0x1.0a7ef6p-1f);
+    TEST_ASSERT_EXACT(__builtin_log1pf(f_one), 0x1.62e43p-1f);
+    TEST_ASSERT_EXACT(__builtin_expm1f(f_one), 0x1.b7e152p+0f);
+    TEST_ASSERT_EXACT(__builtin_powf(f_three, f_minus_three_halves), 0x1.8a2346p-3f);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -121,5 +134,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_exp_log);
     TEST_RUN(test_sin_cos);
     TEST_RUN(test_sin_cos_joined);
+    TEST_RUN(test_hyp_pow);
     return test_main();
 }

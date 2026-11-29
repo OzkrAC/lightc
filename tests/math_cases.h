@@ -40,7 +40,9 @@
  * KIND is the signature: F_F float (float), D_D double (double), L_F long
  * (float), F_FE float (float, int *), F_FI float (float, int), F_FF float
  * (float, float), D_DD double (double, double), F_FFF float (float, float,
- * float), D_DDD double (double, double, double).
+ * float), D_DDD double (double, double, double). F_FFR is F_FF for a
+ * function that the sweep checks on random pairs, powf, whose cases are
+ * CASE_F_FF lines.
  */
 
 #ifndef LIGHTC_TESTS_MATH_CASES_H
@@ -68,6 +70,9 @@ enum { NAN_QUIET, NAN_BITS, MIN, MAX, SATURATE };
                                   return lc_##name(x, y, z); }
 #define MATH_FORM_D_DDD(name) [[maybe_unused]] static double lc_form_##name(double x, double y, double z) { \
                                   return lc_##name(x, y, z); }
+/* F_FFR, tools/math-sweep.c's kind of a function of two floats that it
+ * checks on random pairs, powf, has F_FF's form and cases. */
+#define MATH_FORM_F_FFR(name) MATH_FORM_F_FF(name)
 #define MATH_FORM(kind, name, ulps, rule) MATH_FORM_##kind(name)
 MATH_FUNCTIONS(MATH_FORM)
 
@@ -433,6 +438,7 @@ static void math_check_double(const char *name, const uint64_t *in, int count, i
 #define math_cases_D_DD  math_cases_d_dd
 #define math_cases_F_FFF math_cases_f_fff
 #define math_cases_D_DDD math_cases_d_ddd
+#define math_cases_F_FFR math_cases_f_ff
 MATH_FUNCTIONS(MATH_TEST)
 
 #define MATH_RUN(kind, name, ulps, rule) TEST_RUN(test_##name);

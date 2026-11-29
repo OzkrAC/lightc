@@ -15,7 +15,9 @@
  * ties to even, which tools/math-sweep.c checks over every float. Each is
  * computed in double as an unevaluated sum hi + lo, within about 2^-58 of
  * the exact value relative to it, and that sum is then rounded once to a
- * float (round_sum and sum_to_odd below). The functions use only
+ * float (round_sum and sum_to_odd in src/math_internal.h, which holds
+ * the tables' types, the reductions and the cores too, for src/math_hyp.c
+ * to build on; the tables are defined here). The functions use only
  * double addition, subtraction, multiplication and conversion, and integer
  * operations on the bits, each written out in the order it is done, and
  * every source builds with -ffp-contract=off, so that no multiply and add
@@ -37,72 +39,12 @@
 
 #include <lightc/math.h>
 
-/* The NaN with the bits `bits`, quiet. */
-static inline float quiet_float(uint32_t bits) {
-    return lc_float_from_bits(bits | 0x00400000u);
-}
-
-/*
- * hi + lo rounded to odd: the exact sum when it is a double, and otherwise
- * the one of the two doubles around it whose last bit is 1. `lo` is not
- * larger than `hi` in magnitude, or `hi` is 0, so s and the error of s
- * (Dekker's Fast2Sum) are exact. A double rounded to odd, with its 53 bits
- * to a float's 24 or fewer, rounds to a float as the exact sum would,
- * normal or subnormal (S. Boldo and G. Melquiond, "Emulation of FMA and
- * correctly rounded sums: proved algorithms using rounding to odd", IEEE
- * Transactions on Computers 57(4), 2008): rounding hi + lo to a double
- * and then to a float would round twice, which is wrong when the double is
- * a float's halfway point.
- */
-static inline double sum_to_odd(double hi, double lo) {
-    double s = hi + lo;
-    double error = (hi - s) + lo;
-    uint64_t bits = lc_double_to_bits(s);
-    /* The step to the neighbour toward hi + lo: up in magnitude when the
-     * error has the sign of s. s is not 0 when the error is not. */
-    uint64_t toward = (error > 0.0) == (s > 0.0) ? 1 : UINT64_MAX;
-    uint64_t step = (uint64_t)(error != 0.0) & ~bits & 1;
-    bits += toward & (0 - step);
-    return lc_double_from_bits(bits);
-}
-
-/*
- * hi + lo, as sum_to_odd takes them, rounded once to a float, when the
- * sum is not below 2^-126, the smallest normal float, in magnitude. Its
- * nearest double, s, rounds to the float that the exact sum does unless s
- * is a halfway point between two floats: rounding to the nearest double
- * never crosses such a point, which is a double, but it can land on one.
- * Such an s has 0x10000000 in its 29 bits below a float's last bit, which
- * a branch that is almost never taken tests, and only then is the sum
- * rounded to odd, which keeps the side of the point that it is on. That
- * keeps sum_to_odd's ten operations off the common path.
- */
-static inline float round_sum(double hi, double lo) {
-    double s = hi + lo;
-    if (__builtin_expect((lc_double_to_bits(s) & 0x1fffffffu) == 0x10000000u, 0))
-        return (float)sum_to_odd(hi, lo);
-    return (float)s;
-}
+#include "math_internal.h"
 
 /* --- e^x and 2^x --- */
 
-/*
- * Both reduce x to k/64 + r/ln2, an integer k and |r| at most ln2/128,
- * so that the result is 2^(k >> 6) * 2^((k & 63)/64) * e^r. The table
- * holds 2^(j/64) for each j in two parts, hi rounded to double and lo the
- * rest rounded, so that hi + lo is within 2^-106 of it. e^r - 1 is
- * r + r^2 (1/2! + r/3! + ... + r^4/6!), the Taylor series through r^6,
- * whose truncation error is below 2^-65 for |r| <= ln2/128, and which
- * this evaluates in Estrin's order.
- */
-
-#define EXP_N 64
-
-typedef struct {
-    double hi, lo;
-} exp_entry;
-
-static const exp_entry exp_table[EXP_N] = {
+/* 2^(j/64), for j from 0 to 63, as src/math_internal.h describes. */
+const exp_entry lc_math_exp_table[EXP_N] = {
     { 0x1p+0, 0.0 }, { 0x1.02c9a3e778061p+0, -0x1.19083535b085dp-56 },
     { 0x1.059b0d3158574p+0, 0x1.d73e2a475b465p-55 }, { 0x1.0874518759bc8p+0, 0x1.186be4bb284ffp-57 },
     { 0x1.0b5586cf9890fp+0, 0x1.8a62e4adc610bp-54 }, { 0x1.0e3ec32d3d1a2p+0, 0x1.03a1727c57b53p-59 },
@@ -137,37 +79,6 @@ static const exp_entry exp_table[EXP_N] = {
     { 0x1.f50765b6e454p+0, 0x1.9d3e12dd8a18bp-54 }, { 0x1.fa7c1819e90d8p+0, 0x1.74853f3a5931ep-55 },
 };
 
-/* 1.5 * 2^52: a double below 2^51 in magnitude, added to it, is rounded
- * to an integer, ties to even, and that integer is the low bits of the
- * sum. */
-#define ROUND_SHIFT 0x1.8p52
-
-/*
- * 2^(k/64) * e^r, rounded once to a float: k from -9664 to 9664, |r| at
- * most ln2/128 and a little more. The table entry is scaled by 2^(k >> 6)
- * first, which is exact, as every value here is a normal double, from
- * 2^-212 up to 2^151, and which keeps the scaling off the path from r to
- * the result. The error is that of r, about 2^-53 of r, and the three
- * roundings of q, hi * q and lo, each about 2^-53 of q, which is below
- * 2^-7: about 2^-58 of the result. From k = -126 * 64 down the result may
- * be subnormal, where round_sum's test of the bits does not hold, and
- * the sum is rounded to odd, which holds there too; the float conversion
- * then gives 0 or a subnormal where the exact value would.
- */
-static inline float exp_finish(double r, int32_t k) {
-    double r2 = r * r;
-    double p = (0x1p-1 + r * 0x1.5555555555555p-3)
-             + r2 * ((0x1.5555555555555p-5 + r * 0x1.1111111111111p-7) + r2 * 0x1.6c16c16c16c17p-10);
-    double q = r + r2 * p;
-    const exp_entry *t = &exp_table[(uint32_t)k & (EXP_N - 1)];
-    /* 2^(k >> 6), from 2^-151 to 2^150; k >> 6 rounds down. */
-    double scale = lc_double_from_bits((uint64_t)((k >> 6) + 1023) << 52);
-    double hi = t->hi * scale;
-    double lo = hi * q + t->lo * scale;
-    if (k > -126 * EXP_N) return round_sum(hi, lo);
-    return (float)sum_to_odd(hi, lo);
-}
-
 /*
  * e^x: k is x * 64/ln2 rounded, and r = x - k ln2/64 in Cody and Waite's
  * two parts: EXP_LN2_HI has 38 bits, so that k times it is exact for
@@ -175,12 +86,9 @@ static inline float exp_finish(double r, int32_t k) {
  * factor 2 (Sterbenz), or k is 0. +0 from -104 down, where e^x is below
  * 2^-150, half the smallest subnormal; +infinity from 89, where it is
  * above the largest float; between those and 88 in magnitude the core
- * gives the subnormals, 0 and the infinities by its rounding.
+ * gives the subnormals, 0 and the infinities by its rounding. The
+ * constants and the core, exp_finish, are in src/math_internal.h.
  */
-#define EXP_INVERSE   0x1.71547652b82fep+6      /* 64/ln2 */
-#define EXP_LN2_HI    0x1.62e42fefa0000p-7      /* ln2/64, 38 bits */
-#define EXP_LN2_LO    0x1.cf79abc9e3b3ap-46     /* ln2/64 - EXP_LN2_HI */
-
 float lc_expf(float x) {
     uint32_t bits = lc_float_to_bits(x), magnitude = bits & 0x7fffffffu;
     if (magnitude >= 0x42b00000u) {                     /* 88 or more, or a NaN */
@@ -226,37 +134,9 @@ float lc_exp2f(float x) {
 
 /* --- ln x and log2 x --- */
 
-/*
- * x = 2^e * m, with m from LOG_LOW, about sqrt(1/2), up to twice that, so
- * that e ln2 and ln m never cancel: m is the bits of x less e in the
- * exponent field, and e and the index i of m's interval come from the bits
- * of x less those of LOG_LOW. Each of the 64 intervals holds 2^17
- * consecutive floats, 2^-7 wide below 1 and 2^-6 above, and the one
- * around 1, i = 37, runs from 1 - 2^-8 to 1 + 2^-7. log_inverse[i] is a
- * float near 1 over the interval's middle, and exactly 1 for i = 37, so
- * that r = m * log_inverse[i] - 1 is exact, as a product of two floats is
- * and as the product is within a factor 2 of 1, and at most 2^-7 in
- * magnitude. Then
- *
- *   ln x = e ln2 + ln(1/log_inverse[i]) + ln(1 + r),
- *
- * with ln(1/log_inverse[i]) in log_table, and its log2 in log2_table, each
- * in two parts: hi a multiple of 2^-44, as LOG_LN2_HI is, so that e times
- * that plus hi is exact, and lo the rest, rounded. ln(1 + r) is r plus
- * the tail r^2 (-1/2 + r/3 - ... - r^6/8), the Taylor series through r^8,
- * whose truncation error is below 2^-66 for |r| <= 2^-7. Near 1, where
- * e = 0 and i = 37, the result is r plus the tail, each exact or rounded
- * within 2^-53 of the tail, so the error stays relative to it.
- */
-
-#define LOG_N   64
-#define LOG_LOW 0x3f350000u     /* 0.70703125 */
-
-typedef struct {
-    double hi, lo;
-} log_entry;
-
-static const float log_inverse[LOG_N] = {
+/* log_inverse[i] and ln(1/log_inverse[i]), as src/math_internal.h describes,
+ * and log2(1/log_inverse[i]). */
+const float lc_math_log_inverse[LOG_N] = {
     0x1.681682p+0f, 0x1.642c86p+0f, 0x1.605816p+0f, 0x1.5c9882p+0f,
     0x1.58ed24p+0f, 0x1.555556p+0f, 0x1.51d07ep+0f, 0x1.4e5e0ap+0f,
     0x1.4afd6ap+0f, 0x1.47ae14p+0f, 0x1.446f86p+0f, 0x1.414142p+0f,
@@ -274,7 +154,7 @@ static const float log_inverse[LOG_N] = {
     0x1.8acb9p-1f, 0x1.861862p-1f, 0x1.818182p-1f, 0x1.7d05f4p-1f,
     0x1.78a4c8p-1f, 0x1.745d18p-1f, 0x1.702e06p-1f, 0x1.6c16c2p-1f,
 };
-static const log_entry log_table[LOG_N] = {
+const log_entry lc_math_log_table[LOG_N] = {
     { -0x1.5d5bdfa596p-2, 0x1.ac16a087123dcp-47 }, { -0x1.522ae1b38a4p-2, 0x1.5a8f7e9603514p-49 },
     { -0x1.4718dc171c4p-2, -0x1.b043ed3052c06p-50 }, { -0x1.3c25255333p-2, -0x1.7aad4b5d39007p-46 },
     { -0x1.314f20fd35cp-2, -0x1.a6514b47887c8p-47 }, { -0x1.269623134dcp-2, 0x1.d61f10477b7a5p-48 },
@@ -343,40 +223,6 @@ static const log_entry log2_table[LOG_N] = {
     { 0x1.e726a9208b4p-2, -0x1.0891da63abf42p-48 }, { 0x1.f7a85434874p-2, -0x1.2dfa159c9185fp-46 },
 };
 
-/* The reduction of a positive normal float, of bits `bits`: its power of
- * 2, the index of its interval, r and the tail of ln(1 + r). */
-typedef struct {
-    int32_t  e;
-    uint32_t i;
-    double   r, tail;
-} log_reduced;
-
-static inline log_reduced log_reduce(uint32_t bits, int32_t e) {
-    uint32_t from_low = bits - LOG_LOW;
-    e += (int32_t)from_low >> 23;                       /* rounds down */
-    uint32_t i = (from_low >> 17) & (LOG_N - 1);
-    float m = lc_float_from_bits(LOG_LOW + (from_low & 0x007fffffu));
-    double r = (double)m * (double)log_inverse[i] - 1.0;
-    double r2 = r * r;
-    double tail = r2 * (((-0x1p-1 + r * 0x1.5555555555555p-2) + r2 * (-0x1p-2 + r * 0x1.999999999999ap-3))
-                        + (r2 * r2) * ((-0x1.5555555555555p-3 + r * 0x1.2492492492492p-3) + r2 * -0x1p-3));
-    return (log_reduced){ e, i, r, tail };
-}
-
-/*
- * The bits of a positive normal float that is x times 2^23, x being a
- * positive subnormal: its top 1 is moved to bit 23 and the exponent field
- * set to match, in integers, so that a flushing FP mode would not turn x
- * into 0.
- */
-static inline uint32_t normalize_subnormal(uint32_t bits) {
-    int shift = __builtin_clz(bits) - 8;
-    return (bits << shift) + ((uint32_t)(23 - shift) << 23);
-}
-
-#define LOG_LN2_HI    0x1.62e42fefa3ap-1        /* ln2, a multiple of 2^-44 */
-#define LOG_LN2_LO    -0x1.0ca86c3898dp-49      /* ln2 - LOG_LN2_HI */
-
 /*
  * ln x: -infinity for ±0, a NaN below 0, +infinity for +infinity, and +0
  * for 1. hi = e ln2 + table hi is exact; r is smaller than hi in
@@ -396,10 +242,10 @@ float lc_logf(float x) {
     }
     log_reduced z = log_reduce(bits, e);
     double ed = z.e;
-    double hi = ed * LOG_LN2_HI + log_table[z.i].hi;
+    double hi = ed * LOG_LN2_HI + lc_math_log_table[z.i].hi;
     double s = hi + z.r;
     double error = (hi - s) + z.r;
-    double lo = error + ((ed * LOG_LN2_LO + log_table[z.i].lo) + z.tail);
+    double lo = error + ((ed * LOG_LN2_LO + lc_math_log_table[z.i].lo) + z.tail);
     return round_sum(s, lo);
 }
 

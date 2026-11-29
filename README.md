@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (520 tests in 34 suites)
+ninja test           # build and run the test suites (535 tests in 35 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja bench          # run benchmarks
@@ -87,7 +87,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `lifecycle.h` | `atexit` handler chain with SIGTERM integration |
 | `library.h` | Runtime shared library loading (ELF parser; self-contained libraries without TLS) |
 | `fault.h` | Fault rules that make chosen system calls fail, and chaos points: only in the faultinject build, and empty in the others |
-| `math.h` | `<math.h>`'s classification without libm: `lc_isnan`, `lc_isinf`, `lc_isfinite` and `lc_signbit` for floats and doubles, by their bits, so `-ffast-math` does not change their answers, with GCC or with clang; `LC_INFINITY`, `LC_NAN`, and π, e and ln 2 as doubles and floats; and the exact functions, correctly rounded and the same bits on both arches: `lc_sqrtf`, `lc_floorf`, `lc_ceilf`, `lc_truncf`, `lc_roundf`, `lc_rintf`, `lc_nearbyintf`, `lc_fmaf`, `lc_fminf` and `lc_fmaxf`, each with its double form, and `lc_lrintf`, `lc_fabsf`, `lc_copysignf`, `lc_frexpf`, `lc_ldexpf` and `lc_scalbnf`, inline over GCC's builtins, with the standard names GCC calls when it cannot inline one, such as `floorf`, defined in `liblightc.a`; under clang, whose builtins of fmin, fmax, frexp, ldexp and scalbn give other results, those seven call the library; and `lc_expf`, `lc_exp2f`, `lc_logf` and `lc_log2f`, correctly rounded, functions of `liblightc.a` under the standard names too; and `lc_sinf`, `lc_cosf` and `lc_sincosf`, correctly rounded for every float, huge ones too, functions of `liblightc.a` under the standard names `sinf`, `cosf` and `sincosf` too |
+| `math.h` | `<math.h>`'s classification without libm: `lc_isnan`, `lc_isinf`, `lc_isfinite` and `lc_signbit` for floats and doubles, by their bits, so `-ffast-math` does not change their answers, with GCC or with clang; `LC_INFINITY`, `LC_NAN`, and π, e and ln 2 as doubles and floats; and the exact functions, correctly rounded and the same bits on both arches: `lc_sqrtf`, `lc_floorf`, `lc_ceilf`, `lc_truncf`, `lc_roundf`, `lc_rintf`, `lc_nearbyintf`, `lc_fmaf`, `lc_fminf` and `lc_fmaxf`, each with its double form, and `lc_lrintf`, `lc_fabsf`, `lc_copysignf`, `lc_frexpf`, `lc_ldexpf` and `lc_scalbnf`, inline over GCC's builtins, with the standard names GCC calls when it cannot inline one, such as `floorf`, defined in `liblightc.a`; under clang, whose builtins of fmin, fmax, frexp, ldexp and scalbn give other results, those seven call the library; `lc_expf`, `lc_exp2f`, `lc_logf` and `lc_log2f`, correctly rounded, functions of `liblightc.a` under the standard names too; `lc_sinf`, `lc_cosf` and `lc_sincosf`, correctly rounded for every float, huge ones too, functions of `liblightc.a` under the standard names `sinf`, `cosf` and `sincosf` too; and `lc_tanhf`, `lc_erff`, `lc_log1pf` and `lc_expm1f`, correctly rounded, and `lc_powf`, within 1 ulp, functions of `liblightc.a` likewise |
 
 ### Data structures (`include/lightdata/`)
 
