@@ -31,6 +31,14 @@
 #     the heap's TLS sentinel as a weak reference (nm type w),
 #     and on aarch64, where _start needs no heap.o, the program's link map
 #     must have neither heap.o nor thread.o. It must run and exit 0.
+#   - a program that forks, clones and execs but never uses the lifecycle,
+#     as lightbox does, must link no lifecycle.o, on every arch: process.o
+#     must name the lifecycle's fork hook and the signals its shutdown
+#     setup blocked as weak references (nm type w). lifecycle.o must name
+#     the thread module's count of live threads as one too, so that on
+#     aarch64 a program that uses lc_atexit, lc_lifecycle_shutdown_fd and
+#     lc_exit_by_signal but no thread links no thread.o; it must run its
+#     exit handler and end by the SIGTERM it reads from its fd.
 #
 # Usage, from a configured tree (the built programs are run, so CC must
 # target this machine; it defaults to gcc):
@@ -385,5 +393,110 @@ done
 echo "ok: process.o refers to the fork hooks of the heap and the thread module, and the heap's TLS sentinel, by weak references"
 "$work/forker" || fail "the program that forks and clones exited with status $?"
 echo "ok: the program that forks and clones runs"
+
+# --- The lifecycle: forks and execs link none, and it links no thread.o ---
+
+# The archive members of the link map $1, one per line, as for forker above.
+link_members() {
+    awk '/^Archive member included/ { on = 1; next }
+         on && /^$/ { if (n) exit; next }
+         on && /^[^ \t]/ { if (n) print line; line = $0; n++; next }
+         on { line = line " " $0 }
+         END { if (n) print line }' "$1" | tr -s ' \t' ' '
+}
+
+# Whether the members in the file $1 have liblightc.a's member $2.
+has_member() {
+    grep -q "^[^ ]*liblightc\.a($2) " "$1"
+}
+
+cat > "$work/execer.c" << 'EOF'
+#include <lightc/syscall.h>
+
+static int child(void *arg) {
+    (void)arg;
+    return 3;
+}
+
+static unsigned char stack[16384];
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv;
+    char *args[] = { "/nonexistent-lightc", 0 };
+    int32_t status = 0;
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(lc_kernel_execute(args[0], args, envp) == -2 ? 5 : 6);
+    if (pid < 0 || lc_kernel_wait_for_child((int32_t)pid, &status, 0) != pid || status != 5 << 8)
+        return 1;
+    pid = lc_kernel_clone(SIGCHLD, stack + sizeof stack, child, 0);
+    if (pid < 0 || lc_kernel_wait_for_child((int32_t)pid, &status, 0) != pid || status != 3 << 8)
+        return 2;
+    return 0;
+}
+EOF
+$CC $cflags "$work/execer.c" $libs -Wl,-Map,"$work/execer.map" -o "$work/execer" ||
+    fail "the program that forks and execs did not build"
+link_members "$work/execer.map" > "$work/execer.members"
+has_member "$work/execer.members" process.o || fail "the program that forks and execs links no process.o"
+if has_member "$work/execer.members" lifecycle.o; then
+    cat "$work/execer.members" >&2
+    fail "a program that forks and execs but never uses the lifecycle links lifecycle.o"
+fi
+echo "ok: a program that forks, clones and execs but never uses the lifecycle links no lifecycle.o"
+for ref in process.o:lc_lifecycle_fork_child process.o:lc_lifecycle_blocked_signals \
+           lifecycle.o:lc_thread_live_count; do
+    object=${ref%%:*}
+    symbol=${ref#*:}
+    type=$(awk -v object="$object:" -v symbol="$symbol" '$0 == object { on = 1; next }
+                                                       /^[^ ].*:$/ { on = 0 }
+                                                       on && $NF == symbol { print $(NF - 1) }' "$work/lib.nm")
+    [ "$type" = w ] || fail "$object refers to $symbol as '${type:-nothing}', not as a weak reference (w)"
+done
+echo "ok: process.o refers to the lifecycle's fork hook and blocked signals, and lifecycle.o to the live-thread count, by weak references"
+"$work/execer" || fail "the program that forks and execs exited with status $?"
+echo "ok: the program that forks, clones and execs runs"
+
+cat > "$work/stopper.c" << 'EOF'
+#include <lightc/lifecycle.h>
+#include <lightc/signal.h>
+#include <lightc/syscall.h>
+
+static void handler(void) {
+    (void)lc_kernel_write_bytes(1, "handled\n", 8);
+}
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv; (void)envp;
+    if (lc_atexit(handler).error) return 1;
+    lc_result fd = lc_lifecycle_shutdown_fd(0);
+    if (fd.error) return 2;
+    if (lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGTERM) != 0) return 3;
+    lc_signal_info info;
+    lc_result got = lc_signal_fd_read((int32_t)fd.value, &info, 1);
+    if (got.error || got.value != 1) return 4;
+    lc_exit_by_signal((int)info.signal);
+}
+EOF
+$CC $cflags "$work/stopper.c" $libs -Wl,-Map,"$work/stopper.map" -o "$work/stopper" ||
+    fail "the program that reads its shutdown fd did not build"
+link_members "$work/stopper.map" > "$work/stopper.members"
+has_member "$work/stopper.members" lifecycle.o || fail "the program that reads its shutdown fd links no lifecycle.o"
+# On x86_64 _start links heap.o, and heap.o thread.o for its spinlocks, in
+# every program: there the check of lifecycle.o's weak reference above
+# stands for this one.
+case "$($CC -dumpmachine)" in
+    aarch64*)
+        if has_member "$work/stopper.members" thread.o; then
+            cat "$work/stopper.members" >&2
+            fail "a program that uses the lifecycle but no thread links thread.o"
+        fi
+        echo "ok: a program that uses lc_atexit, lc_lifecycle_shutdown_fd and lc_exit_by_signal links no thread.o"
+        ;;
+esac
+status=0
+out=$("$work/stopper") || status=$?
+[ "$status" -eq 143 ] || fail "the program that reads its shutdown fd ended with status $status, not 143 (SIGTERM)"
+[ "$out" = handled ] || fail "the program that reads its shutdown fd printed '$out', not its exit handler's 'handled'"
+echo "ok: it runs its exit handler and ends by the SIGTERM it read"
 
 echo "PASS: pkg-config consumer"

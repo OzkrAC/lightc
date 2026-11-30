@@ -62,6 +62,7 @@
 #define SYS_sigaltstack       132  /* 2 args */
 #define SYS_rt_sigaction      134  /* 4 args */
 #define SYS_rt_sigprocmask    135  /* 4 args */
+#define SYS_rt_sigtimedwait   137  /* 4 args */
 #define SYS_setgid            144  /* 1 arg */
 #define SYS_setuid            146  /* 1 arg */
 #define SYS_setresuid         147  /* 3 args */

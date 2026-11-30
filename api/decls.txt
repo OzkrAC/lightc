@@ -114,7 +114,10 @@ lightc/lifecycle.h: typedef void (*lc_atexit_func)(void);
 lightc/lifecycle.h: [[nodiscard]] lc_result lc_atfork(lc_atfork_func prepare, lc_atfork_func parent, lc_atfork_func child);
 lightc/lifecycle.h: typedef void (*lc_atfork_func)(void);
 lightc/lifecycle.h: void lc_exit(int code) __attribute__((noreturn));
-lightc/lifecycle.h: void lc_lifecycle_enable_shutdown_signals(void);
+lightc/lifecycle.h: void lc_exit_by_signal(int signo) __attribute__((noreturn));
+lightc/lifecycle.h: [[nodiscard]] lc_result lc_lifecycle_enable_shutdown_signals(void);
+lightc/lifecycle.h: [[nodiscard]] lc_result lc_lifecycle_enable_shutdown_signals_ex(uint32_t flags);
+lightc/lifecycle.h: [[nodiscard]] lc_result lc_lifecycle_shutdown_fd(uint32_t flags);
 lightc/log.h: typedef enum { LC_LOG_DEBUG = 0, ... } lc_log_level;
 lightc/log.h: typedef enum { LC_LOG_ERROR = 3, ... } lc_log_level;
 lightc/log.h: typedef enum { LC_LOG_FORMAT_JSON = 1, ... } lc_log_format;
@@ -469,7 +472,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_create_signal_fd(int32_t fd,
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_create_timer_fd(int32_t clock_id, int32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_device_control(int32_t fd, uint64_t request, void *arg);
 lightc/syscall.h: static inline lc_sysret lc_kernel_duplicate_fd(int32_t old_fd, int32_t new_fd, int32_t flags);
-lightc/syscall.h: static inline lc_sysret lc_kernel_execute(const char *path, char *const argv[], char *const envp[]);
+lightc/syscall.h: lc_sysret lc_kernel_execute(const char *path, char *const argv[], char *const envp[]);
 lightc/syscall.h: static inline lc_sysret lc_kernel_execveat(int32_t dirfd, const char *path, char *const argv[], char *const envp[], int32_t flags);
 lightc/syscall.h: static inline _Noreturn void lc_kernel_exit(int32_t code);
 lightc/syscall.h: static inline lc_sysret lc_kernel_faccessat2(int32_t dirfd, const char *path, int32_t mode, int32_t flags);
@@ -539,6 +542,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_unmap_memory(void *addr, siz
 lightc/syscall.h: static inline lc_sysret lc_kernel_unshare(int32_t flags);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_utimensat(int32_t dirfd, const char *path, const lc_timespec times[2], int32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_wait_for_child(int32_t pid, int32_t *status, int32_t options);
+lightc/syscall.h: static inline lc_sysret lc_kernel_wait_for_signal(const uint64_t *mask, void *info, const lc_timespec *timeout);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_waitid(int32_t idtype, int32_t id, lc_child_info *info, int32_t options, lc_resource_usage *usage);
 lightc/syscall.h: static inline lc_sysret lc_kernel_write_all(int32_t fd, const void *buf, size_t count);
 lightc/syscall.h: static inline lc_sysret lc_kernel_write_bytes(int32_t fd, const void *buf, size_t count);

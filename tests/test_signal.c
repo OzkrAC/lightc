@@ -851,8 +851,217 @@ static void test_signal_action_failed_install_keeps_handler(void) {
 }
 #endif
 
+/* ===== lc_kernel_wait_for_signal: rt_sigtimedwait ===== */
+
+static uint64_t bit_of(int signo) {
+    return (uint64_t)1 << (signo - 1);
+}
+
+/* It takes a blocked signal of its set that is pending, the lowest first,
+ * with its siginfo_t, and leaves one outside the set pending; with none
+ * pending, {0, 0} gives -EAGAIN at once, and a timeout at its end. */
+static void test_wait_for_signal_takes_pending_signals(void) {
+    uint64_t set = bit_of(SIGUSR1) | bit_of(SIGUSR2);
+    uint64_t blocked = set | bit_of(SIGINT);
+    TEST_REQUIRE(lc_kernel_set_signal_mask(LC_SIG_BLOCK, &blocked, NULL) == 0);
+
+    lc_timespec now = { 0, 0 };
+    TEST_ASSERT_EQ(lc_kernel_wait_for_signal(&set, NULL, &now), -LC_ERR_AGAIN);
+
+    int32_t pid = lc_kernel_get_process_id();
+    TEST_REQUIRE(lc_kernel_send_signal(pid, SIGUSR2) == 0);
+    TEST_REQUIRE(lc_kernel_send_signal(pid, SIGINT) == 0);
+    TEST_REQUIRE(lc_kernel_send_signal(pid, SIGUSR1) == 0);
+
+    siginfo_t info = { 0 };
+    TEST_ASSERT_EQ(lc_kernel_wait_for_signal(&set, &info, NULL), SIGUSR1);
+    TEST_ASSERT_EQ(info.si_signo, SIGUSR1);
+    TEST_ASSERT_EQ(info.si_code, SI_USER);
+    TEST_ASSERT_EQ(lc_kernel_wait_for_signal(&set, NULL, &now), SIGUSR2);
+    TEST_ASSERT_EQ(lc_kernel_wait_for_signal(&set, NULL, &now), -LC_ERR_AGAIN);
+
+    /* SIGINT is not in the set: still pending, for a wait that takes it. */
+    uint64_t sigint = bit_of(SIGINT);
+    TEST_ASSERT_EQ(lc_kernel_wait_for_signal(&sigint, NULL, &now), SIGINT);
+
+    lc_timespec moment = { 0, 10 * 1000 * 1000 };
+    int64_t start = lc_time_start_timer();
+    TEST_ASSERT_EQ(lc_kernel_wait_for_signal(&set, NULL, &moment), -LC_ERR_AGAIN);
+    TEST_ASSERT(lc_time_elapsed_milliseconds(start) >= 9);
+}
+
+/* ===== The re-raise of lc_exit_by_signal ===== */
+
+#include "../src/signal_internal.h"
+
+/* The signals whose default action ends the process are all but SIGCHLD,
+ * SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG and SIGWINCH. */
+static void test_signal_default_ends_process(void) {
+    uint64_t spared = bit_of(SIGCHLD) | bit_of(SIGCONT) | bit_of(SIGSTOP) | bit_of(SIGTSTP) |
+                      bit_of(SIGTTIN) | bit_of(SIGTTOU) | bit_of(SIGURG) | bit_of(SIGWINCH);
+    for (int signo = 1; signo <= LC_SIGNAL_MAX; signo++)
+        TEST_ASSERT_EQ(lc_signal_default_ends_process(signo), (spared & bit_of(signo)) == 0);
+    TEST_ASSERT(!lc_signal_default_ends_process(0));
+    TEST_ASSERT(!lc_signal_default_ends_process(-1));
+    TEST_ASSERT(!lc_signal_default_ends_process(LC_SIGNAL_MAX + 1));
+}
+
+#define RERAISE_RETURNED 7
+
+static void reraise_child(int signo, bool handle) {
+    if (handle) {
+        (void)lc_signal_handle(signo, dummy_handler);
+        (void)lc_signal_block(signo);
+    }
+    lc_signal_raise_default(signo);
+    lc_kernel_exit(RERAISE_RETURNED);
+}
+
+/* Wait for child pid: its wait status. */
+static int32_t reap_status(lc_sysret pid) {
+    int32_t status = -1;
+    while (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == -LC_ERR_INTR) {}
+    return status;
+}
+
+/* It ends the process by the signal, from a handled and blocked one too,
+ * and returns for one whose default action does not end it: SIGTSTP, which
+ * would stop it, among them. */
+static void test_signal_raise_default(void) {
+    static const struct { int signo; bool handle; int32_t status; } cases[] = {
+        { SIGUSR1, false, SIGUSR1 },
+        { SIGTERM, true,  SIGTERM },
+        { SIGKILL, false, SIGKILL },
+        { SIGCHLD, true,  RERAISE_RETURNED << 8 },
+        { SIGTSTP, false, RERAISE_RETURNED << 8 },
+        { SIGWINCH, false, RERAISE_RETURNED << 8 },
+        { 0,       false, RERAISE_RETURNED << 8 },
+        { 65,      false, RERAISE_RETURNED << 8 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        lc_sysret pid = lc_kernel_fork();
+        TEST_REQUIRE(pid >= 0);
+        if (pid == 0) reraise_child(cases[i].signo, cases[i].handle);
+        int32_t status = reap_status(pid);
+        if (status != cases[i].status) {
+            _test_print_text("  signal ");
+            lc_print_signed(TEST_FD, cases[i].signo);
+            _test_print_text(": wait status ");
+            lc_print_signed(TEST_FD, status);
+            lc_print_newline(TEST_FD);
+        }
+        TEST_ASSERT_EQ(status, cases[i].status);
+    }
+}
+
+/* ===== Without lifecycle.o, fork, clone and exec keep the mask =====
+ *
+ * This suite never uses the lifecycle, so it links no lifecycle.o, as
+ * lightbox does not: process.c's weak references to it are 0, and
+ * lc_kernel_fork, lc_kernel_clone and lc_kernel_execute leave the mask
+ * alone, the shutdown signals blocked by the program among it. The image
+ * is the suite itself, re-executed with REPORT_MASK_MODE, which writes its
+ * mask to a pipe; under qemu-user without a binfmt handler that exec fails
+ * with ENOEXEC, and that part skips.
+ */
+
+[[gnu::weak]] void lc_lifecycle_fork_child(void);
+[[gnu::weak]] uint64_t lc_lifecycle_blocked_signals(void);
+
+#define REPORT_MASK_MODE "--report-mask"
+
+static uint64_t mask_now(void) {
+    uint64_t mask = 0;
+    (void)lc_kernel_set_signal_mask(LC_SIG_BLOCK, NULL, &mask);
+    return mask;
+}
+
+static int report_mask(const char *fd_text) {
+    int32_t fd = 0;
+    for (const char *c = fd_text; *c != '\0'; c++) {
+        if (*c < '0' || *c > '9' || fd > 100000) return 2;
+        fd = fd * 10 + (*c - '0');
+    }
+    uint64_t mask = mask_now();
+    return lc_kernel_write_bytes(fd, &mask, sizeof mask) == (lc_sysret)sizeof mask ? 0 : 3;
+}
+
+static uint8_t keep_clone_stack[64 * 1024];
+static volatile uint64_t *keep_masks;     /* in a MAP_SHARED page */
+
+static int keep_clone_fn(void *arg) {
+    (void)arg;
+    keep_masks[1] = mask_now();
+    return 0;
+}
+
+static void test_without_lifecycle_fork_clone_and_exec_keep_the_mask(void) {
+    TEST_ASSERT(lc_lifecycle_fork_child == NULL);       /* no lifecycle.o */
+    TEST_ASSERT(lc_lifecycle_blocked_signals == NULL);
+
+    void *page = lc_kernel_map_memory(NULL, 4096, PROT_READ | PROT_WRITE,
+                                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(page != MAP_FAILED);
+    keep_masks = page;
+    uint64_t blocked = bit_of(SIGTERM) | bit_of(SIGINT) | bit_of(SIGUSR1);
+    TEST_REQUIRE(lc_kernel_set_signal_mask(LC_SIG_BLOCK, &blocked, NULL) == 0);
+    uint64_t mask = mask_now();
+
+    lc_sysret pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        keep_masks[0] = mask_now();
+        lc_kernel_exit(0);
+    }
+    TEST_ASSERT_EQ(reap_status(pid), 0);
+    pid = lc_kernel_clone(SIGCHLD, keep_clone_stack + sizeof keep_clone_stack, keep_clone_fn, NULL);
+    TEST_REQUIRE(pid > 0);
+    TEST_ASSERT_EQ(reap_status(pid), 0);
+    TEST_ASSERT_EQ(keep_masks[0], mask);
+    TEST_ASSERT_EQ(keep_masks[1], mask);
+
+    char *none[] = { NULL };
+    char *nothing[] = { "/nonexistent-lightc", NULL };
+    TEST_ASSERT_EQ(lc_kernel_execute("/nonexistent-lightc", nothing, none), -LC_ERR_NOENT);
+    TEST_ASSERT_EQ(mask_now(), mask);
+
+    int32_t fds[2];
+    TEST_REQUIRE(lc_kernel_create_pipe(fds, 0) == 0);
+    char fd_text[12];
+    int32_t length = 0;
+    for (int32_t fd = fds[1]; length == 0 || fd > 0; fd /= 10) fd_text[length++] = (char)('0' + fd % 10);
+    for (int32_t i = 0; i < length / 2; i++) {
+        char c = fd_text[i];
+        fd_text[i] = fd_text[length - 1 - i];
+        fd_text[length - 1 - i] = c;
+    }
+    fd_text[length] = '\0';
+    pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        char *argv[] = { "/proc/self/exe", REPORT_MASK_MODE, fd_text, NULL };
+        lc_sysret r = lc_kernel_execute("/proc/self/exe", argv, none);
+        lc_kernel_exit(r == -LC_ERR_NOEXEC ? 77 : 1);
+    }
+    (void)lc_kernel_close_file(fds[1]);
+    int32_t status = reap_status(pid);
+    uint64_t image = 0;
+    lc_sysret got = lc_kernel_read_bytes(fds[0], &image, sizeof image);
+    (void)lc_kernel_close_file(fds[0]);
+    if (status == 77 << 8)
+        TEST_SKIP("cannot re-execute the suite binary, execve(/proc/self/exe) = -8 "
+                  "(ENOEXEC: no binfmt handler for this arch?)");
+    TEST_ASSERT_EQ(status, 0);
+    TEST_ASSERT_EQ(got, (lc_sysret)sizeof image);
+    /* The standard signals: qemu-user keeps real-time ones of its own. */
+    TEST_ASSERT_EQ(image & 0x7fffffff, mask & 0x7fffffff);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
+    if (argc > 2 && lc_string_equal(argv[1], lc_string_length(argv[1]),
+                                    REPORT_MASK_MODE, sizeof(REPORT_MASK_MODE) - 1))
+        return report_mask(argv[2]);
     test_init(argc, argv);
 
     TEST_RUN(test_signal_handle_register);
@@ -878,6 +1087,11 @@ int main(int argc, char **argv, char **envp) {
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_signal_action_failed_install_keeps_handler);
 #endif
+
+    TEST_RUN(test_wait_for_signal_takes_pending_signals);
+    TEST_RUN(test_signal_default_ends_process);
+    TEST_RUN(test_signal_raise_default);
+    TEST_RUN(test_without_lifecycle_fork_clone_and_exec_keep_the_mask);
 
     return test_main();
 }

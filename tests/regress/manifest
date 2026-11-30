@@ -102,3 +102,7 @@ DOC-thread-result       gating
 # 2.16: the ordered loop teardown
 xm-destroy-inflight-unmap gating
 LIO-shutdown-leak       gating
+
+# 2.11: the shutdown signals taken in normal context, and re-raised
+RT-shutdown-in-signal   gating
+RT-shutdown-status      gating

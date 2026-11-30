@@ -215,6 +215,18 @@ struct iovec {
 /* SIGIO's other name, which the kernel's tables use */
 #define SIGPOLL  29
 
+/* The signals whose default action does not end the process, beside
+ * SIGCHLD of <lightc/syscall.h> (signal(7)): SIGCONT, SIGURG and SIGWINCH
+ * are ignored, and SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU stop it. The
+ * re-raise of lc_exit_by_signal sends none of them. */
+#define SIGCONT   18
+#define SIGSTOP   19
+#define SIGTSTP   20
+#define SIGTTIN   21
+#define SIGTTOU   22
+#define SIGURG    23
+#define SIGWINCH  28
+
 /*
  * siginfo_t (<asm-generic/siginfo.h>), which the kernel gives a handler
  * installed with SA_SIGINFO: 128 bytes on both arches. After si_code comes

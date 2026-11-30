@@ -118,6 +118,10 @@ syscall timerfd_settime    286     86       4
 syscall tgkill             234     131      3
 syscall sigaltstack        131     132      2
 
+# a wait that takes a blocked signal, with no handler and no fd (the
+# shutdown watcher of <lightc/lifecycle.h>)
+syscall rt_sigtimedwait    128     137      4
+
 # filesystems
 syscall mount              165     40       5
 syscall umount2            166     39       2

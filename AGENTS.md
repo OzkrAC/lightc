@@ -15,7 +15,7 @@ When lightc lacks something general, add it to lightc rather than to the program
 ## Conventions
 
 - **Two error conventions.** The `lc_kernel_*` wrappers and `lc_syscall0` to `lc_syscall6` return `lc_sysret`, the kernel's result: a negative errno on failure. The modules return `lc_result` or `lc_result_ptr`, whose `.error` holds a positive errno, or a library code from 4096 up, and is 0 on success. `lc_result_from_sysret` converts the first to the second. The Errors column of `api/index.md` gives each function's.
-- **Two layers.** `lc_kernel_*` wrap system calls directly, inline in `include/lightc/syscall.h`, but for `lc_kernel_fork` and `lc_kernel_clone`, which are in `src/process.c` and run the heap's fork hooks around their clone. The modules, `lc_<module>_*` and lightio's `lio_*`, are built on them. The Layer column gives each function's.
+- **Two layers.** `lc_kernel_*` wrap system calls directly, inline in `include/lightc/syscall.h`, but for `lc_kernel_fork` and `lc_kernel_clone`, which are in `src/process.c` and run the heap's fork hooks around their clone, and `lc_kernel_execute`, which is there too and unblocks the shutdown signals that the lifecycle blocked before its execve. The modules, `lc_<module>_*` and lightio's `lio_*`, are built on them. The Layer column gives each function's.
 - **Every public function has a comment right above its declaration**, whose first sentence says what it does. That sentence is its purpose in the index, and `tools/api-snapshot.sh` stops on a public function without one.
 - **A result that must be checked is `[[nodiscard]]`.**
 - **A new wrapper passes every argument the system call takes.**

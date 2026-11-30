@@ -122,14 +122,14 @@ One thread owns an exit: the first to call `lc_exit`, or to return from `main`. 
 ```c
 [[nodiscard]] lc_result lc_atexit(lc_atexit_func func);
 ```
-Register `func` (a `void (*)(void)`) to run at `lc_exit`, or when `main` returns, before the handlers registered before it. Up to `LC_MAX_ATEXIT_HANDLERS` (32) may be registered at a time. Returns `LC_ERR_FULL` when the table is full, `LC_ERR_INVAL` for `NULL`, and `LC_ERR_BUSY` once an exit has begun on another thread, registering nothing. A handler may register another while the handlers run: it takes the slot that the running handler freed, and runs next. It blocks every signal of the calling thread while it takes the slot and stores `func`, so that a shutdown signal's handler cannot run `lc_exit` with the slot taken and empty.
+Register `func` (a `void (*)(void)`) to run at `lc_exit`, or when `main` returns, before the handlers registered before it. Up to `LC_MAX_ATEXIT_HANDLERS` (32) may be registered at a time. Returns `LC_ERR_FULL` when the table is full, `LC_ERR_INVAL` for `NULL`, and `LC_ERR_BUSY` once an exit has begun on another thread, registering nothing. A handler may register another while the handlers run: it takes the slot that the running handler freed, and runs next. It blocks every signal of the calling thread while it takes the slot and stores `func`, so that a signal handler cannot run `lc_exit` with the slot taken and empty.
 :::
 
 :::member{#lc_exit}
 ```c
 void lc_exit(int code) __attribute__((noreturn));
 ```
-Run the registered handlers in last-in-first-out order, then `exit_group(code)`. Each handler runs **exactly once**. The calling thread becomes the exit's owner, unless another thread already is: then it blocks every signal and ends itself alone, with `SYS_exit`, and the owner finishes the handlers and ends the process with its own code. Re-entry on the owner's thread, from a handler or a signal handler, goes on with the handlers that are left, and ends the process with the new code: a handler that a signal handler interrupted so does not resume; the [shutdown signals](contracts.html#exit) are ignored once an exit has begun. A `return` from `main` does the same as `lc_exit` with its value.
+Run the registered handlers in last-in-first-out order, then `exit_group(code)`. Each handler runs **exactly once**. The calling thread becomes the exit's owner, unless another thread already is: then it blocks every signal and ends itself alone, with `SYS_exit`, and the owner finishes the handlers and ends the process with its own code. Re-entry on the owner's thread, from a handler or a signal handler, goes on with the handlers that are left, and ends the process with the new code: a handler that a signal handler interrupted so does not resume. Once an exit has begun, a [shutdown signal](#shutdown) that comes ends the process at once. A `return` from `main` does the same as `lc_exit` with its value.
 :::
 
 :::member{#lc_atfork}
@@ -138,6 +138,36 @@ Run the registered handlers in last-in-first-out order, then `exit_group(code)`.
                                   lc_atfork_func child);
 ```
 Register three hooks, each a `void (*)(void)`, to run around each fork of `lc_kernel_fork`, and each clone of `lc_kernel_clone` without `CLONE_VM`, as `pthread_atfork`'s run around `fork`. `prepare` runs on the forking thread before the clone, the last registered first, before the heap's own fork hook takes the heap's locks. `parent` runs in the parent after the clone, whether it made a child or failed, once the heap's hook has released them, and `child` runs in the child, on its one thread, after the heap's child hook: before `lc_kernel_fork` returns 0 there, or on the child's stack before `lc_kernel_clone`'s function. Both run in the order of registration. So each may allocate, log and make system calls. Any of the three may be `NULL`, but not all, which gives `LC_ERR_INVAL`. Up to `LC_MAX_ATFORK_HANDLERS` (16) may be registered, and none removed: past that it returns `LC_ERR_FULL`. A child keeps its parent's. Threads may register at once, and while another thread forks: a fork that begins after the call has returned runs the hooks, and one that began before runs none of them, so a hook that a hook registers runs from the next fork. It blocks every signal of the calling thread while it takes and fills its slot. A hook must not fork, and the prepare hooks of forks on two threads may run at the same time: [Fork](contracts.html#fork) says why.
+:::
+
+### Shutdown signals {#shutdown}
+
+SIGTERM, from a supervisor, and SIGINT, from a Ctrl-C, are how a program is asked to stop. `lc_lifecycle_enable_shutdown_signals` makes them run the [exit handlers](#exit) in normal context, never in a signal handler: it blocks them in the calling thread, from which every later thread inherits the block, and starts a watcher, a thread of `lc_thread_create` that waits for them with `rt_sigtimedwait`. When one is sent to the process, the watcher takes it and calls `lc_exit_by_signal` with it, which runs the handlers on the watcher's stack, while the code the signal came in the middle of goes on: a handler may allocate, log, and take a lock that code holds, as it waits for it as any thread does. The process then ends by that signal, so its parent's wait gives `WIFSIGNALED` with it, and a shell stops a script on a Ctrl-C.
+
+A shutdown signal that comes once an exit has begun, whether a shutdown signal, `lc_exit` or a return from `main` began it, ends the process at once by its default action: a second Ctrl-C ends an exit whose handler waits for ever. Those already pending as the watcher's exit begins come with the first. A program that waits for its signals in an event loop of its own takes them from `lc_lifecycle_shutdown_fd`'s signalfd instead, and calls `lc_exit_by_signal` itself.
+
+The setup refuses, with `LC_ERR_BUSY`, while any other `lc_thread` runs: such a thread kept the mask it had, and a signal could go to it, to its default action or to a handler in the middle of whatever it was doing. So call it from `main` before making threads. A thread made another way, by a raw `clone` or `lc_kernel_clone` with `CLONE_VM`, is not counted, and must block the signals itself. The block does not reach other processes: the child of `lc_kernel_fork`, and of `lc_kernel_clone` without `CLONE_VM`, starts with the signals as they were before it, and so does an image that `lc_kernel_execute` starts; in a program that never sets them up, its forks and execs leave its mask alone and make no system call for it, and one that never uses the lifecycle, as lightbox, links no `lifecycle.o` for them. [Fork](contracts.html#fork) gives the rest.
+
+:::member{#lc_lifecycle_enable_shutdown_signals}
+```c
+[[nodiscard]] lc_result lc_lifecycle_enable_shutdown_signals(void);
+[[nodiscard]] lc_result lc_lifecycle_enable_shutdown_signals_ex(uint32_t flags);
+```
+Make SIGTERM and SIGINT, and SIGHUP too when `flags` has `LC_SHUTDOWN_HANGUP`, run the exit handlers on the watcher and end the process by the signal. Returns once the watcher runs. `LC_ERR_BUSY` while another `lc_thread` runs, one that has not returned from its function or that ended itself with `SYS_exit` and was not joined, and also when the caller is an `lc_thread`, as the main thread runs beside it. `LC_ERR_ALREADY` for a second call of either, or after `lc_lifecycle_shutdown_fd`: the watcher is an `lc_thread` itself. `LC_ERR_INVAL` for another flag. When the watcher cannot be made, its error, with the mask as it was. Each changes nothing when it fails. A handler the program installs for one of the signals no longer runs, and each is reset to `SIG_DFL` once the watcher's exit begins, but one the program ignores, as a shell has a background job ignore SIGINT, which never comes. A signal sent to one thread alone, with `tgkill`, stays pending there and is not taken.
+:::
+
+:::member{#lc_lifecycle_shutdown_fd}
+```c
+[[nodiscard]] lc_result lc_lifecycle_shutdown_fd(uint32_t flags);
+```
+Block the shutdown signals as `lc_lifecycle_enable_shutdown_signals` does, refusing as it does, but start no watcher: `.value` is a signalfd that reads them, for an event loop that reads it with `lc_signal_fd_read` beside its other fds, or a supervisor that drops privileges and passes the signal on to its children before it ends. `flags` takes `LC_SHUTDOWN_HANGUP`, and `LC_SIGNAL_FD_NONBLOCK` and `LC_SIGNAL_FD_INHERIT` as `lc_signal_fd_create` does; the fd is close-on-exec unless it has the last. It is the program's: lightc never reads or closes it, and a child of fork keeps it.
+:::
+
+:::member{#lc_exit_by_signal}
+```c
+void lc_exit_by_signal(int signo) __attribute__((noreturn));
+```
+Run the exit handlers, then end the process by `signo`, as its default action does. As `lc_exit`, the calling thread becomes the exit's owner, or goes on with the handlers when it owns the exit already. When the shutdown signals are set up, it first takes those that are pending, and unblocks those the setup blocked in its own thread, reset to `SIG_DFL` but for an ignored one, so that one that comes while the handlers run ends the process at once. Then it resets `signo` to `SIG_DFL`, unblocks it and sends it to its own thread with `tgkill`: the process ends by it, with a core for a signal whose default action dumps one. For SIGCHLD, SIGCONT, SIGURG, SIGWINCH, SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, whose default action ends no process, for a number outside 1 to `LC_SIGNAL_MAX`, and when the process lives on, as the init of a pid namespace does, which the kernel spares a signal it sends itself under `SIG_DFL`, it ends it with `exit_group(128 + signo)`, the status a shell gives a process that `signo` ended. On a thread that does not own an exit another thread has begun, it runs no handler and ends the process at once.
 :::
 
 ## The syscall layer {#syscalls}

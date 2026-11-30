@@ -58,7 +58,11 @@ typedef void (*lc_crash_handler)(int signo);
 /* Install a handler for the crash signals: SIGSEGV, SIGBUS and SIGABRT. */
 void lc_on_crash(lc_crash_handler handler);
 
-/* Install a handler for the shutdown signals: SIGTERM and SIGINT. */
+/* Install a handler for the shutdown signals: SIGTERM and SIGINT. It runs
+ * as a signal handler, on whatever thread the signal interrupts, so it may
+ * call only what a handler may. Once lc_lifecycle_enable_shutdown_signals
+ * or lc_lifecycle_shutdown_fd of <lightc/lifecycle.h> has set the signals
+ * up, which blocks them, it no longer runs. */
 void lc_on_shutdown(lc_signal_handler handler);
 
 /* Ignore a signal */

@@ -539,6 +539,12 @@ static void case_lc_kernel_execveat(void) {
     (void)lc_kernel_execveat(-1, "", none, none, AT_EMPTY_PATH);
 }
 static void case_lc_kernel_ppoll(void) { lc_timespec ts = { 0, 0 }; enter(); (void)lc_kernel_ppoll(NULL, 0, &ts, NULL, 0); }
+static void case_lc_kernel_wait_for_signal(void) {
+    uint64_t none = 0;
+    lc_timespec now = { 0, 0 };
+    enter();
+    (void)lc_kernel_wait_for_signal(&none, NULL, &now);
+}
 
 /* lightc/io.h */
 
@@ -896,6 +902,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_fcntl_pointer), CASE(lc_kernel_statfs), CASE(lc_kernel_fstatfs),
     CASE(lc_kernel_memfd_create), CASE(lc_kernel_execveat),
     CASE(lc_kernel_ppoll),
+    CASE(lc_kernel_wait_for_signal),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),

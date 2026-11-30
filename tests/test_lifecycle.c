@@ -1,9 +1,10 @@
 /*
- * test_lifecycle.c — tests for lightc atexit registration, lc_exit and
- * returning from main.
+ * test_lifecycle.c — tests for lightc atexit registration, lc_exit,
+ * returning from main, lc_atfork, and the shutdown signals.
  *
- * lc_exit and returning from main end the process, so those tests run in
- * a child: a forked one for lc_exit, a re-executed one for main.
+ * lc_exit, returning from main and the shutdown signals end the process,
+ * so those tests run in a child: a forked one for lc_exit and the signals,
+ * a re-executed one for main and for the mask an exec'd image starts with.
  */
 
 #include "test.h"
@@ -57,43 +58,6 @@ static void test_exit_reentrancy_guard(void) {
 
     TEST_ASSERT_EQ(exit_counter[0], 1);  /* handler ran exactly once */
 
-    lc_kernel_unmap_memory(page, 4096);
-}
-
-/* ===== Shutdown signals =====
- *
- * lc_lifecycle_enable_shutdown_signals makes SIGTERM and SIGINT run the
- * exit handlers, through lc_exit(0). A forked child enables them and sends
- * itself SIGTERM. Its exit handler sends it SIGINT, which comes while the
- * handlers run and must be ignored, so that the handler goes on. */
-static volatile int32_t *shutdown_counter;   /* [0] handler starts, [1] handler ends */
-
-static void shutdown_exit_handler(void) {
-    shutdown_counter[0]++;
-    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGINT);
-    shutdown_counter[1]++;
-}
-
-static void test_shutdown_signal_runs_handlers(void) {
-    void *page = lc_kernel_map_memory(NULL, 4096, PROT_READ | PROT_WRITE,
-                                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    TEST_REQUIRE(page != MAP_FAILED);
-    shutdown_counter = (volatile int32_t *)page;
-
-    lc_sysret pid = lc_kernel_fork();
-    TEST_REQUIRE(pid >= 0);
-    if (pid == 0) {
-        (void)lc_atexit(shutdown_exit_handler);
-        lc_lifecycle_enable_shutdown_signals();
-        (void)lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGTERM);
-        lc_kernel_exit(99);   /* not reached: the SIGTERM exits */
-    }
-    int32_t status = -1;
-    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
-    TEST_ASSERT_EQ(status & 0x7f, 0);   /* not ended by a signal */
-    TEST_ASSERT_EQ(status, 0);          /* lc_exit(0) */
-    TEST_ASSERT_EQ(shutdown_counter[0], 1);
-    TEST_ASSERT_EQ(shutdown_counter[1], 1);   /* the SIGINT did not end it early */
     lc_kernel_unmap_memory(page, 4096);
 }
 
@@ -1172,6 +1136,741 @@ static void test_atfork_registers_beside_threads_and_forks(void) {
     TEST_ASSERT_EQ(failed, 0);
 }
 
+/* ===== Shutdown signals =====
+ *
+ * lc_lifecycle_enable_shutdown_signals blocks SIGTERM and SIGINT, and
+ * SIGHUP on opt-in, and starts a watcher thread, which takes the first
+ * that the process is sent and calls lc_exit_by_signal with it: the exit
+ * handlers run on the watcher, and the process ends by the signal. Each
+ * test forks a child that sets the signals up and is to end, and that
+ * notes in a page it shares with the test what its handlers did and what
+ * it saw. Every wait of a child, and of the test for it, is bounded, by
+ * SHUTDOWN_WAIT_MS and SHUTDOWN_REAP_MS: a child that is still waiting
+ * then exits with SHUTDOWN_NOT_ENDED.
+ */
+
+#define SHUTDOWN_WAIT_MS        3000
+#define SHUTDOWN_REAP_MS        6000
+#define SHUTDOWN_NOT_ENDED      99      /* the child's wait to be ended ran out */
+#define SHUTDOWN_SETUP_FAILED   98      /* the child could not set its test up */
+#define SHUTDOWN_SKIPPED        77      /* the child could not exec its image (ENOEXEC) */
+
+typedef struct {
+    _Atomic(int32_t)  started;          /* exit handlers that began */
+    _Atomic(int32_t)  finished;         /* those that ran to their end */
+    _Atomic(int32_t)  handler_tid;      /* the thread the last of them ran on */
+    _Atomic(int32_t)  main_tid;         /* the child's main thread */
+    _Atomic(int32_t)  error;            /* what a call of the child returned */
+    _Atomic(int32_t)  errors[4];
+    _Atomic(int32_t)  signal;           /* a signal the child read */
+    _Atomic(int32_t)  statuses[4];      /* wait statuses of the child's children */
+    _Atomic(int32_t)  runs[4];          /* runs of a handler, by process */
+    _Atomic(uint64_t) masks[4];         /* masks the child and its children read */
+    _Atomic(int32_t)  trail_length;
+    _Atomic(int32_t)  trail[8];         /* the handlers that ran, in order */
+} shutdown_record;
+
+static shutdown_record *shut;
+
+static bool shutdown_map(void) {
+    void *page = lc_kernel_map_memory(NULL, sizeof(shutdown_record), PROT_READ | PROT_WRITE,
+                                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return false;
+    shut = page;
+    return true;
+}
+
+/* The bit of signal signo in a mask. */
+static uint64_t sig_bit(int signo) {
+    return (uint64_t)1 << (signo - 1);
+}
+
+#define SHUTDOWN_BITS (sig_bit(LC_SIGTERM) | sig_bit(LC_SIGINT))
+
+/* The calling thread's mask, as rt_sigprocmask reads it. */
+static uint64_t current_mask(void) {
+    uint64_t mask = 0;
+    (void)lc_kernel_set_signal_mask(LC_SIG_BLOCK, NULL, &mask);
+    return mask;
+}
+
+/* Wait, for at most SHUTDOWN_WAIT_MS, for a signal to end the process,
+ * then exit with SHUTDOWN_NOT_ENDED. */
+static _Noreturn void shutdown_wait_to_be_ended(void) {
+    lc_time_sleep_milliseconds(SHUTDOWN_WAIT_MS);
+    lc_kernel_exit(SHUTDOWN_NOT_ENDED);
+}
+
+/* Fork a child that runs body, which ends it, and wait for it for at most
+ * SHUTDOWN_REAP_MS: its wait status, -1 when it had to be killed, or -2
+ * when it could not be forked. */
+static int32_t shutdown_run(void (*body)(void)) {
+    lc_sysret pid = lc_kernel_fork();
+    if (pid < 0) return -2;
+    if (pid == 0) {
+        body();
+        lc_kernel_exit(SHUTDOWN_NOT_ENDED);
+    }
+    int64_t start = lc_time_start_timer();
+    for (;;) {
+        int32_t status = 0;
+        lc_sysret r = lc_kernel_wait_for_child((int32_t)pid, &status, WNOHANG);
+        if (r == pid) return status;
+        if (r < 0 || lc_time_elapsed_milliseconds(start) >= SHUTDOWN_REAP_MS) {
+            (void)lc_kernel_send_signal((int32_t)pid, SIGKILL);
+            (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+            return -1;
+        }
+        lc_time_sleep_microseconds(50);
+    }
+}
+
+/* Reap a child of the child, with no bound: the test's own bound covers it. */
+static int32_t shutdown_reap(lc_sysret pid) {
+    int32_t status = -1;
+    if (pid <= 0) return -2;
+    while (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == -LC_ERR_INTR) {}
+    return status;
+}
+
+/* The signal that ended a child, or 0 when it exited or was not reaped. */
+static int32_t ended_by(int32_t status) {
+    if (status < 0) return 0;
+    int32_t signo = status & 0x7f;
+    return signo == 0x7f ? 0 : signo;
+}
+
+/* Print how a child ended, when a check of it is to fail. */
+static void shutdown_print_status(const char *what, int32_t status) {
+    _test_print_text("  ");
+    _test_print_text(what);
+    if (status == -1) {
+        _test_print_text(": still running after its bound, so killed\n");
+        return;
+    }
+    if (ended_by(status) != 0) {
+        _test_print_text(": killed by signal ");
+        lc_print_signed(TEST_FD, ended_by(status));
+    } else {
+        _test_print_text(": exited with status ");
+        lc_print_signed(TEST_FD, (status >> 8) & 0xff);
+    }
+    lc_print_newline(TEST_FD);
+}
+
+static void shutdown_note(int32_t which) {
+    int32_t n = atomic_fetch_add(&shut->trail_length, 1);
+    if (n < 8) atomic_store(&shut->trail[n], which);
+}
+
+/* An exit handler that notes that it ran, and on which thread. */
+static void shutdown_handler(void) {
+    atomic_fetch_add(&shut->started, 1);
+    atomic_store(&shut->handler_tid, lc_kernel_get_thread_id());
+    atomic_fetch_add(&shut->finished, 1);
+}
+
+/* --- A shutdown signal runs the handlers on the watcher, and ends the
+ * process by that signal --- */
+
+static int32_t shutdown_signo;      /* the signal the child sends itself */
+static uint32_t shutdown_flags;     /* the flags it sets the signals up with */
+
+static void child_sends_itself_a_shutdown_signal(void) {
+    atomic_store(&shut->main_tid, lc_kernel_get_thread_id());
+    if (lc_atexit(shutdown_handler).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    lc_result r = lc_lifecycle_enable_shutdown_signals_ex(shutdown_flags);
+    atomic_store(&shut->error, r.error);
+    if (r.error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), shutdown_signo);
+    shutdown_wait_to_be_ended();
+}
+
+/* Run that child for signo and flags: its wait status. */
+static int32_t shutdown_by(int32_t signo, uint32_t flags) {
+    atomic_store(&shut->started, 0);
+    atomic_store(&shut->finished, 0);
+    atomic_store(&shut->handler_tid, 0);
+    shutdown_signo = signo;
+    shutdown_flags = flags;
+    return shutdown_run(child_sends_itself_a_shutdown_signal);
+}
+
+static void test_shutdown_signal_runs_handlers_on_the_watcher(void) {
+    TEST_REQUIRE(shutdown_map());
+    int32_t status = shutdown_by(LC_SIGTERM, 0);
+    if (ended_by(status) != LC_SIGTERM) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(atomic_load(&shut->error), 0);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGTERM);       /* WIFSIGNALED, with 15 */
+    TEST_ASSERT_EQ(atomic_load(&shut->started), 1);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+    /* On the watcher, not in a handler on the main thread. */
+    TEST_ASSERT(atomic_load(&shut->handler_tid) != 0);
+    TEST_ASSERT(atomic_load(&shut->handler_tid) != atomic_load(&shut->main_tid));
+}
+
+static void test_sigint_ends_the_process_by_sigint(void) {
+    TEST_REQUIRE(shutdown_map());
+    int32_t status = shutdown_by(LC_SIGINT, 0);
+    if (ended_by(status) != LC_SIGINT) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGINT);        /* so a shell stops its script */
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+}
+
+/* SIGHUP is a shutdown signal only with LC_SHUTDOWN_HANGUP: without it, it
+ * keeps its default action, which ends the process with no handler run. */
+static void test_sighup_is_a_shutdown_signal_on_opt_in(void) {
+    TEST_REQUIRE(shutdown_map());
+    int32_t status = shutdown_by(LC_SIGHUP, 0);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGHUP);
+    TEST_ASSERT_EQ(atomic_load(&shut->started), 0);
+
+    status = shutdown_by(LC_SIGHUP, LC_SHUTDOWN_HANGUP);
+    if (ended_by(status) != LC_SIGHUP) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGHUP);
+    TEST_ASSERT_EQ(atomic_load(&shut->started), 1);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+}
+
+/* --- The setup refuses beside an lc_thread, and a second time --- */
+
+static _Atomic(int32_t) busy_release;
+static _Atomic(int32_t) busy_inner_error;
+
+static int32_t busy_waiter(void *arg) {
+    (void)arg;
+    int64_t start = lc_time_start_timer();
+    while (!atomic_load(&busy_release) && lc_time_elapsed_milliseconds(start) < SHUTDOWN_WAIT_MS)
+        lc_time_sleep_milliseconds(1);
+    return 0;
+}
+
+static int32_t busy_enabler(void *arg) {
+    (void)arg;
+    atomic_store(&busy_inner_error, lc_lifecycle_enable_shutdown_signals().error);
+    return 0;
+}
+
+static void test_setup_is_busy_beside_an_lc_thread(void) {
+    uint64_t before = current_mask();
+    TEST_REQUIRE((before & SHUTDOWN_BITS) == 0);
+
+    /* An lc_thread runs: refused, and nothing changed. */
+    lc_thread thread;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, busy_waiter, NULL));
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals().error, LC_ERR_BUSY);
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals_ex(LC_SHUTDOWN_HANGUP).error, LC_ERR_BUSY);
+    TEST_ASSERT_EQ(lc_lifecycle_shutdown_fd(0).error, LC_ERR_BUSY);
+    TEST_ASSERT_EQ(current_mask(), before);
+    atomic_store(&busy_release, 1);
+    lc_thread_join(&thread);
+
+    /* The only lc_thread calls it: the main thread runs beside it. */
+    TEST_REQUIRE_OK(lc_thread_create(&thread, busy_enabler, NULL));
+    lc_thread_join(&thread);
+    TEST_ASSERT_EQ(atomic_load(&busy_inner_error), LC_ERR_BUSY);
+
+    /* None runs: set up, and every later call is refused. */
+    TEST_ASSERT_OK(lc_lifecycle_enable_shutdown_signals());
+    TEST_ASSERT_EQ(current_mask(), before | SHUTDOWN_BITS);
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals().error, LC_ERR_ALREADY);
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals_ex(LC_SHUTDOWN_HANGUP).error, LC_ERR_ALREADY);
+    TEST_ASSERT_EQ(lc_lifecycle_shutdown_fd(0).error, LC_ERR_ALREADY);
+    TEST_ASSERT_EQ(current_mask(), before | SHUTDOWN_BITS);
+
+    /* The watcher is an lc_thread, and others can be made beside it. */
+    atomic_store(&busy_release, 1);
+    TEST_REQUIRE_OK(lc_thread_create(&thread, busy_waiter, NULL));
+    lc_thread_join(&thread);
+}
+
+static void test_setup_refuses_other_flags(void) {
+    uint64_t before = current_mask();
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals_ex(2).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals_ex(UINT32_MAX).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals_ex(LC_SIGNAL_FD_NONBLOCK).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_lifecycle_shutdown_fd(2).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_lifecycle_shutdown_fd((uint32_t)LC_SIGNAL_FD_INHERIT << 1).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(current_mask(), before);
+
+    /* Those set nothing up: one with SIGHUP does, now. */
+    TEST_ASSERT_OK(lc_lifecycle_enable_shutdown_signals_ex(LC_SHUTDOWN_HANGUP));
+    TEST_ASSERT_EQ(current_mask(), before | SHUTDOWN_BITS | sig_bit(LC_SIGHUP));
+}
+
+/* --- lc_lifecycle_shutdown_fd: the program reads the signals --- */
+
+static void child_reads_its_shutdown_fd(void) {
+    atomic_store(&shut->main_tid, lc_kernel_get_thread_id());
+    if (lc_atexit(shutdown_handler).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    lc_result fd = lc_lifecycle_shutdown_fd(LC_SHUTDOWN_HANGUP | LC_SIGNAL_FD_NONBLOCK);
+    atomic_store(&shut->error, fd.error);
+    if (fd.error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    atomic_store(&shut->masks[0], current_mask());
+
+    lc_signal_info info[2];
+    atomic_store(&shut->errors[0], (int32_t)lc_signal_fd_read((int32_t)fd.value, info, 2).value);
+    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGHUP);
+    lc_result got = lc_signal_fd_read((int32_t)fd.value, info, 2);
+    atomic_store(&shut->errors[1], (int32_t)got.value);
+    if (got.error || got.value != 1) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    atomic_store(&shut->signal, (int32_t)info[0].signal);
+    lc_exit_by_signal((int)info[0].signal);
+}
+
+static void test_shutdown_fd_gives_the_signals_to_the_program(void) {
+    TEST_REQUIRE(shutdown_map());
+    int32_t status = shutdown_run(child_reads_its_shutdown_fd);
+    if (ended_by(status) != LC_SIGHUP) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(atomic_load(&shut->error), 0);
+    uint64_t want = SHUTDOWN_BITS | sig_bit(LC_SIGHUP);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[0]) & want, want);
+    TEST_ASSERT_EQ(atomic_load(&shut->errors[0]), 0);    /* none pending, at once */
+    TEST_ASSERT_EQ(atomic_load(&shut->errors[1]), 1);    /* then the one sent */
+    TEST_ASSERT_EQ(atomic_load(&shut->signal), LC_SIGHUP);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGHUP);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+    /* No watcher: the handler ran on the thread that read the fd. */
+    TEST_ASSERT_EQ(atomic_load(&shut->handler_tid), atomic_load(&shut->main_tid));
+}
+
+/* --- lc_exit_by_signal for each kind of signal --- */
+
+static int32_t exit_signo;
+static _Atomic(int32_t) term_handled;   /* the child's, read only by it */
+
+static void on_term(int signo) {
+    (void)signo;
+    atomic_store(&term_handled, 1);
+}
+
+static void child_exits_by_signal(void) {
+    if (lc_atexit(shutdown_handler).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    lc_exit_by_signal(exit_signo);
+}
+
+/* The program handles SIGTERM and blocks it: lc_exit_by_signal still ends
+ * the process by it, and the program's handler does not run. */
+static void child_exits_by_a_handled_blocked_signal(void) {
+    if (lc_atexit(shutdown_handler).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (lc_signal_handle(LC_SIGTERM, on_term).error || lc_signal_block(LC_SIGTERM).error)
+        lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGTERM);   /* pending, blocked */
+    if (atomic_load(&term_handled)) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    lc_exit_by_signal(LC_SIGTERM);
+}
+
+static void test_exit_by_signal_ends_the_process_by_it(void) {
+    TEST_REQUIRE(shutdown_map());
+    /* signo, and the wait status: a signal, or an exit status shifted. */
+    static const struct { int32_t signo; int32_t status; } cases[] = {
+        { LC_SIGUSR1,    LC_SIGUSR1 },
+        { LC_SIGTERM,    LC_SIGTERM },
+        { SIGKILL,       SIGKILL },     /* its action cannot be reset; tgkill ends it */
+        { 40,            40 },          /* a real-time signal: its default ends it */
+        { SIGCHLD,       (128 + SIGCHLD) << 8 },   /* ignored by default: exit_group */
+        { 18,            (128 + 18) << 8 },        /* SIGCONT */
+        { 20,            (128 + 20) << 8 },        /* SIGTSTP, which would stop it */
+        { 19,            (128 + 19) << 8 },        /* SIGSTOP */
+        { 0,             128 << 8 },               /* no signal */
+        { 65,            ((128 + 65) & 0xff) << 8 },
+        { -1,            127 << 8 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        atomic_store(&shut->finished, 0);
+        exit_signo = cases[i].signo;
+        int32_t status = shutdown_run(child_exits_by_signal);
+        if (status != cases[i].status || atomic_load(&shut->finished) != 1) {
+            _test_print_text("  lc_exit_by_signal(");
+            lc_print_signed(TEST_FD, cases[i].signo);
+            _test_print_text(")");
+            shutdown_print_status("", status);
+        }
+        TEST_ASSERT_EQ(status, cases[i].status);
+        TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+    }
+
+    atomic_store(&shut->finished, 0);
+    int32_t status = shutdown_run(child_exits_by_a_handled_blocked_signal);
+    TEST_ASSERT_EQ(status, LC_SIGTERM);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+}
+
+/* --- What comes while the exit runs --- */
+
+/* A handler that sends the process signo, then waits to be ended. */
+static int32_t second_signo;
+
+static void handler_sends_a_second_signal(void) {
+    atomic_fetch_add(&shut->started, 1);
+    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), second_signo);
+    lc_time_sleep_milliseconds(SHUTDOWN_WAIT_MS);
+    atomic_fetch_add(&shut->finished, 1);
+}
+
+/* SIGTERM begins the exit on the watcher; its handler's SIGINT, a second
+ * request, ends the process at once by its default action. */
+static void child_gets_a_second_signal_during_the_exit(void) {
+    second_signo = LC_SIGINT;
+    if (lc_atexit(handler_sends_a_second_signal).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (lc_lifecycle_enable_shutdown_signals().error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGTERM);
+    shutdown_wait_to_be_ended();
+}
+
+static void test_second_shutdown_signal_during_the_exit_ends_it_at_once(void) {
+    TEST_REQUIRE(shutdown_map());
+    int64_t start = lc_time_start_timer();
+    int32_t status = shutdown_run(child_gets_a_second_signal_during_the_exit);
+    int64_t ms = lc_time_elapsed_milliseconds(start);
+    if (ended_by(status) != LC_SIGINT) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGINT);
+    TEST_ASSERT_EQ(atomic_load(&shut->started), 1);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 0);    /* cut short */
+    TEST_ASSERT(ms < SHUTDOWN_WAIT_MS);
+}
+
+/* The main thread's lc_exit owns the exit; a SIGTERM that its handler
+ * sends, while it runs, ends the process at once by SIGTERM. */
+static void child_gets_a_signal_during_main_s_exit(void) {
+    second_signo = LC_SIGTERM;
+    if (lc_lifecycle_enable_shutdown_signals().error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (lc_atexit(handler_sends_a_second_signal).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    lc_exit(3);
+}
+
+static void test_shutdown_signal_during_another_threads_exit_ends_it_at_once(void) {
+    TEST_REQUIRE(shutdown_map());
+    int32_t status = shutdown_run(child_gets_a_signal_during_main_s_exit);
+    if (ended_by(status) != LC_SIGTERM) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGTERM);
+    TEST_ASSERT_EQ(atomic_load(&shut->started), 1);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 0);
+}
+
+/* Signals of the set pending as the exit begins come with the first: the
+ * program reads none of its fd, so SIGTERM and SIGINT are both pending
+ * when it calls lc_exit_by_signal(SIGTERM). The handlers finish, and the
+ * process ends by SIGTERM, not SIGINT. */
+static void slow_handler(void) {
+    atomic_fetch_add(&shut->started, 1);
+    lc_time_sleep_milliseconds(20);
+    atomic_fetch_add(&shut->finished, 1);
+}
+
+static void child_exits_with_two_signals_pending(void) {
+    if (lc_atexit(slow_handler).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (lc_lifecycle_shutdown_fd(0).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    int32_t pid = lc_kernel_get_process_id();
+    (void)lc_kernel_send_signal(pid, LC_SIGTERM);
+    (void)lc_kernel_send_signal(pid, LC_SIGINT);
+    lc_exit_by_signal(LC_SIGTERM);
+}
+
+static void test_signals_pending_as_the_exit_begins_come_with_it(void) {
+    TEST_REQUIRE(shutdown_map());
+    int32_t status = shutdown_run(child_exits_with_two_signals_pending);
+    if (ended_by(status) != LC_SIGTERM) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGTERM);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+}
+
+/* --- The init of a pid namespace --- */
+
+/* The kernel spares the init of a pid namespace a signal it sends itself
+ * under SIG_DFL: lc_exit_by_signal then exits with 128 + the signal. */
+static void child_is_an_init(void) {
+    atomic_store(&shut->main_tid, lc_kernel_get_process_id());
+    if (lc_atexit(shutdown_handler).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (lc_lifecycle_enable_shutdown_signals().error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGTERM);
+    shutdown_wait_to_be_ended();
+}
+
+static void test_init_of_a_pid_namespace_exits_with_128_and_the_signal(void) {
+    TEST_REQUIRE(shutdown_map());
+    lc_sysret r = lc_kernel_unshare(CLONE_NEWUSER | CLONE_NEWPID);
+    if (r < 0) {
+        /* No user namespace here: one is refused in a threaded process, as
+         * under qemu-user, which runs threads of its own, or by policy. */
+        _test_print_text("  unshare(CLONE_NEWUSER | CLONE_NEWPID) = ");
+        lc_print_signed(TEST_FD, r);
+        lc_print_newline(TEST_FD);
+        TEST_SKIP("no pid namespace of our own");
+    }
+    int32_t status = shutdown_run(child_is_an_init);
+    if (status != (128 + LC_SIGTERM) << 8) shutdown_print_status("the init", status);
+    TEST_ASSERT_EQ(atomic_load(&shut->main_tid), 1);
+    TEST_ASSERT_EQ(status, (128 + LC_SIGTERM) << 8);
+    TEST_ASSERT_EQ(atomic_load(&shut->finished), 1);
+}
+
+/* --- What a child of fork, and an exec'd image, start with --- */
+
+static uint8_t shutdown_clone_stack[64 * 1024];
+
+static int clone_reads_its_mask(void *arg) {
+    (void)arg;
+    atomic_store(&shut->masks[2], current_mask());
+    return 0;
+}
+
+/* The child's own block of SIGUSR1, and of extra, comes before the setup:
+ * a fork's child and a clone's keep those blocked, and get back the
+ * others that the setup blocked. The fork's child may set the signals up
+ * again. With setup false, nothing is set up, and both keep the mask. */
+static uint64_t mask_extra;
+static bool mask_setup;
+
+static void child_forks_after_the_setup(void) {
+    uint64_t own = sig_bit(LC_SIGUSR1) | mask_extra;
+    if (lc_kernel_set_signal_mask(LC_SIG_BLOCK, &own, NULL) < 0) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (mask_setup && lc_lifecycle_enable_shutdown_signals().error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    atomic_store(&shut->masks[0], current_mask());
+
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        atomic_store(&shut->masks[1], current_mask());
+        atomic_store(&shut->errors[0], lc_lifecycle_enable_shutdown_signals().error);
+        atomic_store(&shut->masks[3], current_mask());
+        lc_kernel_exit(0);
+    }
+    atomic_store(&shut->statuses[0], shutdown_reap(pid));
+    pid = lc_kernel_clone(SIGCHLD, shutdown_clone_stack + sizeof shutdown_clone_stack,
+                          clone_reads_its_mask, NULL);
+    atomic_store(&shut->statuses[1], shutdown_reap(pid));
+    lc_kernel_exit(0);
+}
+
+static void test_fork_and_clone_children_start_with_the_signals_unblocked(void) {
+    TEST_REQUIRE(shutdown_map());
+    uint64_t usr1 = sig_bit(LC_SIGUSR1);
+
+    mask_setup = true;
+    mask_extra = 0;
+    TEST_ASSERT_EQ(shutdown_run(child_forks_after_the_setup), 0);
+    TEST_ASSERT_EQ(atomic_load(&shut->statuses[0]), 0);
+    TEST_ASSERT_EQ(atomic_load(&shut->statuses[1]), 0);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[0]) & (SHUTDOWN_BITS | usr1), SHUTDOWN_BITS | usr1);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[1]) & (SHUTDOWN_BITS | usr1), usr1);   /* fork */
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[2]) & (SHUTDOWN_BITS | usr1), usr1);   /* clone */
+    TEST_ASSERT_EQ(atomic_load(&shut->errors[0]), 0);                              /* set up again */
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[3]) & (SHUTDOWN_BITS | usr1), SHUTDOWN_BITS | usr1);
+
+    /* SIGTERM blocked by the program before the setup stays blocked. */
+    mask_extra = sig_bit(LC_SIGTERM);
+    TEST_ASSERT_EQ(shutdown_run(child_forks_after_the_setup), 0);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[1]) & (SHUTDOWN_BITS | usr1), sig_bit(LC_SIGTERM) | usr1);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[2]) & (SHUTDOWN_BITS | usr1), sig_bit(LC_SIGTERM) | usr1);
+}
+
+/* Without the setup, as in lightbox, which never calls it, a fork's and a
+ * clone's child keep the caller's mask, the shutdown signals blocked by
+ * the program among it. */
+static void test_without_the_setup_children_keep_the_mask(void) {
+    TEST_REQUIRE(shutdown_map());
+    uint64_t want = SHUTDOWN_BITS | sig_bit(LC_SIGUSR1);
+    mask_setup = false;
+    mask_extra = SHUTDOWN_BITS;
+    TEST_ASSERT_EQ(shutdown_run(child_forks_after_the_setup), 0);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[0]) & want, want);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[1]), atomic_load(&shut->masks[0]));   /* fork */
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[2]), atomic_load(&shut->masks[0]));   /* clone */
+}
+
+/*
+ * An image that lc_kernel_execute starts gets the mask from before the
+ * setup: the suite re-executes itself (/proc/self/exe) with
+ * REPORT_MASK_MODE as argv[1] and a pipe's write end as argv[2], and in
+ * that mode main writes its mask to the pipe. A failed exec leaves the
+ * mask as it was. Under qemu-user without a binfmt handler the exec fails
+ * with ENOEXEC, and the test skips, as test_main_return_ends_process does.
+ */
+#define REPORT_MASK_MODE "--report-mask"
+
+static int report_mask(const char *fd_text) {
+    int32_t fd = 0;
+    for (const char *c = fd_text; *c != '\0'; c++) {
+        if (*c < '0' || *c > '9' || fd > 100000) return 2;
+        fd = fd * 10 + (*c - '0');
+    }
+    uint64_t mask = current_mask();
+    return lc_kernel_write_bytes(fd, &mask, sizeof mask) == (lc_sysret)sizeof mask ? 0 : 3;
+}
+
+static int32_t exec_pipe[2];
+static char exec_fd_text[12];
+
+static void child_execs_after_the_setup(void) {
+    uint64_t own = sig_bit(LC_SIGUSR1) | mask_extra;
+    if (lc_kernel_set_signal_mask(LC_SIG_BLOCK, &own, NULL) < 0) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (mask_setup && lc_lifecycle_enable_shutdown_signals().error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    atomic_store(&shut->masks[0], current_mask());
+
+    char *none[] = { NULL };
+    char *nothing[] = { "/nonexistent-lightc", NULL };
+    atomic_store(&shut->errors[0], (int32_t)lc_kernel_execute("/nonexistent-lightc", nothing, none));
+    atomic_store(&shut->masks[1], current_mask());
+
+    char *argv[] = { "/proc/self/exe", REPORT_MASK_MODE, exec_fd_text, NULL };
+    lc_sysret r = lc_kernel_execute("/proc/self/exe", argv, none);
+    atomic_store(&shut->errors[1], (int32_t)r);
+    lc_kernel_exit(r == -LC_ERR_NOEXEC ? SHUTDOWN_SKIPPED : SHUTDOWN_SETUP_FAILED);
+}
+
+/* Run that child: false when its exec could not run the suite, so the
+ * test skips; else *mask holds the image's mask. */
+static bool exec_reports_mask(uint64_t *mask, int32_t *status) {
+    if (lc_kernel_create_pipe(exec_pipe, 0) != 0) return false;
+    int32_t length = 0;
+    for (int32_t fd = exec_pipe[1]; length == 0 || fd > 0; fd /= 10) exec_fd_text[length++] = (char)('0' + fd % 10);
+    for (int32_t i = 0; i < length / 2; i++) {
+        char c = exec_fd_text[i];
+        exec_fd_text[i] = exec_fd_text[length - 1 - i];
+        exec_fd_text[length - 1 - i] = c;
+    }
+    exec_fd_text[length] = '\0';
+    *status = shutdown_run(child_execs_after_the_setup);
+    (void)lc_kernel_close_file(exec_pipe[1]);
+    *mask = 0;
+    lc_sysret got = lc_kernel_read_bytes(exec_pipe[0], mask, sizeof *mask);
+    (void)lc_kernel_close_file(exec_pipe[0]);
+    return *status != SHUTDOWN_SKIPPED << 8 && got == (lc_sysret)sizeof *mask;
+}
+
+static void test_exec_image_starts_with_the_signals_unblocked(void) {
+    TEST_REQUIRE(shutdown_map());
+    uint64_t usr1 = sig_bit(LC_SIGUSR1);
+    mask_setup = true;
+    mask_extra = 0;
+    uint64_t image = 0;
+    int32_t status = 0;
+    bool ran = exec_reports_mask(&image, &status);
+    /* The failed exec, whether or not the suite can run its image. */
+    TEST_ASSERT_EQ(atomic_load(&shut->errors[0]), -LC_ERR_NOENT);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[1]), atomic_load(&shut->masks[0]));
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[0]) & (SHUTDOWN_BITS | usr1), SHUTDOWN_BITS | usr1);
+    if (status == SHUTDOWN_SKIPPED << 8)
+        TEST_SKIP("cannot re-execute the suite binary, execve(/proc/self/exe) = -8 "
+                  "(ENOEXEC: no binfmt handler for this arch?)");
+    TEST_ASSERT_EQ(status, 0);
+    TEST_REQUIRE(ran);
+    TEST_ASSERT_EQ(image & (SHUTDOWN_BITS | usr1), usr1);
+}
+
+static void test_without_the_setup_exec_keeps_the_mask(void) {
+    TEST_REQUIRE(shutdown_map());
+    uint64_t want = SHUTDOWN_BITS | sig_bit(LC_SIGUSR1);
+    mask_setup = false;
+    mask_extra = SHUTDOWN_BITS;
+    uint64_t image = 0;
+    int32_t status = 0;
+    bool ran = exec_reports_mask(&image, &status);
+    TEST_ASSERT_EQ(atomic_load(&shut->errors[0]), -LC_ERR_NOENT);
+    TEST_ASSERT_EQ(atomic_load(&shut->masks[1]), atomic_load(&shut->masks[0]));
+    if (status == SHUTDOWN_SKIPPED << 8)
+        TEST_SKIP("cannot re-execute the suite binary, execve(/proc/self/exe) = -8 "
+                  "(ENOEXEC: no binfmt handler for this arch?)");
+    TEST_ASSERT_EQ(status, 0);
+    TEST_REQUIRE(ran);
+    TEST_ASSERT_EQ(image & want, want);
+}
+
+/* --- A fork made during an exit hands the exit to the child --- */
+
+/* The child (C) registers A, then B, and calls lc_exit(3). B runs first,
+ * and forks: in the grandchild (G) it registers H, which must be taken,
+ * and calls lc_exit(5), which runs H, then A, those that C had not popped,
+ * and exits 5. C reaps G, and its chain goes on with A, and exits 3. */
+enum { RAN_A = 1, RAN_B, RAN_H };
+
+static int32_t handover_child_pid;
+
+static void handover_a(void) {
+    shutdown_note(RAN_A);
+    atomic_fetch_add(&shut->runs[lc_kernel_get_process_id() == handover_child_pid ? 0 : 1], 1);
+}
+
+static void handover_h(void) {
+    shutdown_note(RAN_H);
+}
+
+static void handover_b(void) {
+    shutdown_note(RAN_B);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        atomic_store(&shut->errors[0], lc_atexit(handover_h).error);
+        lc_exit(5);
+    }
+    atomic_store(&shut->statuses[0], shutdown_reap(pid));
+}
+
+static void child_forks_in_a_handler(void) {
+    handover_child_pid = lc_kernel_get_process_id();
+    if (lc_atexit(handover_a).error || lc_atexit(handover_b).error)
+        lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    lc_exit(3);
+}
+
+static void test_fork_in_a_handler_hands_the_exit_to_the_child(void) {
+    TEST_REQUIRE(shutdown_map());
+    atomic_store(&shut->errors[0], -1);
+    TEST_ASSERT_EQ(shutdown_run(child_forks_in_a_handler), 3 << 8);
+    TEST_ASSERT_EQ(atomic_load(&shut->statuses[0]), 5 << 8);     /* G's own lc_exit */
+    TEST_ASSERT_EQ(atomic_load(&shut->errors[0]), 0);             /* G may register */
+    TEST_ASSERT_EQ(atomic_load(&shut->runs[0]), 1);               /* A, once in C */
+    TEST_ASSERT_EQ(atomic_load(&shut->runs[1]), 1);               /* and once in G */
+    /* B in C; H, then A, in G, which C reaps before it goes on; A in C. */
+    TEST_ASSERT_EQ(atomic_load(&shut->trail_length), 4);
+    TEST_ASSERT_EQ(atomic_load(&shut->trail[0]), RAN_B);
+    TEST_ASSERT_EQ(atomic_load(&shut->trail[1]), RAN_H);
+    TEST_ASSERT_EQ(atomic_load(&shut->trail[2]), RAN_A);
+    TEST_ASSERT_EQ(atomic_load(&shut->trail[3]), RAN_A);
+}
+
+/* --- The fault build: a setup that fails leaves the mask as it was --- */
+
+#ifdef LC_FAULTINJECT
+#include <lightc/fault.h>
+
+static void test_failed_setup_leaves_the_mask_as_it_was(void) {
+    uint64_t before = current_mask();
+    lc_fault_rule clone_fails = { .nr = SYS_clone, .nth = 1, .count = 1, .error = LC_ERR_AGAIN };
+    TEST_REQUIRE_OK(lc_fault_arm(&clone_fails));
+    TEST_ASSERT_EQ(lc_lifecycle_enable_shutdown_signals().error, LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(current_mask(), before);
+
+    lc_fault_rule fd_fails = { .nr = SYS_signalfd4, .nth = 1, .count = 1, .error = LC_ERR_MFILE };
+    TEST_REQUIRE_OK(lc_fault_arm(&fd_fails));
+    TEST_ASSERT_EQ(lc_lifecycle_shutdown_fd(0).error, LC_ERR_MFILE);
+    TEST_ASSERT_EQ(current_mask(), before);
+
+    /* Neither set anything up. */
+    TEST_ASSERT_OK(lc_lifecycle_enable_shutdown_signals());
+    TEST_ASSERT_EQ(current_mask(), before | SHUTDOWN_BITS);
+}
+
+/* A watcher whose wait is refused for good hands the signals to their
+ * default action: SIGTERM ends the process, with no handler run, rather
+ * than staying pending for ever. */
+static void child_whose_watcher_cannot_wait(void) {
+    lc_fault_rule wait_fails = { .nr = SYS_rt_sigtimedwait, .nth = 1, .count = 0, .error = LC_ERR_PERM };
+    if (lc_fault_arm(&wait_fails).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (lc_atexit(shutdown_handler).error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    if (lc_lifecycle_enable_shutdown_signals().error) lc_kernel_exit(SHUTDOWN_SETUP_FAILED);
+    (void)lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGTERM);
+    shutdown_wait_to_be_ended();
+}
+
+static void test_watcher_that_cannot_wait_lets_the_signals_end_the_process(void) {
+    TEST_REQUIRE(shutdown_map());
+    int32_t status = shutdown_run(child_whose_watcher_cannot_wait);
+    if (ended_by(status) != LC_SIGTERM) shutdown_print_status("the child", status);
+    TEST_ASSERT_EQ(ended_by(status), LC_SIGTERM);
+    TEST_ASSERT_EQ(atomic_load(&shut->started), 0);
+}
+#endif
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -1180,13 +1879,15 @@ int main(int argc, char **argv, char **envp) {
     if (argc > 2 && lc_string_equal(argv[1], lc_string_length(argv[1]),
                                     MAIN_RETURN_MODE, sizeof(MAIN_RETURN_MODE) - 1))
         return main_return_child(argv[2]);
+    if (argc > 2 && lc_string_equal(argv[1], lc_string_length(argv[1]),
+                                    REPORT_MASK_MODE, sizeof(REPORT_MASK_MODE) - 1))
+        return report_mask(argv[2]);
 
     test_init(argc, argv);
 
     /* Each test runs in a process of its own, so the table that
      * test_atexit_overflow fills is empty again in the next test. */
     TEST_RUN(test_exit_reentrancy_guard);
-    TEST_RUN(test_shutdown_signal_runs_handlers);
 
     TEST_RUN(test_atexit_register);
     TEST_RUN(test_atexit_overflow);
@@ -1208,6 +1909,27 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_atfork_child_keeps_registrations);
     TEST_RUN(test_atfork_hook_registered_in_a_fork_runs_from_the_next);
     TEST_RUN(test_atfork_registers_beside_threads_and_forks);
+
+    TEST_RUN(test_shutdown_signal_runs_handlers_on_the_watcher);
+    TEST_RUN(test_sigint_ends_the_process_by_sigint);
+    TEST_RUN(test_sighup_is_a_shutdown_signal_on_opt_in);
+    TEST_RUN(test_setup_is_busy_beside_an_lc_thread);
+    TEST_RUN(test_setup_refuses_other_flags);
+    TEST_RUN(test_shutdown_fd_gives_the_signals_to_the_program);
+    TEST_RUN(test_exit_by_signal_ends_the_process_by_it);
+    TEST_RUN(test_second_shutdown_signal_during_the_exit_ends_it_at_once);
+    TEST_RUN(test_shutdown_signal_during_another_threads_exit_ends_it_at_once);
+    TEST_RUN(test_signals_pending_as_the_exit_begins_come_with_it);
+    TEST_RUN(test_init_of_a_pid_namespace_exits_with_128_and_the_signal);
+    TEST_RUN(test_fork_and_clone_children_start_with_the_signals_unblocked);
+    TEST_RUN(test_without_the_setup_children_keep_the_mask);
+    TEST_RUN(test_exec_image_starts_with_the_signals_unblocked);
+    TEST_RUN(test_without_the_setup_exec_keeps_the_mask);
+    TEST_RUN(test_fork_in_a_handler_hands_the_exit_to_the_child);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_failed_setup_leaves_the_mask_as_it_was);
+    TEST_RUN(test_watcher_that_cannot_wait_lets_the_signals_end_the_process);
+#endif
 
     return test_main();
 }

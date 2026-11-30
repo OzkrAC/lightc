@@ -1,5 +1,6 @@
 /*
- * lightc — processes: lc_kernel_fork, lc_kernel_clone and lc_atfork
+ * lightc — processes: lc_kernel_fork, lc_kernel_clone, lc_kernel_execute
+ * and lc_atfork
  *
  * Both make a child with a copy of the caller's memory and one thread, the
  * one that made it, unless lc_kernel_clone is given CLONE_VM. Around such
@@ -26,6 +27,17 @@
  * nothing outside this file but inline system calls, so it links nothing
  * more into a program that forks.
  *
+ * The child's hook of the library has a third part, the lifecycle's
+ * (src/lifecycle.c), after the heap's and the thread module's: it hands an
+ * exit begun in the parent to the child's thread, and unblocks the
+ * shutdown signals that lc_lifecycle_enable_shutdown_signals or
+ * lc_lifecycle_shutdown_fd blocked, so that the child starts with the mask
+ * from before that block. lc_kernel_execute unblocks those too, before the
+ * execve. Both reach the lifecycle through weak references, so a program
+ * that never uses it, as lightbox does not, links no lifecycle.o, and its
+ * forks and execs make no system call more and leave its mask alone. None
+ * of this takes a slot of lc_atfork.
+ *
  * lc_syscall5(SYS_clone, ...) stays the raw clone, which runs no hook: its
  * child may call only the clone-safe functions of api/index.md.
  */
@@ -43,6 +55,13 @@
 
 /* The thread module's fork hook, in thread.c: src/thread_internal.h. */
 [[gnu::weak]] void lc_thread_fork_child(void);
+
+/* The lifecycle's fork hook and the signals its shutdown setup blocked, in
+ * lifecycle.c: src/lifecycle_internal.h. A program that never uses the
+ * lifecycle, such as lightbox, links no lifecycle.o for them: its forks
+ * run no such hook, and lc_kernel_execute makes the execve alone. */
+[[gnu::weak]] void lc_lifecycle_fork_child(void);
+[[gnu::weak]] uint64_t lc_lifecycle_blocked_signals(void);
 
 /*
  * The clone trampoline, in arch/<arch>/clone.S: makes clone(flags, the
@@ -179,14 +198,17 @@ static void fork_parent(uint32_t hooks) {
 /* The library's part of the child's hook: in the child of lc_kernel_fork
  * once the clone has returned, and in the child of lc_kernel_clone on its
  * own stack, from clone.S, before fn. The heap's hook, then the thread
- * module's, which sets the child's count of live threads to 0, and then
- * the reservations of the threads that the child does not have are taken
+ * module's, which sets the child's count of live threads to 0, then the
+ * lifecycle's, which gives the child's thread an exit begun in the parent
+ * and unblocks the shutdown signals that lightc blocked, and then the
+ * reservations of the threads that the child does not have are taken
  * back, all before the program's child hooks, which so see the child as
  * it is. The child is a process of one thread, so the order of the
  * atomics does not matter. */
 static void fork_child(void) {
     if (lc_heap_fork_child) lc_heap_fork_child();
     if (lc_thread_fork_child) lc_thread_fork_child();
+    if (lc_lifecycle_fork_child) lc_lifecycle_fork_child();
     uint32_t published = atomic_load_explicit(&atfork_published, memory_order_relaxed);
     if (atomic_load_explicit(&atfork_taken, memory_order_relaxed) != published)
         atomic_store_explicit(&atfork_taken, published, memory_order_relaxed);
@@ -230,6 +252,27 @@ lc_sysret lc_kernel_fork(void) {
         fork_parent(hooks);
     }
     return pid;
+}
+
+/*
+ * execve, with the shutdown signals that lightc blocked unblocked in the
+ * calling thread for it, so that the new image starts with the mask the
+ * thread had before the block, and blocked again when it fails. With none
+ * blocked, as in a program that never set them up or links no
+ * lifecycle.o, the execve alone. It writes no state of the library, so the
+ * child of a raw clone may call it.
+ */
+lc_sysret lc_kernel_execute(const char *path, char *const argv[], char *const envp[]) {
+    uint64_t blocked = lc_lifecycle_blocked_signals ? lc_lifecycle_blocked_signals() : 0;
+    if (blocked == 0)
+        return lc_syscall3(SYS_execve, (int64_t)path, (int64_t)argv, (int64_t)envp);
+    uint64_t mask = 0;
+    lc_sysret r = lc_kernel_set_signal_mask(LC_SIG_UNBLOCK, &blocked, &mask);
+    if (r < 0)
+        return r;
+    r = lc_syscall3(SYS_execve, (int64_t)path, (int64_t)argv, (int64_t)envp);
+    (void)lc_kernel_set_signal_mask(LC_SIG_SETMASK, &mask, NULL);
+    return r;
 }
 
 lc_sysret lc_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), void *arg) {

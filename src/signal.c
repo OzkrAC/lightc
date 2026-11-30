@@ -1,7 +1,8 @@
 #include <lightc/signal.h>
 #include <lightc/syscall.h>
 #include <stdatomic.h>
-#include "kernel.h"          /* SA_RESTORER, SA_SIGINFO, siginfo_t, SI_*, NSIG* */
+#include "kernel.h"          /* SA_RESTORER, SA_SIGINFO, siginfo_t, SI_*, NSIG*, SIGCONT... */
+#include "signal_internal.h" /* lc_signal_default_ends_process, lc_signal_raise_default */
 
 /*
  * x86_64 requires a restorer trampoline that calls rt_sigreturn.
@@ -90,6 +91,30 @@ lc_result lc_signal_reset(int signo) {
     sa.restorer = NULL;
     sa.mask = 0;
     return lc_result_from_sysret(lc_syscall4(SYS_rt_sigaction, signo, (int64_t)&sa, 0, 8));
+}
+
+/* --- Ending the process by a signal's default action --- */
+
+/* The signals whose default action does not end the process: signal(7)'s
+ * "Ign" and "Stop". */
+#define SIGNALS_THAT_DO_NOT_END                                                \
+    ((uint64_t)1 << (SIGCHLD - 1) | (uint64_t)1 << (SIGCONT - 1) |             \
+     (uint64_t)1 << (SIGURG - 1) | (uint64_t)1 << (SIGWINCH - 1) |             \
+     (uint64_t)1 << (SIGSTOP - 1) | (uint64_t)1 << (SIGTSTP - 1) |             \
+     (uint64_t)1 << (SIGTTIN - 1) | (uint64_t)1 << (SIGTTOU - 1))
+
+bool lc_signal_default_ends_process(int signo) {
+    return signal_number_valid(signo) && (signal_bit(signo) & SIGNALS_THAT_DO_NOT_END) == 0;
+}
+
+void lc_signal_raise_default(int signo) {
+    if (!lc_signal_default_ends_process(signo)) return;
+    /* SIGKILL's action cannot be changed, nor can it be blocked: the
+     * kernel refuses both, and its tgkill ends the process anyway. */
+    (void)lc_kernel_reset_signal(signo);
+    uint64_t bit = signal_bit(signo);
+    (void)lc_kernel_set_signal_mask(LC_SIG_UNBLOCK, &bit, NULL);
+    (void)lc_kernel_send_thread_signal(lc_kernel_get_process_id(), lc_kernel_get_thread_id(), signo);
 }
 
 /* --- Sets of signals --- */

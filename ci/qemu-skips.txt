@@ -113,6 +113,11 @@ regress/HEAP-thread-exit-leak    3
 # not hold its parent, so test_heap's three tests of a vfork skip.
 test_heap                        3
 
+# test_lifecycle's test of a shutdown signal in the init of a pid namespace
+# makes one with unshare(CLONE_NEWUSER | CLONE_NEWPID), which fails in a
+# threaded process, and qemu-user runs threads of its own: it skips.
+test_lifecycle                   1
+
 # HEAP-fork-identity makes thread ids collide in new pid namespaces of
 # tests/sandbox.h, which qemu-user's clone refuses, and qemu-user refuses
 # CLONE_VM without CLONE_THREAD: five of its seven tests skip. The other

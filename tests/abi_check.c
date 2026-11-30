@@ -166,6 +166,10 @@
     X(SA_SIGINFO) X(SIGPOLL) X(SI_USER) X(SI_KERNEL) X(SI_TIMER)            \
     X(SI_SIGIO) X(NSIGILL) X(NSIGFPE) X(NSIGSEGV) X(NSIGBUS) X(NSIGTRAP)    \
     X(NSIGCHLD) X(NSIGPOLL) X(NSIGSYS) X(BUS_MCEERR_AR) X(BUS_MCEERR_AO)    \
+    /* src/kernel.h: the signals whose default action ends no process,      \
+     * which lc_exit_by_signal does not send */                             \
+    X(SIGCONT) X(SIGSTOP) X(SIGTSTP) X(SIGTTIN) X(SIGTTOU) X(SIGURG)        \
+    X(SIGWINCH)                                                             \
     X(STT_TLS) X(SHN_ABS) X(DT_VERSYM)
 
 /* The same, on x86_64 only: aarch64 has no arch_prctl. */
@@ -376,6 +380,7 @@
     /* <lightc/lifecycle.h> */                                              \
     X(LC_MAX_ATEXIT_HANDLERS)                                               \
     X(LC_MAX_ATFORK_HANDLERS)                                               \
+    X(LC_SHUTDOWN_HANGUP)                                                   \
     /* <lightc/coroutine.h> */                                              \
     X(LC_COROUTINE_STACK_SIZE) X(LC_MAX_COROUTINES)                         \
     /* <lightc/thread.h> */                                                 \
@@ -602,6 +607,13 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef SA_RESTORER
 #undef SA_SIGINFO
 #undef SIGPOLL
+#undef SIGCONT
+#undef SIGSTOP
+#undef SIGTSTP
+#undef SIGTTIN
+#undef SIGTTOU
+#undef SIGURG
+#undef SIGWINCH
 #undef SI_USER
 #undef SI_KERNEL
 #undef SI_TIMER
@@ -768,16 +780,16 @@ UAPI_FUNCTIONS(CHECK_FUNCTION)
     X(clock_nanosleep) X(setitimer) X(execve) X(wait4) X(pipe2) X(dup3)     \
     X(fcntl) X(setsid) X(prlimit64) X(rt_sigaction) X(rt_sigprocmask)       \
     X(kill) X(signalfd4) X(eventfd2) X(timerfd_create) X(timerfd_settime)   \
-    X(tgkill) X(sigaltstack) X(mount) X(umount2) X(pivot_root) X(chdir)     \
-    X(fstat) X(statx) X(mknodat) X(mkdirat) X(symlinkat) X(unlinkat)        \
-    X(readlinkat) X(fchownat) X(fchmodat) X(fchmodat2) X(faccessat2)        \
-    X(fsync) X(renameat2) X(fchmod) X(fchdir) X(chroot) X(linkat)           \
-    X(utimensat) X(umask) X(flock) X(statfs) X(fstatfs) X(memfd_create)     \
-    X(execveat) X(unshare) X(setns) X(sethostname) X(prctl) X(seccomp)      \
-    X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid) X(setresgid)    \
-    X(io_uring_setup) X(io_uring_enter) X(io_uring_register) X(open_tree)   \
-    X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open)  \
-    X(clone3) X(close_range) X(openat2) X(mount_setattr)                    \
+    X(tgkill) X(sigaltstack) X(rt_sigtimedwait) X(mount) X(umount2)         \
+    X(pivot_root) X(chdir) X(fstat) X(statx) X(mknodat) X(mkdirat)          \
+    X(symlinkat) X(unlinkat) X(readlinkat) X(fchownat) X(fchmodat)          \
+    X(fchmodat2) X(faccessat2) X(fsync) X(renameat2) X(fchmod) X(fchdir)    \
+    X(chroot) X(linkat) X(utimensat) X(umask) X(flock) X(statfs) X(fstatfs) \
+    X(memfd_create) X(execveat) X(unshare) X(setns) X(sethostname) X(prctl) \
+    X(seccomp) X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid)      \
+    X(setresgid) X(io_uring_setup) X(io_uring_enter) X(io_uring_register)   \
+    X(open_tree) X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick)   \
+    X(pidfd_open) X(clone3) X(close_range) X(openat2) X(mount_setattr)      \
     X(pidfd_send_signal) X(waitid) X(ppoll) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)

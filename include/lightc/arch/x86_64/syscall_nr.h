@@ -57,6 +57,7 @@
 #define SYS_setgroups         116  /* 2 args */
 #define SYS_setresuid         117  /* 3 args */
 #define SYS_setresgid         119  /* 3 args */
+#define SYS_rt_sigtimedwait   128  /* 4 args */
 #define SYS_sigaltstack       131  /* 2 args */
 #define SYS_statfs            137  /* 2 args */
 #define SYS_fstatfs           138  /* 2 args */

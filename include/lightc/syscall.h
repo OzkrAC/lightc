@@ -222,6 +222,13 @@ static inline int32_t lc_kernel_get_process_id(void) {
  * api/index.md. lc_kernel_fork is a function of the library, not inline
  * as it was before 0.2.0, so a program built with an older header needs a
  * rebuild.
+ *
+ * Once the shutdown signals of <lightc/lifecycle.h> are set up, the child
+ * starts with them as they were before the setup blocked them: before
+ * the program's child hooks, lightc unblocks in the child those that the
+ * setup blocked, and the child is a process with no shutdown signals set
+ * up, which may set them up again. A program that never set them up
+ * makes no system call for this, and its child keeps the caller's mask.
  */
 lc_sysret lc_kernel_fork(void);
 
@@ -277,14 +284,36 @@ lc_sysret lc_kernel_fork(void);
  * Without CLONE_VM, the hooks that lc_atfork registers run as for
  * lc_kernel_fork, the child's on the child's stack before fn, which must
  * have room for them too; with CLONE_VM none runs.
+ *
+ * Without CLONE_VM, the child also starts with the shutdown signals of
+ * <lightc/lifecycle.h> as they were before the setup blocked them, as for
+ * lc_kernel_fork. With CLONE_VM, and in the child of a raw clone, nothing
+ * is restored: the child keeps the caller's mask, with the shutdown
+ * signals blocked, until it execs with lc_kernel_execute, which unblocks
+ * them.
  */
 lc_sysret lc_kernel_clone(int64_t flags, void *stack_top,
                            int (*fn)(void *), void *arg);
 
-/* Replace the process image with the program at `path`. Returns only on an error. */
-static inline lc_sysret lc_kernel_execute(const char *path, char *const argv[], char *const envp[]) {
-    return lc_syscall3(SYS_execve, (int64_t)path, (int64_t)argv, (int64_t)envp);
-}
+/*
+ * Replace the process image with the program at `path`. Returns only on
+ * an error, -errno.
+ *
+ * Once the shutdown signals of <lightc/lifecycle.h> are set up, which
+ * blocks them, it first unblocks in the calling thread those that the
+ * setup blocked, so that the new image starts with the mask the thread
+ * had before the block, and blocks them again when the execve fails. When
+ * that unblock fails it returns its error and execs nothing. A shutdown
+ * signal that comes between the unblock and the new image takes the
+ * action it has, as it would in the new image: its default action ends
+ * the process. In a program that never set them up, as one that links no
+ * lifecycle.o, it makes the execve alone and leaves the mask as it is.
+ * It writes no state of the library, so the child of a raw clone, and a
+ * vfork child, may call it. lc_kernel_execute is a function of the
+ * library, in src/process.c, not inline as it was before 0.2.0, so a
+ * program built with an older header needs a rebuild to get this.
+ */
+lc_sysret lc_kernel_execute(const char *path, char *const argv[], char *const envp[]);
 
 /* Wait for child `pid` to change state, and store its status in `*status`. */
 static inline lc_sysret lc_kernel_wait_for_child(int32_t pid, int32_t *status, int32_t options) {
@@ -830,6 +859,23 @@ static inline lc_sysret lc_kernel_send_signal(int32_t pid, int32_t signal) {
  * the thread is there: -ESRCH when it is not. */
 static inline lc_sysret lc_kernel_send_thread_signal(int32_t tgid, int32_t tid, int32_t signal) {
     return lc_syscall3(SYS_tgkill, tgid, tid, signal);
+}
+
+/*
+ * Wait for a signal of the set at `mask` and take it, as rt_sigtimedwait
+ * does: value = its number. It takes one pending for the process, or sent
+ * to the calling thread alone, the lowest-numbered first, as a read of a
+ * signalfd takes them, and waits while none is. The set's signals must be
+ * blocked in the calling thread, and in every other thread for those sent
+ * to the process, or one can go to its handler or default action instead.
+ * `info` gets the kernel's siginfo_t of the signal, 128 bytes, unless it is
+ * NULL. `timeout` bounds the wait: NULL waits for ever, and {0, 0} only
+ * looks. A wait that ends with none taken gives -EAGAIN, and one that a
+ * handler interrupts -EINTR.
+ */
+static inline lc_sysret lc_kernel_wait_for_signal(const uint64_t *mask, void *info,
+                                                   const lc_timespec *timeout) {
+    return lc_syscall4(SYS_rt_sigtimedwait, (int64_t)mask, (int64_t)info, (int64_t)timeout, 8);
 }
 
 /* sigaltstack's flags: in the stack it reads back, SS_ONSTACK says the

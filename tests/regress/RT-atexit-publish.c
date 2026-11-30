@@ -30,13 +30,16 @@
  * test_shutdown_signal_during_registration_runs_every_handler: the child
  * enables the shutdown signals and registers handlers one after another,
  * after a delay that varies from trial to trial, while another thread
- * sends it SIGTERM over and over, so that the first one lands at any
- * instruction of the registrations, and its handler calls lc_exit(0). The
- * child must exit 0, having run each handler that lc_atexit took once, and
- * none that it had not yet asked for. One registration of the child comes
- * before the signals, so that the pages lc_atexit writes are the child's
- * own when they start, with no copy-on-write fault left to delay a
- * registration.
+ * sends the process one SIGTERM, so that the exit it begins on the
+ * shutdown watcher lands at any point of the registrations. The child
+ * must end by SIGTERM, as lc_exit_by_signal ends it, having run each
+ * handler that lc_atexit took once, and none that it had not yet asked
+ * for. (Until item 2.11 the signal's handler ran lc_exit(0) on the
+ * registering thread itself, and the sender sent SIGTERM to that thread
+ * over and over; now one more SIGTERM during the exit would end it at
+ * once, by design.) One registration of the child comes before the
+ * signal, so that the pages lc_atexit writes are the child's own when it
+ * comes, with no copy-on-write fault left to delay a registration.
  */
 
 #include "test.h"
@@ -51,9 +54,9 @@
 #define WAIT_MS         2000    /* the longest wait of a child for a signal or a thread */
 #define REAP_MS         5000    /* a child still running then is killed */
 #define MAX_DELAY       1000    /* iterations of the delay loop before the registrations */
-#define SIGNALS         100000  /* the most SIGTERMs a child is sent */
 #define CHILD_NO_THREAD 99
 #define CHILD_NO_SIGNAL 98
+#define CHILD_NO_SHUTDOWN 97
 #define THREADS         2
 
 _Static_assert(LC_MAX_ATEXIT_HANDLERS == 32, "one handler per slot below");
@@ -249,25 +252,21 @@ static void test_threads_registering_at_once_all_run(void) {
 
 /* ===== A shutdown signal during the registrations ===== */
 
-static _Atomic(int32_t) main_thread;
-
-static int32_t send_sigterms(void *arg) {
+static int32_t send_sigterm(void *arg) {
     (void)arg;
     int32_t pid = lc_kernel_get_process_id();
-    int32_t tid = atomic_load(&main_thread);
     atomic_store(&ready, 1);
     while (!atomic_load_explicit(&go, memory_order_acquire))
         cpu_relax();
-    for (int32_t i = 0; i < SIGNALS; i++)
-        (void)lc_kernel_send_thread_signal(pid, tid, LC_SIGTERM);
+    (void)lc_kernel_send_signal(pid, LC_SIGTERM);
     return 0;
 }
 
 static void register_under_sigterms(uint32_t random) {
-    lc_lifecycle_enable_shutdown_signals();
-    atomic_store(&main_thread, lc_kernel_get_thread_id());
+    if (lc_is_err(lc_lifecycle_enable_shutdown_signals()))
+        lc_kernel_exit(CHILD_NO_SHUTDOWN);
     lc_thread sender;
-    if (lc_thread_create(&sender, send_sigterms, NULL).error)
+    if (lc_thread_create(&sender, send_sigterm, NULL).error)
         lc_kernel_exit(CHILD_NO_THREAD);
     while (!atomic_load(&ready))
         cpu_relax();
@@ -276,14 +275,14 @@ static void register_under_sigterms(uint32_t random) {
     uint32_t delay = random % MAX_DELAY;
     for (volatile uint32_t i = 0; i < delay; i++) {}
     register_range(0, 1, LC_MAX_ATEXIT_HANDLERS);
-    lc_time_sleep_milliseconds(WAIT_MS);    /* a SIGTERM ends it, through lc_exit */
+    lc_time_sleep_milliseconds(WAIT_MS);    /* the SIGTERM ends it, through lc_exit_by_signal */
     lc_kernel_exit(CHILD_NO_SIGNAL);
 }
 
-/* The child exited 0, each taken handler ran once, and none ran that the
- * child had not asked for. The one it asked for when the signal came may
- * have run or not, as lc_exit may have come before or after its slot was
- * taken. */
+/* The child ended by SIGTERM, each taken handler ran once, and none ran
+ * that the child had not asked for. The one it asked for when the exit
+ * began may have run or not, as the exit may have begun before or after
+ * its slot was taken. */
 static bool signal_ran_right(int32_t status) {
     int32_t asked = atomic_load(&counts->asked[0]);
     int32_t taken = atomic_load(&counts->taken[0]);
@@ -292,7 +291,7 @@ static bool signal_ran_right(int32_t status) {
         int32_t ran = atomic_load(&counts->ran[0][i]);
         if (i < taken ? ran != 1 : i < asked ? ran > 1 : ran != 0) wrong = i;
     }
-    if (status == 0 && wrong < 0) return true;
+    if (status >= 0 && (status & 0x7f) == LC_SIGTERM && wrong < 0) return true;
 
     _test_print_text("  the child ");
     print_status(status);
