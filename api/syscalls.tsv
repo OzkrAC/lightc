@@ -357,6 +357,9 @@ lc_log_string	write	x86_64 aarch64
 lc_log_string	writev	x86_64 aarch64
 lc_mutex_lock	futex	x86_64 aarch64
 lc_mutex_unlock	futex	x86_64 aarch64
+lc_netlink_request	getsockname	x86_64 aarch64
+lc_netlink_request	recvfrom	x86_64 aarch64
+lc_netlink_request	sendto	x86_64 aarch64
 lc_on_crash	rt_sigaction	x86_64 aarch64
 lc_on_shutdown	rt_sigaction	x86_64 aarch64
 lc_pidfd_open	pidfd_open	x86_64 aarch64

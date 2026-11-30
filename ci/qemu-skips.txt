@@ -24,9 +24,9 @@ test_lightio    13
 test_syscall    4
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
-# function under one, so its twelve tests that do skip. The thirteenth, that
-# every covered function has a case, needs no filter and runs.
-test_index      12
+# function under one, so its thirteen tests that do skip. The fourteenth,
+# that every covered function has a case, needs no filter and runs.
+test_index      13
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'
@@ -54,6 +54,13 @@ test_sandbox    12
 # each. Its six tests of lc_userns_set_maps's checks make no namespace and
 # run, so the suite needs no place in the job's LIGHTC_TEST_ALLOW_SKIP.
 test_userns     7
+
+# test_netlink makes and changes interfaces in a network namespace of its
+# own, in a sandbox of tests/sandbox.h, whose user namespace qemu-user's
+# clone refuses, so its four tests that do skip. Its others, of the
+# builder and the reader and of requests that need no privilege, run:
+# qemu-user passes route netlink's messages to the host's kernel.
+test_netlink    4
 
 # The regress programs of the async ring's and lightio's defects need
 # io_uring, and async-1 seccomp too, and LOG-ts-uninit needs seccomp, so

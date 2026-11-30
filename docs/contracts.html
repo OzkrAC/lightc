@@ -83,6 +83,7 @@ A signal handler may call a clone-safe function when the objects it passes are n
 | `lc_event_fd_read`, `lc_event_fd_write`, `lc_signal_fd_read`, `lc_timer_fd_read` | return `LC_ERR_INTR`: the caller decides | `test_fd`: `test_waits_end_with_intr` |
 | `lc_process_wait`, `lc_process_wait_pid` | return `LC_ERR_INTR` and reap nothing: the caller decides whether to wait again | `test_process`: `test_waits_end_with_intr` |
 | `lc_poll`, `lc_wait_fd` | return `LC_ERR_INTR` at once, also for a handler that `lc_signal_action` installed with `LC_SIGNAL_RESTART`, as the kernel never restarts a poll: the caller looks at what its handler set and decides whether to wait again, to the same deadline, so that signals do not lengthen the wait | `test_process`: `test_wait_fd_ends_with_intr_before_its_deadline`, `test_wait_fd_ends_with_intr_under_signal_restart_too` |
+| `lc_netlink_request` | sends or receives again, so the reply is read to its end: the kernel has queued a route netlink reply, or a dump's next part, by the time the call before returns, so neither waits | `test_netlink`: `test_request_retries_eintr`, in the faultinject build |
 | `lc_reader` | its refill reads again: a signal is not the end of the stream | `test_io`: `test_io_reader_eintr` |
 | `lc_writer` | its flush goes on | `test_io`: `test_writer_flush_retries_eintr` |
 | `lc_log` | writes the rest of the line | `test_log`: `test_log_short_write_finishes_line` |

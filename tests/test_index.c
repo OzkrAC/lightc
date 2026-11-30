@@ -36,6 +36,7 @@
 #include <lightc/io.h>
 #include <lightc/log.h>
 #include <lightc/memory.h>
+#include <lightc/netlink.h>
 #include <lightc/print.h>
 #include <lightc/probe.h>
 #include <lightc/process.h>
@@ -688,6 +689,47 @@ static void case_lc_socket_listen6(void) { enter(); (void)lc_socket_listen6(-1, 
 static void case_lc_socket_accept6(void) { lc_socket_address6 a; enter(); (void)lc_socket_accept6(-1, &a); }
 static void case_lc_socket_connect6(void) { lc_socket_address6 a = lc_socket_address6_loopback(1); enter(); (void)lc_socket_connect6(-1, &a); }
 
+/* lightc/netlink.h: the buffers are on the stack, which enter() leaves
+ * writable. */
+
+#define NETLINK_BEGUN(b, buf) \
+    lc_netlink_builder b; uint32_t buf[64]; (void)lc_netlink_begin(&b, buf, sizeof buf, RTM_GETLINK, 0, 1)
+
+static void case_lc_netlink_begin(void) { lc_netlink_builder b; uint32_t buf[16]; enter(); (void)lc_netlink_begin(&b, buf, sizeof buf, RTM_GETLINK, 0, 1); }
+static void case_lc_netlink_add_data(void) { NETLINK_BEGUN(b, buf); lc_ifinfomsg ifi = { 0 }; enter(); (void)lc_netlink_add_data(&b, &ifi, sizeof ifi); }
+static void case_lc_netlink_add_attr(void) { NETLINK_BEGUN(b, buf); enter(); (void)lc_netlink_add_attr(&b, IFLA_IFALIAS, "x", 1); }
+static void case_lc_netlink_add_attr_u8(void) { NETLINK_BEGUN(b, buf); enter(); (void)lc_netlink_add_attr_u8(&b, IFLA_CARRIER, 1); }
+static void case_lc_netlink_add_attr_u16(void) { NETLINK_BEGUN(b, buf); enter(); (void)lc_netlink_add_attr_u16(&b, 1, 1); }
+static void case_lc_netlink_add_attr_u32(void) { NETLINK_BEGUN(b, buf); enter(); (void)lc_netlink_add_attr_u32(&b, IFLA_MTU, 1500); }
+static void case_lc_netlink_add_attr_string(void) { NETLINK_BEGUN(b, buf); enter(); (void)lc_netlink_add_attr_string(&b, IFLA_IFNAME, "lo"); }
+static void case_lc_netlink_nest_begin(void) { NETLINK_BEGUN(b, buf); enter(); (void)lc_netlink_nest_begin(&b, IFLA_LINKINFO); }
+static void case_lc_netlink_nest_end(void) { NETLINK_BEGUN(b, buf); (void)lc_netlink_nest_begin(&b, IFLA_LINKINFO); enter(); (void)lc_netlink_nest_end(&b); }
+static void case_lc_netlink_finish(void) { NETLINK_BEGUN(b, buf); enter(); (void)lc_netlink_finish(&b); }
+static void case_lc_netlink_messages(void) { uint32_t buf[4] = { 16 }; enter(); (void)lc_netlink_messages(buf, sizeof buf); }
+static void case_lc_netlink_next_message(void) {
+    NETLINK_BEGUN(b, buf);
+    lc_netlink_cursor c = lc_netlink_messages(buf, b.length);
+    lc_netlink_message m;
+    enter();
+    (void)lc_netlink_next_message(&c, &m);
+}
+static void case_lc_netlink_read_header(void) {
+    uint32_t buf[8] = { 0 };
+    lc_netlink_message m = { .payload = (const uint8_t *)buf, .payload_length = sizeof buf };
+    lc_ifinfomsg ifi;
+    lc_netlink_cursor c;
+    enter();
+    (void)lc_netlink_read_header(&m, &ifi, sizeof ifi, &c);
+}
+static void case_lc_netlink_next_attr(void) { uint8_t v[8] = { 8, 0, 4 }; lc_netlink_cursor c = { v, sizeof v }; lc_netlink_attr a; enter(); (void)lc_netlink_next_attr(&c, &a); }
+static void case_lc_netlink_find_attr(void) { uint8_t v[8] = { 8, 0, 4 }; lc_netlink_cursor c = { v, sizeof v }; lc_netlink_attr a; enter(); (void)lc_netlink_find_attr(&c, IFLA_MTU, &a); }
+static void case_lc_netlink_nested(void) { uint8_t v[4] = { 0 }; lc_netlink_attr a = { .value = v, .length = sizeof v }; enter(); (void)lc_netlink_nested(&a); }
+static void case_lc_netlink_attr_u8(void) { uint8_t v[1] = { 1 }; lc_netlink_attr a = { .value = v, .length = sizeof v }; enter(); (void)lc_netlink_attr_u8(&a); }
+static void case_lc_netlink_attr_u16(void) { uint8_t v[2] = { 1 }; lc_netlink_attr a = { .value = v, .length = sizeof v }; enter(); (void)lc_netlink_attr_u16(&a); }
+static void case_lc_netlink_attr_u32(void) { uint8_t v[4] = { 1 }; lc_netlink_attr a = { .value = v, .length = sizeof v }; enter(); (void)lc_netlink_attr_u32(&a); }
+static void case_lc_netlink_attr_string(void) { uint8_t v[3] = "lo"; lc_netlink_attr a = { .value = v, .length = sizeof v }; char t[4]; enter(); (void)lc_netlink_attr_string(&a, t, sizeof t); }
+static void case_lc_netlink_request(void) { NETLINK_BEGUN(b, buf); uint32_t r[16]; enter(); (void)lc_netlink_request(-1, &b, r, sizeof r, NULL, NULL); }
+
 /* lightc/time.h */
 
 static void case_lc_time_now(void) { enter(); (void)lc_time_now(); }
@@ -955,6 +997,12 @@ static const index_case cases[] = {
     CASE(lc_wait_status_exit_code),
 
     CASE(lc_userns_set_maps),
+    CASE(lc_netlink_begin), CASE(lc_netlink_add_data), CASE(lc_netlink_add_attr), CASE(lc_netlink_add_attr_u8),
+    CASE(lc_netlink_add_attr_u16), CASE(lc_netlink_add_attr_u32), CASE(lc_netlink_add_attr_string),
+    CASE(lc_netlink_nest_begin), CASE(lc_netlink_nest_end), CASE(lc_netlink_finish), CASE(lc_netlink_messages),
+    CASE(lc_netlink_next_message), CASE(lc_netlink_read_header), CASE(lc_netlink_next_attr),
+    CASE(lc_netlink_find_attr), CASE(lc_netlink_nested), CASE(lc_netlink_attr_u8), CASE(lc_netlink_attr_u16),
+    CASE(lc_netlink_attr_u32), CASE(lc_netlink_attr_string), CASE(lc_netlink_request),
     CASE(lc_runtime_page_size), CASE(lc_runtime_init), CASE(lc_runtime_argc), CASE(lc_runtime_argv),
     CASE(lc_runtime_envp), CASE(lc_auxv_get), CASE(lc_env_get), CASE(lc_allocate_pages),
     CASE(lc_free_pages), CASE(lc_arena_create), CASE(lc_arena_destroy), CASE(lc_arena_allocate),
@@ -973,6 +1021,7 @@ static const char *const covered[] = {
     "lightc/memory.h",
     "lightc/process.h",
     "lightc/userns.h",
+    "lightc/netlink.h",
 };
 
 /* --- Running a case --- */
@@ -1142,6 +1191,7 @@ static void test_event_h(void)    { check_header("lightc/event.h"); }
 static void test_memory_h(void)   { check_header("lightc/memory.h"); }
 static void test_process_h(void)  { check_header("lightc/process.h"); }
 static void test_userns_h(void)   { check_header("lightc/userns.h"); }
+static void test_netlink_h(void)  { check_header("lightc/netlink.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1201,5 +1251,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_memory_h);
     TEST_RUN(test_process_h);
     TEST_RUN(test_userns_h);
+    TEST_RUN(test_netlink_h);
     return test_main();
 }

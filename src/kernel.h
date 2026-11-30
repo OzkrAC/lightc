@@ -180,6 +180,15 @@ struct iovec {
  * include/linux/socket.h) */
 #define MSG_NOSIGNAL  0x4000
 
+/* --- Receive flags, for netlink.c (the kernel's include/linux/socket.h) --- */
+
+/* recvfrom gives the datagram's whole length, even where it was longer
+ * than the buffer and was cut, so the caller can tell. */
+#define MSG_TRUNC     0x20
+
+/* recvfrom returns EAGAIN where nothing is queued, instead of waiting. */
+#define MSG_DONTWAIT  0x40
+
 /* --- clone (<linux/sched.h>), for thread.c, which says what each is for --- */
 
 #define CLONE_VM              0x00000100

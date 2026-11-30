@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (669 tests in 37 suites)
+ninja test           # build and run the test suites (690 tests in 38 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork stress test (tests/stress_fork.c)
@@ -41,6 +41,7 @@ Each test of a suite or regress program runs in a child process of its own, whic
 `test_sandbox` runs each of its tests in user, mount, pid and UTS namespaces of its own, which need no privilege. Where they cannot be made, as under qemu-user, or where AppArmor gives them no capabilities, as Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1` does by default, every test of it skips, which fails `ninja test`. Lift that with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, as CI does, or set `LIGHTC_TEST_ALLOW_SKIP=test_sandbox`.
 
 `test_userns` maps children in new user namespaces too, and there its tests of them skip; its tests of `lc_userns_set_maps`'s checks make no namespace and run.
+`test_netlink` makes and changes interfaces in such a sandbox, in a network namespace of the sandbox's own, so nothing it makes is seen outside. Where sandboxes cannot be made, its four tests that do so skip, and its others, of the builder, the reader and the requests that need no privilege, run.
 
 `configure` builds for the target of `CC` (default `gcc`), x86_64 or aarch64, and takes `ar`, `strip` and `objcopy` with `CC`'s prefix when those are installed. It reads `CC`, `AR`, `STRIP`, `OBJCOPY`, `CFLAGS`, `LDFLAGS` and `SYSROOT` from the environment; the comment at the top of `configure` says what each does. `ARCH` is still read, but it must equal the compiler's arch. A cross build for aarch64, where `ninja all tests` builds the default target and the test suites without running anything:
 
@@ -87,6 +88,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `coroutine.h` | Stackful coroutines with cooperative scheduling (~5ns context switch) |
 | `async.h` | Async I/O via `io_uring` |
 | `socket.h` | TCP/UDP sockets, IPv4 and IPv6, and sockets of any family through `lc_socket_open`; all close-on-exec, and sends never raise SIGPIPE |
+| `netlink.h` | Route netlink, which `ip` speaks: the kernel's structures and constants for interfaces, addresses and routes, a builder of messages over the caller's buffer that never writes past it, a reader that checks every length it reads, `lc_netlink_request`, which sends a request and reads its whole reply, matched to it by sequence number and port id, and `lc_ifreq` for an interface's flags |
 | `time.h` | Monotonic clock, wall clock, date/time conversion, formatting |
 | `log.h` | Leveled logging with plain text and JSON output |
 | `signal.h` | Signal handling (portable across x86_64/aarch64) |

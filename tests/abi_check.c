@@ -83,6 +83,24 @@
 #include <asm/prctl.h>       /* ARCH_SET_FS */
 #endif
 
+/* <lightc/netlink.h>: route netlink and an interface's flags. <linux/if.h>
+ * includes the C library's <sys/socket.h> for struct sockaddr, and this
+ * file includes no header of a C library, so that header's guard is
+ * defined, which makes its include do nothing, and struct sockaddr is the
+ * kernel's own, from its include/linux/socket.h, which is not UAPI. */
+#include <linux/netlink.h>   /* NETLINK_ROUTE, NLMSG_*, NLM_F_*, NLA_*, struct sockaddr_nl, nlmsghdr, nlmsgerr */
+#include <linux/rtnetlink.h> /* RTM_*, RTA_*, RTN_*, RTPROT_*, RT_SCOPE_*, RT_TABLE_*, struct rtattr, rtmsg, ifinfomsg */
+#include <linux/if_link.h>   /* IFLA_*, IFLA_INFO_*, IFLA_BRPORT_* */
+#include <linux/if_addr.h>   /* IFA_*, struct ifaddrmsg */
+#include <linux/veth.h>      /* VETH_INFO_* */
+#include <linux/sockios.h>   /* SIOCGIFFLAGS, SIOCSIFFLAGS */
+#define _SYS_SOCKET_H 1
+struct sockaddr {
+    __kernel_sa_family_t sa_family;
+    char                 sa_data[14];
+};
+#include <linux/if.h>        /* IFF_*, IFNAMSIZ, struct ifreq */
+
 /* --- The macros of lightc's headers, by how each is checked --- */
 
 /* Macros with the UAPI name and value on both arches. */
@@ -144,6 +162,47 @@
     /* <lightc/syscall.h>: ppoll's events (<linux/poll.h>) */               \
     X(POLLIN) X(POLLPRI) X(POLLOUT) X(POLLERR) X(POLLHUP) X(POLLNVAL)       \
     X(POLLRDHUP)                                                            \
+    /* <lightc/netlink.h>: route netlink's protocol, message types, flags   \
+     * and attributes (<linux/netlink.h>, <linux/rtnetlink.h>,              \
+     * <linux/if_link.h>, <linux/if_addr.h>, <linux/veth.h>), and an        \
+     * interface's flags and their requests (<linux/if.h>,                  \
+     * <linux/sockios.h>) */                                                \
+    X(NETLINK_ROUTE) X(NLMSG_NOOP) X(NLMSG_ERROR) X(NLMSG_DONE)             \
+    X(NLMSG_OVERRUN) X(NLMSG_MIN_TYPE) X(NLM_F_REQUEST) X(NLM_F_MULTI)      \
+    X(NLM_F_ACK) X(NLM_F_ECHO) X(NLM_F_DUMP_INTR) X(NLM_F_DUMP_FILTERED)    \
+    X(NLM_F_ROOT) X(NLM_F_MATCH) X(NLM_F_ATOMIC) X(NLM_F_DUMP)              \
+    X(NLM_F_REPLACE) X(NLM_F_EXCL) X(NLM_F_CREATE) X(NLM_F_APPEND)          \
+    X(NLM_F_NONREC) X(NLM_F_BULK) X(NLM_F_CAPPED) X(NLM_F_ACK_TLVS)         \
+    X(NLA_F_NESTED) X(NLA_F_NET_BYTEORDER) X(NLA_TYPE_MASK) X(RTM_NEWLINK)  \
+    X(RTM_DELLINK) X(RTM_GETLINK) X(RTM_SETLINK) X(RTM_NEWADDR)             \
+    X(RTM_DELADDR) X(RTM_GETADDR) X(RTM_NEWROUTE) X(RTM_DELROUTE)           \
+    X(RTM_GETROUTE) X(IFLA_UNSPEC) X(IFLA_ADDRESS) X(IFLA_BROADCAST)        \
+    X(IFLA_IFNAME) X(IFLA_MTU) X(IFLA_LINK) X(IFLA_QDISC) X(IFLA_STATS)     \
+    X(IFLA_MASTER) X(IFLA_TXQLEN) X(IFLA_OPERSTATE) X(IFLA_LINKMODE)        \
+    X(IFLA_LINKINFO) X(IFLA_NET_NS_PID) X(IFLA_IFALIAS) X(IFLA_STATS64)     \
+    X(IFLA_AF_SPEC) X(IFLA_GROUP) X(IFLA_NET_NS_FD) X(IFLA_EXT_MASK)        \
+    X(IFLA_PROMISCUITY) X(IFLA_NUM_TX_QUEUES) X(IFLA_NUM_RX_QUEUES)         \
+    X(IFLA_CARRIER) X(IFLA_LINK_NETNSID) X(IFLA_MIN_MTU) X(IFLA_MAX_MTU)    \
+    X(IFLA_ALT_IFNAME) X(IFLA_PERM_ADDRESS) X(IFLA_INFO_UNSPEC)             \
+    X(IFLA_INFO_KIND) X(IFLA_INFO_DATA) X(IFLA_INFO_XSTATS)                 \
+    X(IFLA_INFO_SLAVE_KIND) X(IFLA_INFO_SLAVE_DATA) X(IFLA_BRPORT_ISOLATED) \
+    X(VETH_INFO_UNSPEC) X(VETH_INFO_PEER) X(IFA_UNSPEC) X(IFA_ADDRESS)      \
+    X(IFA_LOCAL) X(IFA_LABEL) X(IFA_BROADCAST) X(IFA_ANYCAST)               \
+    X(IFA_CACHEINFO) X(IFA_MULTICAST) X(IFA_FLAGS) X(IFA_RT_PRIORITY)       \
+    X(RTA_UNSPEC) X(RTA_DST) X(RTA_SRC) X(RTA_IIF) X(RTA_OIF)               \
+    X(RTA_GATEWAY) X(RTA_PRIORITY) X(RTA_PREFSRC) X(RTA_METRICS)            \
+    X(RTA_MULTIPATH) X(RTA_FLOW) X(RTA_CACHEINFO) X(RTA_TABLE) X(RTA_MARK)  \
+    X(RTA_PREF) X(RT_TABLE_UNSPEC) X(RT_TABLE_COMPAT) X(RT_TABLE_DEFAULT)   \
+    X(RT_TABLE_MAIN) X(RT_TABLE_LOCAL) X(RT_SCOPE_UNIVERSE)                 \
+    X(RT_SCOPE_SITE) X(RT_SCOPE_LINK) X(RT_SCOPE_HOST) X(RT_SCOPE_NOWHERE)  \
+    X(RTPROT_UNSPEC) X(RTPROT_REDIRECT) X(RTPROT_KERNEL) X(RTPROT_BOOT)     \
+    X(RTPROT_STATIC) X(RTN_UNSPEC) X(RTN_UNICAST) X(RTN_LOCAL)              \
+    X(RTN_BROADCAST) X(RTN_ANYCAST) X(RTN_MULTICAST) X(RTN_BLACKHOLE)       \
+    X(RTN_UNREACHABLE) X(RTN_PROHIBIT) X(RTN_THROW) X(RTN_NAT)              \
+    X(RTN_XRESOLVE) X(IFF_UP) X(IFF_BROADCAST) X(IFF_LOOPBACK)              \
+    X(IFF_POINTOPOINT) X(IFF_RUNNING) X(IFF_NOARP) X(IFF_PROMISC)           \
+    X(IFF_ALLMULTI) X(IFF_MULTICAST) X(IFF_LOWER_UP) X(IFNAMSIZ)            \
+    X(SIOCGIFFLAGS) X(SIOCSIFFLAGS)                                         \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -332,6 +391,9 @@
     X(LC_DT_UNKNOWN)                                                        \
     /* <lightc/userns.h> */                                                 \
     X(LC_USERNS_MAP_MAX_LINES)                                              \
+    /* src/kernel.h: recvfrom's flags, for netlink.c, in the kernel's       \
+     * include/linux/socket.h, which is not UAPI */                         \
+    X(MSG_TRUNC) X(MSG_DONTWAIT)                                            \
     /* src/kernel.h */                                                      \
     X(DT_INIT_ARRAY) X(DT_FINI_ARRAY) X(DT_INIT_ARRAYSZ) X(DT_FINI_ARRAYSZ) \
     X(DT_RELRSZ) X(DT_RELR) X(DT_RELRENT) X(DT_FLAGS) X(DF_STATIC_TLS)      \
@@ -353,6 +415,9 @@
 #define LIGHTC_OWN(X)                                                       \
     /* <lightc/socket.h> */                                                 \
     X(LC_SOCK_INHERIT)                                                      \
+    /* <lightc/netlink.h>: the size of reply buffer it advises, and how     \
+     * many nests a builder holds open */                                   \
+X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     /* <lightc/signal.h>, <lightc/time.h> and <lightc/event.h>: the same    \
      * flag, for the fds of signalfd4, timerfd_create and eventfd2 */       \
     X(LC_SIGNAL_FD_INHERIT) X(LC_TIMER_FD_INHERIT) X(LC_EVENT_FD_INHERIT)   \
@@ -698,6 +763,150 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef POLLHUP
 #undef POLLNVAL
 #undef POLLRDHUP
+/* <lightc/netlink.h>'s. IFLA_*, IFA_*, RTA_*, RTN_*, RT_SCOPE_*, RT_TABLE_*,
+ * VETH_INFO_* and IFLA_INFO_* are enum constants of the UAPI, some with a
+ * macro of the same name too: an #undef of one without does nothing, and
+ * <lightc/netlink.h>'s macros then hide it. */
+#undef NETLINK_ROUTE
+#undef NLMSG_NOOP
+#undef NLMSG_ERROR
+#undef NLMSG_DONE
+#undef NLMSG_OVERRUN
+#undef NLMSG_MIN_TYPE
+#undef NLM_F_REQUEST
+#undef NLM_F_MULTI
+#undef NLM_F_ACK
+#undef NLM_F_ECHO
+#undef NLM_F_DUMP_INTR
+#undef NLM_F_DUMP_FILTERED
+#undef NLM_F_ROOT
+#undef NLM_F_MATCH
+#undef NLM_F_ATOMIC
+#undef NLM_F_DUMP
+#undef NLM_F_REPLACE
+#undef NLM_F_EXCL
+#undef NLM_F_CREATE
+#undef NLM_F_APPEND
+#undef NLM_F_NONREC
+#undef NLM_F_BULK
+#undef NLM_F_CAPPED
+#undef NLM_F_ACK_TLVS
+#undef NLA_F_NESTED
+#undef NLA_F_NET_BYTEORDER
+#undef NLA_TYPE_MASK
+#undef RTM_NEWLINK
+#undef RTM_DELLINK
+#undef RTM_GETLINK
+#undef RTM_SETLINK
+#undef RTM_NEWADDR
+#undef RTM_DELADDR
+#undef RTM_GETADDR
+#undef RTM_NEWROUTE
+#undef RTM_DELROUTE
+#undef RTM_GETROUTE
+#undef IFLA_UNSPEC
+#undef IFLA_ADDRESS
+#undef IFLA_BROADCAST
+#undef IFLA_IFNAME
+#undef IFLA_MTU
+#undef IFLA_LINK
+#undef IFLA_QDISC
+#undef IFLA_STATS
+#undef IFLA_MASTER
+#undef IFLA_TXQLEN
+#undef IFLA_OPERSTATE
+#undef IFLA_LINKMODE
+#undef IFLA_LINKINFO
+#undef IFLA_NET_NS_PID
+#undef IFLA_IFALIAS
+#undef IFLA_STATS64
+#undef IFLA_AF_SPEC
+#undef IFLA_GROUP
+#undef IFLA_NET_NS_FD
+#undef IFLA_EXT_MASK
+#undef IFLA_PROMISCUITY
+#undef IFLA_NUM_TX_QUEUES
+#undef IFLA_NUM_RX_QUEUES
+#undef IFLA_CARRIER
+#undef IFLA_LINK_NETNSID
+#undef IFLA_MIN_MTU
+#undef IFLA_MAX_MTU
+#undef IFLA_ALT_IFNAME
+#undef IFLA_PERM_ADDRESS
+#undef IFLA_INFO_UNSPEC
+#undef IFLA_INFO_KIND
+#undef IFLA_INFO_DATA
+#undef IFLA_INFO_XSTATS
+#undef IFLA_INFO_SLAVE_KIND
+#undef IFLA_INFO_SLAVE_DATA
+#undef IFLA_BRPORT_ISOLATED
+#undef VETH_INFO_UNSPEC
+#undef VETH_INFO_PEER
+#undef IFA_UNSPEC
+#undef IFA_ADDRESS
+#undef IFA_LOCAL
+#undef IFA_LABEL
+#undef IFA_BROADCAST
+#undef IFA_ANYCAST
+#undef IFA_CACHEINFO
+#undef IFA_MULTICAST
+#undef IFA_FLAGS
+#undef IFA_RT_PRIORITY
+#undef RTA_UNSPEC
+#undef RTA_DST
+#undef RTA_SRC
+#undef RTA_IIF
+#undef RTA_OIF
+#undef RTA_GATEWAY
+#undef RTA_PRIORITY
+#undef RTA_PREFSRC
+#undef RTA_METRICS
+#undef RTA_MULTIPATH
+#undef RTA_FLOW
+#undef RTA_CACHEINFO
+#undef RTA_TABLE
+#undef RTA_MARK
+#undef RTA_PREF
+#undef RT_TABLE_UNSPEC
+#undef RT_TABLE_COMPAT
+#undef RT_TABLE_DEFAULT
+#undef RT_TABLE_MAIN
+#undef RT_TABLE_LOCAL
+#undef RT_SCOPE_UNIVERSE
+#undef RT_SCOPE_SITE
+#undef RT_SCOPE_LINK
+#undef RT_SCOPE_HOST
+#undef RT_SCOPE_NOWHERE
+#undef RTPROT_UNSPEC
+#undef RTPROT_REDIRECT
+#undef RTPROT_KERNEL
+#undef RTPROT_BOOT
+#undef RTPROT_STATIC
+#undef RTN_UNSPEC
+#undef RTN_UNICAST
+#undef RTN_LOCAL
+#undef RTN_BROADCAST
+#undef RTN_ANYCAST
+#undef RTN_MULTICAST
+#undef RTN_BLACKHOLE
+#undef RTN_UNREACHABLE
+#undef RTN_PROHIBIT
+#undef RTN_THROW
+#undef RTN_NAT
+#undef RTN_XRESOLVE
+#undef IFF_UP
+#undef IFF_BROADCAST
+#undef IFF_LOOPBACK
+#undef IFF_POINTOPOINT
+#undef IFF_RUNNING
+#undef IFF_NOARP
+#undef IFF_PROMISC
+#undef IFF_ALLMULTI
+#undef IFF_MULTICAST
+#undef IFF_LOWER_UP
+#undef IFNAMSIZ
+#undef SIOCGIFFLAGS
+#undef SIOCSIFFLAGS
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp
@@ -740,6 +949,7 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #include <lightc/event.h>
 #include <lightc/io.h>
 #include <lightc/memory.h>
+#include <lightc/netlink.h>
 #include <lightc/process.h>
 #include <lightc/signal.h>
 #include <lightc/socket.h>
@@ -1214,3 +1424,64 @@ SAME_SIZE(lightc_Elf64_Rela, Elf64_Rela)
 SAME_FIELD(lightc_Elf64_Rela, r_offset, Elf64_Rela, r_offset)
 SAME_FIELD(lightc_Elf64_Rela, r_info, Elf64_Rela, r_info)
 SAME_FIELD(lightc_Elf64_Rela, r_addend, Elf64_Rela, r_addend)
+
+/*
+ * <lightc/netlink.h>: route netlink's address, the headers of a message,
+ * of an error and of an attribute, and those of the three kinds of
+ * request; and the struct ifreq of SIOCGIFFLAGS and SIOCSIFFLAGS, of which
+ * the kernel copies all 40 bytes: lc_ifreq's _pad is the rest of the
+ * kernel's union, from the end of ifr_flags to the end of the struct.
+ */
+SAME_SIZE(lc_sockaddr_nl, struct sockaddr_nl)
+SAME_FIELD(lc_sockaddr_nl, family, struct sockaddr_nl, nl_family)
+SAME_FIELD(lc_sockaddr_nl, _pad, struct sockaddr_nl, nl_pad)
+SAME_FIELD(lc_sockaddr_nl, port_id, struct sockaddr_nl, nl_pid)
+SAME_FIELD(lc_sockaddr_nl, groups, struct sockaddr_nl, nl_groups)
+
+SAME_SIZE(lc_nlmsghdr, struct nlmsghdr)
+SAME_FIELD(lc_nlmsghdr, length, struct nlmsghdr, nlmsg_len)
+SAME_FIELD(lc_nlmsghdr, type, struct nlmsghdr, nlmsg_type)
+SAME_FIELD(lc_nlmsghdr, flags, struct nlmsghdr, nlmsg_flags)
+SAME_FIELD(lc_nlmsghdr, sequence, struct nlmsghdr, nlmsg_seq)
+SAME_FIELD(lc_nlmsghdr, port_id, struct nlmsghdr, nlmsg_pid)
+
+SAME_SIZE(lc_nlmsgerr, struct nlmsgerr)
+SAME_FIELD(lc_nlmsgerr, error, struct nlmsgerr, error)
+SAME_FIELD(lc_nlmsgerr, message, struct nlmsgerr, msg)
+
+SAME_SIZE(lc_rtattr, struct rtattr)
+SAME_FIELD(lc_rtattr, length, struct rtattr, rta_len)
+SAME_FIELD(lc_rtattr, type, struct rtattr, rta_type)
+
+SAME_SIZE(lc_ifinfomsg, struct ifinfomsg)
+SAME_FIELD(lc_ifinfomsg, family, struct ifinfomsg, ifi_family)
+SAME_FIELD(lc_ifinfomsg, _pad, struct ifinfomsg, __ifi_pad)
+SAME_FIELD(lc_ifinfomsg, type, struct ifinfomsg, ifi_type)
+SAME_FIELD(lc_ifinfomsg, index, struct ifinfomsg, ifi_index)
+SAME_FIELD(lc_ifinfomsg, flags, struct ifinfomsg, ifi_flags)
+SAME_FIELD(lc_ifinfomsg, change, struct ifinfomsg, ifi_change)
+
+SAME_SIZE(lc_ifaddrmsg, struct ifaddrmsg)
+SAME_FIELD(lc_ifaddrmsg, family, struct ifaddrmsg, ifa_family)
+SAME_FIELD(lc_ifaddrmsg, prefix_length, struct ifaddrmsg, ifa_prefixlen)
+SAME_FIELD(lc_ifaddrmsg, flags, struct ifaddrmsg, ifa_flags)
+SAME_FIELD(lc_ifaddrmsg, scope, struct ifaddrmsg, ifa_scope)
+SAME_FIELD(lc_ifaddrmsg, index, struct ifaddrmsg, ifa_index)
+
+SAME_SIZE(lc_rtmsg, struct rtmsg)
+SAME_FIELD(lc_rtmsg, family, struct rtmsg, rtm_family)
+SAME_FIELD(lc_rtmsg, dst_length, struct rtmsg, rtm_dst_len)
+SAME_FIELD(lc_rtmsg, src_length, struct rtmsg, rtm_src_len)
+SAME_FIELD(lc_rtmsg, tos, struct rtmsg, rtm_tos)
+SAME_FIELD(lc_rtmsg, table, struct rtmsg, rtm_table)
+SAME_FIELD(lc_rtmsg, protocol, struct rtmsg, rtm_protocol)
+SAME_FIELD(lc_rtmsg, scope, struct rtmsg, rtm_scope)
+SAME_FIELD(lc_rtmsg, type, struct rtmsg, rtm_type)
+SAME_FIELD(lc_rtmsg, flags, struct rtmsg, rtm_flags)
+
+SAME_SIZE(lc_ifreq, struct ifreq)
+SAME_FIELD(lc_ifreq, name, struct ifreq, ifr_name)
+SAME_FIELD(lc_ifreq, flags, struct ifreq, ifr_flags)
+_Static_assert(offsetof(lc_ifreq, _pad) == offsetof(struct ifreq, ifr_flags) + sizeof(((struct ifreq *)0)->ifr_flags) &&
+               offsetof(lc_ifreq, _pad) + sizeof(((lc_ifreq *)0)->_pad) == sizeof(struct ifreq),
+               "lc_ifreq._pad is not the rest of struct ifreq after ifr_flags");

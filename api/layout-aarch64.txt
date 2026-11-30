@@ -150,6 +150,23 @@ lc_id_range size 12 align 4
 lc_id_range.inside offset 0 size 4: uint32_t
 lc_id_range.outside offset 4 size 4: uint32_t
 lc_id_range.count offset 8 size 4: uint32_t
+lc_ifaddrmsg size 8 align 4
+lc_ifaddrmsg.family offset 0 size 1: uint8_t
+lc_ifaddrmsg.prefix_length offset 1 size 1: uint8_t
+lc_ifaddrmsg.flags offset 2 size 1: uint8_t
+lc_ifaddrmsg.scope offset 3 size 1: uint8_t
+lc_ifaddrmsg.index offset 4 size 4: uint32_t
+lc_ifinfomsg size 16 align 4
+lc_ifinfomsg.family offset 0 size 1: uint8_t
+lc_ifinfomsg._pad offset 1 size 1: uint8_t
+lc_ifinfomsg.type offset 2 size 2: uint16_t
+lc_ifinfomsg.index offset 4 size 4: int32_t
+lc_ifinfomsg.flags offset 8 size 4: uint32_t
+lc_ifinfomsg.change offset 12 size 4: uint32_t
+lc_ifreq size 40 align 2
+lc_ifreq.name offset 0 size 16: char[16]
+lc_ifreq.flags offset 16 size 2: int16_t
+lc_ifreq._pad offset 18 size 22: uint8_t[22]
 lc_kernel_sigaction size 32 align 8
 lc_kernel_sigaction.handler offset 0 size 8: void *
 lc_kernel_sigaction.flags offset 8 size 8: uint64_t
@@ -167,6 +184,34 @@ lc_log_entry.fmt offset 8 size 32: lc_format
 lc_log_entry.buffer offset 40 size 512: char[512]
 lc_mutex size 4 align 4
 lc_mutex.state offset 0 size 4: _Atomic(uint32_t)
+lc_netlink_attr size 24 align 8
+lc_netlink_attr.type offset 0 size 2: uint16_t
+lc_netlink_attr.flags offset 2 size 2: uint16_t
+lc_netlink_attr.value offset 8 size 8: const uint8_t *
+lc_netlink_attr.length offset 16 size 8: size_t
+lc_netlink_builder size 64 align 8
+lc_netlink_builder.buffer offset 0 size 8: uint8_t *
+lc_netlink_builder.size offset 8 size 8: size_t
+lc_netlink_builder.length offset 16 size 8: size_t
+lc_netlink_builder.error offset 24 size 4: int32_t
+lc_netlink_builder.depth offset 28 size 4: uint32_t
+lc_netlink_builder.nests offset 32 size 32: uint32_t[8]
+lc_netlink_cursor size 16 align 8
+lc_netlink_cursor.next offset 0 size 8: const uint8_t *
+lc_netlink_cursor.left offset 8 size 8: size_t
+lc_netlink_message size 32 align 8
+lc_netlink_message.header offset 0 size 16: lc_nlmsghdr
+lc_netlink_message.payload offset 16 size 8: const uint8_t *
+lc_netlink_message.payload_length offset 24 size 8: size_t
+lc_nlmsgerr size 20 align 4
+lc_nlmsgerr.error offset 0 size 4: int32_t
+lc_nlmsgerr.message offset 4 size 16: lc_nlmsghdr
+lc_nlmsghdr size 16 align 4
+lc_nlmsghdr.length offset 0 size 4: uint32_t
+lc_nlmsghdr.type offset 4 size 2: uint16_t
+lc_nlmsghdr.flags offset 6 size 2: uint16_t
+lc_nlmsghdr.sequence offset 8 size 4: uint32_t
+lc_nlmsghdr.port_id offset 12 size 4: uint32_t
 lc_once size 4 align 4
 lc_once.state offset 0 size 4: _Atomic(uint32_t)
 lc_pollfd size 8 align 4
@@ -222,6 +267,19 @@ lc_ringbuf.capacity offset 16 size 8: size_t
 lc_ringbuf.mask offset 24 size 8: size_t
 lc_ringbuf.head offset 32 size 8: _Atomic(size_t)
 lc_ringbuf.tail offset 40 size 8: _Atomic(size_t)
+lc_rtattr size 4 align 2
+lc_rtattr.length offset 0 size 2: uint16_t
+lc_rtattr.type offset 2 size 2: uint16_t
+lc_rtmsg size 12 align 4
+lc_rtmsg.family offset 0 size 1: uint8_t
+lc_rtmsg.dst_length offset 1 size 1: uint8_t
+lc_rtmsg.src_length offset 2 size 1: uint8_t
+lc_rtmsg.tos offset 3 size 1: uint8_t
+lc_rtmsg.table offset 4 size 1: uint8_t
+lc_rtmsg.protocol offset 5 size 1: uint8_t
+lc_rtmsg.scope offset 6 size 1: uint8_t
+lc_rtmsg.type offset 7 size 1: uint8_t
+lc_rtmsg.flags offset 8 size 4: uint32_t
 lc_rwlock size 4 align 4
 lc_rwlock.state offset 0 size 4: _Atomic(uint32_t)
 struct lc_scheduler size 192 align 8
@@ -260,6 +318,11 @@ lc_signal_stack size 24 align 8
 lc_signal_stack.base offset 0 size 8: void *
 lc_signal_stack.flags offset 8 size 4: int32_t
 lc_signal_stack.size offset 16 size 8: size_t
+lc_sockaddr_nl size 12 align 4
+lc_sockaddr_nl.family offset 0 size 2: uint16_t
+lc_sockaddr_nl._pad offset 2 size 2: uint16_t
+lc_sockaddr_nl.port_id offset 4 size 4: uint32_t
+lc_sockaddr_nl.groups offset 8 size 4: uint32_t
 lc_socket_address size 16 align 4
 lc_socket_address.family offset 0 size 2: uint16_t
 lc_socket_address.port offset 2 size 2: uint16_t
