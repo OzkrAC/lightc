@@ -9,7 +9,8 @@
  * parent frame.
  *
  * Called from C, by lc_kernel_clone in src/process.c, which picks the
- * flags, the TLS and the hook:
+ * flags, the TLS and the hook, and by lc_process_spawn in src/spawn.c,
+ * which asks for a pidfd:
  *   lc_sysret lc_clone_start(int64_t flags, void *stack_top,
  *                            int (*fn)(void *), void *arg,
  *                            void *tls, void (*child_hook)(void));
@@ -19,7 +20,11 @@
  *   x1 = stack_top
  *   x2 = fn
  *   x3 = arg
- *   x4 = tls          (used by the kernel only with CLONE_SETTLS)
+ *   x4 = tls          with CLONE_SETTLS in flags, the child's TLS, and
+ *                     clone's parent_tid is NULL; without it, clone's
+ *                     parent_tid, where the kernel writes the pidfd that
+ *                     CLONE_PIDFD gives the parent (or the child's tid for
+ *                     CLONE_PARENT_SETTID), or NULL, and the TLS is 0
  *   x5 = child_hook   (NULL for none)
  *
  * Returns:
@@ -56,9 +61,16 @@ lc_clone_start:
      *
      * aarch64 selects CONFIG_CLONE_BACKWARDS, so the kernel signature is
      *   clone(flags, newsp, parent_tidptr, tls, child_tidptr)
-     * i.e. x2 = parent_tid → 0, x3 = tls (from x4), x4 = child_tid → 0. */
-    mov     x3, x4
+     * i.e. with CLONE_SETTLS x2 = parent_tid → 0 and x3 = tls (from x4),
+     * without it x2 = parent_tid (from x4) and x3 = tls → 0; x4 =
+     * child_tid → 0. */
     mov     x2, #0
+    mov     x3, x4
+    tst     x0, #0x80000            /* CLONE_SETTLS */
+    b.ne    .Lclone_call
+    mov     x2, x4                  /* parent_tid */
+    mov     x3, #0
+.Lclone_call:
     mov     x4, #0
     mov     x8, #220
     svc     #0

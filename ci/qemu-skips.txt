@@ -52,6 +52,15 @@ test_openat     9
 # to the host's kernel, which also reports a guest's pidfd ready to ppoll.
 test_process    4
 
+# test_spawn stands in for a sandbox without close_range, or without /proc,
+# and for Linux 5.10, which lacks CLOSE_RANGE_CLOEXEC, with a seccomp
+# filter, so its four tests that install one skip; and the test that a
+# fork holding a copy of the spawn's pipe does not hold the spawn needs
+# the child to run in the caller's memory, which qemu-user makes a fork:
+# five. Its other tests run, as their children are the host's /bin/cat,
+# /bin/sh and /bin/true, which qemu-user's execve runs natively.
+test_spawn      5
+
 # qemu-user's clone refuses CLONE_NEWUSER and the other namespace flags, so
 # every test of test_sandbox, each of which runs in a sandbox of
 # tests/sandbox.h, skips, one SKIP: line each. Adding a test adds one here.

@@ -9,7 +9,8 @@
  * parent frame.
  *
  * Called from C, by lc_kernel_clone in src/process.c, which picks the
- * flags, the TLS and the hook:
+ * flags, the TLS and the hook, and by lc_process_spawn in src/spawn.c,
+ * which asks for a pidfd:
  *   lc_sysret lc_clone_start(int64_t flags, void *stack_top,
  *                            int (*fn)(void *), void *arg,
  *                            void *tls, void (*child_hook)(void));
@@ -19,7 +20,11 @@
  *   rsi = stack_top
  *   rdx = fn
  *   rcx = arg
- *   r8  = tls          (used by the kernel only with CLONE_SETTLS)
+ *   r8  = tls          with CLONE_SETTLS in flags, the child's TLS, and
+ *                      clone's parent_tid is NULL; without it, clone's
+ *                      parent_tid, where the kernel writes the pidfd that
+ *                      CLONE_PIDFD gives the parent (or the child's tid for
+ *                      CLONE_PARENT_SETTID), or NULL, and the TLS is 0
  *   r9  = child_hook   (NULL for none)
  *
  * Returns:
@@ -55,10 +60,15 @@ lc_clone_start:
      *   rax = SYS_clone (56)
      *   rdi = flags       (already set)
      *   rsi = child_stack (already set)
-     *   rdx = parent_tid  → 0
+     *   rdx = parent_tid  → 0 with CLONE_SETTLS, else r8
      *   r10 = child_tid   → 0
-     *   r8  = tls         (already set) */
+     *   r8  = tls         (already set) with CLONE_SETTLS, else 0 */
     xorl    %edx, %edx
+    testl   $0x80000, %edi      /* CLONE_SETTLS */
+    jnz     .Lclone_call
+    movq    %r8, %rdx           /* parent_tid */
+    xorl    %r8d, %r8d
+.Lclone_call:
     xorl    %r10d, %r10d
     movl    $56, %eax
     syscall

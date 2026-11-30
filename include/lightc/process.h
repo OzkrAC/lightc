@@ -4,7 +4,9 @@
 #include "types.h"
 
 /*
- * Processes: pidfds, and waits for a child that decode how it ended.
+ * Processes: pidfds, waits for a child that decode how it ended, the
+ * closing of fds a child should not have, and lc_process_spawn, which
+ * starts a program in a child, below.
  *
  * A pidfd is a file descriptor for one process, whatever later becomes of
  * its pid: lc_pidfd_send_signal through it never signals a process that
@@ -21,9 +23,11 @@
  * through a pidfd, and lc_process_wait_pid by pid, as wait4 does, for a
  * child that has no pidfd.
  *
- * Each function makes one system call, or none, and touches no state of
- * lightc's, so a signal handler can call it, and so can the child of a
- * raw clone.
+ * Each of the pidfd and wait functions makes one system call, or none,
+ * and touches no state of lightc's, so a signal handler can call it, and
+ * so can the child of a raw clone. lc_close_range, lc_close_all_except and
+ * lc_process_spawn touch none either, and allocate nothing, but make more
+ * system calls each, as they say.
  *
  * Without pidfds: pidfd_send_signal is from Linux 5.1, pidfd_open from
  * 5.3 and waitid's P_PIDFD from 5.4, each older than lightc's floor of
@@ -163,5 +167,208 @@ typedef struct {
  * continued, which no exit status describes. It makes no system call.
  */
 [[nodiscard]] int32_t lc_wait_status_exit_code(const lc_wait_status *status);
+
+/* --- Closing fds: lc_close_range and lc_close_all_except --- */
+
+/* Flags for lc_close_range and lc_close_all_except, and for the
+ * LC_SPAWN_CLOSE_RANGE action: the kernel's CLOSE_RANGE_UNSHARE and
+ * CLOSE_RANGE_CLOEXEC. */
+#define LC_CLOSE_RANGE_UNSHARE  (1U << 1)  /* first give the caller a table of fds of its own */
+#define LC_CLOSE_RANGE_CLOEXEC  (1U << 2)  /* mark the fds close-on-exec instead of closing them */
+
+/*
+ * Close every open fd from first to last, both included, or with
+ * LC_CLOSE_RANGE_CLOEXEC in flags mark each one close-on-exec. value = 0.
+ * A last above the highest open fd stops there, so (3, UINT32_MAX, 0)
+ * closes every fd from 3 up. With LC_CLOSE_RANGE_UNSHARE the caller first
+ * gets a table of fds of its own, where it shared one with another thread
+ * or process, which keeps theirs. LC_ERR_INVAL for first above last or a
+ * flag that is not LC_CLOSE_RANGE_*, with no system call made, and
+ * LC_ERR_NOMEM where the table cannot be copied.
+ *
+ * It makes close_range, from Linux 5.9. Where that gives ENOSYS or EPERM,
+ * which the kernel never gives for it and a seccomp filter does, or
+ * EINVAL for LC_CLOSE_RANGE_CLOEXEC, which Linux 5.10 lacks, it does the
+ * same to each fd of the range that /proc/self/fd lists, and where /proc
+ * cannot be opened, as before it is mounted, to each fd of the range
+ * below the soft limit of RLIMIT_NOFILE, one call each: an fd above that
+ * limit, opened before it was lowered, is then left open. With
+ * LC_CLOSE_RANGE_UNSHARE these make unshare(CLONE_FILES) first.
+ *
+ * It allocates nothing and touches no state of lightc's, so the child of
+ * a raw clone may call it.
+ */
+[[nodiscard]] lc_result lc_close_range(uint32_t first, uint32_t last, uint32_t flags);
+
+/*
+ * Close every open fd but the count fds that keep lists, or with
+ * LC_CLOSE_RANGE_CLOEXEC in flags mark each of those close-on-exec,
+ * leaving the listed ones as they were. value = 0. 0, 1 and 2 are closed
+ * too, unless listed. keep may be in any order and list an fd more than
+ * once, and an entry below 0 keeps nothing, so a list may hold -1 for an
+ * fd the caller does not have; keep may be NULL when count is 0, which
+ * closes every fd. LC_ERR_INVAL for keep NULL with count above 0 or a flag
+ * that is not LC_CLOSE_RANGE_*, with no system call made.
+ *
+ * It makes one close_range for each run of fds between the listed ones,
+ * finding each run with a pass over keep, so its cost grows with the
+ * square of count. Where close_range is refused as lc_close_range says, it
+ * does the same in one pass over /proc/self/fd, or one fd at a time below
+ * RLIMIT_NOFILE where /proc cannot be opened. lightbox's close_all_but is
+ * this with 0, 1 and 2 listed. It allocates nothing and touches no state
+ * of lightc's, so the child of a raw clone may call it.
+ */
+[[nodiscard]] lc_result lc_close_all_except(const int32_t *keep, size_t count, uint32_t flags);
+
+/* --- Starting a program: lc_process_spawn --- */
+
+/*
+ * lc_process_spawn starts a program in a new child process, as posix_spawn
+ * does: the child does what a list of lc_spawn_action says, in order, and
+ * execs the program, and the caller learns whether it got that far.
+ *
+ * The child is a clone with CLONE_VM and CLONE_VFORK: it runs in the
+ * caller's memory, on a small stack of its own, while the calling thread
+ * waits until it has execed or exited, so no memory is copied, however
+ * much the caller has. It runs neither lightc's fork hooks nor those of
+ * lc_atfork, and it allocates nothing and takes no lock, so threads that
+ * allocate, log or hold locks beside it cannot hang it. The actions are
+ * data, each one or two system calls, not code the caller gives.
+ *
+ * Signals: the calling thread blocks every signal around the clone, so
+ * the child starts with all of them blocked. The child then gives each
+ * signal that has a handler, and each of options->default_signals, its
+ * default action; a signal that the caller ignores stays ignored, as
+ * across an exec. Then it does the actions, sets its signal mask to the
+ * caller's from before the call, less the shutdown signals that lightc
+ * blocked (<lightc/lifecycle.h>), or to options->mask with
+ * LC_SPAWN_SET_MASK, and execs. So no handler of the caller's ever runs in
+ * the child, and a program spawned once the shutdown signals are set up
+ * starts with them unblocked, as one that lc_kernel_execute starts does.
+ * The calling thread's own mask is as it was when the call returns.
+ *
+ * An action or exec that fails sends its errno to the caller through a
+ * close-on-exec pipe, and the child exits with status 127, which
+ * lc_process_spawn reaps: the call returns that errno, and
+ * result->failed_step says which step failed. The exec closes the pipe, so
+ * nothing on it says the exec worked. A child that a signal ends before
+ * its exec, such as one whose default action a pending signal takes once
+ * the mask is set, is reported as started, and the wait tells how it
+ * ended.
+ *
+ * qemu-user makes a clone of CLONE_VM and CLONE_VFORK a fork: the child
+ * then has a copy of the memory and the caller does not wait for its
+ * exec, but reads the pipe until the exec or the error, so the call
+ * returns the same.
+ */
+
+/* What an lc_spawn_action does in the child. */
+typedef enum {
+    LC_SPAWN_DUP2 = 1,         /* make fd a copy of from, open without close-on-exec;
+                                  with from == fd, take close-on-exec off fd */
+    LC_SPAWN_CLOSE = 2,        /* close fd; one that is not open is no error */
+    LC_SPAWN_CLOSE_RANGE = 3,  /* close each fd from fd to last, as lc_close_range
+                                  does with flags */
+    LC_SPAWN_OPEN = 4,         /* open path with flags and mode, as fd */
+    LC_SPAWN_CHDIR = 5,        /* make path the working directory */
+    LC_SPAWN_FCHDIR = 6,       /* make the directory fd is open on the working directory */
+    LC_SPAWN_SETSID = 7        /* start a new session, and a process group, that the child leads */
+} lc_spawn_action_kind;
+
+/*
+ * One step of the child before its exec: kind, and the fields that kind
+ * reads, as lc_spawn_action_kind says. The fds are the child's, which
+ * start as copies of the caller's, and each action sees what those before
+ * it did. A field that kind does not read is not read, so an initializer
+ * names only the ones it needs:
+ *   { .kind = LC_SPAWN_DUP2, .fd = 1, .from = pipe_write }
+ *   { .kind = LC_SPAWN_CLOSE_RANGE, .fd = 3, .last = UINT32_MAX }
+ *   { .kind = LC_SPAWN_OPEN, .fd = 0, .path = "/dev/null", .flags = O_RDONLY }
+ */
+typedef struct {
+    lc_spawn_action_kind kind;
+    int32_t     fd;      /* the fd the action makes, closes or reads; LC_SPAWN_CLOSE_RANGE's first */
+    int32_t     from;    /* LC_SPAWN_DUP2: the fd that fd becomes a copy of */
+    uint32_t    last;    /* LC_SPAWN_CLOSE_RANGE: the last fd of the range */
+    uint32_t    flags;   /* LC_SPAWN_OPEN: the open's O_* flags; LC_SPAWN_CLOSE_RANGE: LC_CLOSE_RANGE_* */
+    uint32_t    mode;    /* LC_SPAWN_OPEN: the mode of a file that O_CREAT makes */
+    const char *path;    /* LC_SPAWN_OPEN and LC_SPAWN_CHDIR */
+} lc_spawn_action;
+
+/* Flags of lc_spawn_options. */
+#define LC_SPAWN_PIDFD     0x1   /* give a pidfd of the child, in result->pidfd */
+#define LC_SPAWN_SET_MASK  0x2   /* the child's signal mask is options->mask */
+
+/*
+ * What lc_process_spawn starts, and how. path, argv and envp are what
+ * execve takes: path names the program, which is not looked for in PATH,
+ * and argv and envp are lists that end with NULL. mask is read with
+ * LC_SPAWN_SET_MASK only. mask and default_signals hold signal n at bit
+ * n - 1, as an lc_signal_set's bits do; SIGKILL and SIGSTOP are left as
+ * they are.
+ */
+typedef struct {
+    const char  *path;             /* the program */
+    char *const *argv;             /* its arguments */
+    char *const *envp;             /* its environment */
+    uint64_t     mask;             /* with LC_SPAWN_SET_MASK, the child's signal mask */
+    uint64_t     default_signals;  /* signals the child gives their default action, ignored or not */
+    uint32_t     flags;            /* LC_SPAWN_PIDFD, LC_SPAWN_SET_MASK */
+} lc_spawn_options;
+
+/*
+ * What lc_process_spawn made. On success pid is the child's, pidfd a
+ * pidfd of it with LC_SPAWN_PIDFD and -1 without, and failed_step -1. When
+ * the call fails, pid and pidfd are -1, and failed_step is the step of the
+ * child that failed: i for actions[i], count for the exec, and -1 when no
+ * step of a child failed, as when no child was made.
+ */
+typedef struct {
+    int32_t pid;
+    int32_t pidfd;
+    int32_t failed_step;
+} lc_spawn_result;
+
+/*
+ * Start the program that options names in a new child process, after the
+ * count actions of actions, and write what it made to *result, unless
+ * result is NULL. value = the child's pid. The overview above says what
+ * the child does and in what order.
+ *
+ * The caller reaps the child, unless SIGCHLD is ignored: with
+ * LC_SPAWN_PIDFD, lc_process_wait(result->pidfd, ...) does, and
+ * lc_wait_fd of <lightc/event.h> waits for its end until a deadline, and
+ * the caller closes the pidfd, which is close-on-exec, when done with it;
+ * without it, lc_process_wait_pid(pid, ...) does. The pidfd comes from
+ * CLONE_PIDFD, made by the clone itself, so it is the child's whatever
+ * becomes of its pid. A spawn that fails leaves no child: one that failed
+ * after the clone has been reaped, through its pidfd with LC_SPAWN_PIDFD,
+ * else by pid, which another thread that waits for any child can reap
+ * first, harmlessly. Every fd the call opened is closed again, and the
+ * calling thread's signal mask is as it was.
+ *
+ * The errors: LC_ERR_INVAL, with no child made, for options or its path
+ * NULL, a flag that is not LC_SPAWN_*, LC_SPAWN_PIDFD with result NULL,
+ * actions NULL with count above 0, a count above INT32_MAX, or an action
+ * of no kind, with path NULL for LC_SPAWN_OPEN or LC_SPAWN_CHDIR, or with
+ * LC_SPAWN_CLOSE_RANGE's fd below 0 or above last or a flag that is not
+ * LC_CLOSE_RANGE_*. The errors of the pipe, of the stack's mapping and of
+ * the clone, with no child made: a kernel or filter that refuses
+ * CLONE_PIDFD refuses the clone with LC_SPAWN_PIDFD. The errno of the
+ * action or exec that failed, as execve gives them: LC_ERR_NOENT for a
+ * path that does not exist, LC_ERR_ACCES for one that is no file the
+ * caller may run, LC_ERR_NOEXEC for a file the kernel cannot run.
+ *
+ * The child's fds start as copies of the caller's, so a caller with other
+ * threads that open fds without O_CLOEXEC can pass such an fd to the
+ * program; LC_SPAWN_CLOSE_RANGE from the last fd the program is to have
+ * closes them. path, argv, envp and the actions must stay unchanged until
+ * the call returns, as the child reads them in the caller's memory. An
+ * action that waits, such as an open of a FIFO, holds the calling thread
+ * until it ends.
+ */
+[[nodiscard]] lc_result lc_process_spawn(const lc_spawn_options *options,
+                                         const lc_spawn_action *actions, size_t count,
+                                         lc_spawn_result *result);
 
 #endif /* LIGHTC_PROCESS_H */

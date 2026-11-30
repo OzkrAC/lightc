@@ -55,6 +55,7 @@
 #include <asm/statfs.h>      /* struct statfs */
 #include <asm/unistd.h>      /* __NR_* */
 #include <linux/auxvec.h>    /* AT_NULL, AT_PAGESZ */
+#include <linux/close_range.h>  /* CLOSE_RANGE_* */
 #include <linux/elf.h>       /* Elf64_*, ELFMAG*, PT_*, DT_*, ... */
 #include <linux/eventfd.h>   /* EFD_* */
 #include <linux/fcntl.h>     /* O_*, AT_* */
@@ -230,6 +231,11 @@ struct sockaddr {
     X(CLONE_THREAD) X(CLONE_SYSVSEM) X(CLONE_PARENT_SETTID)                 \
     X(CLONE_CHILD_CLEARTID) X(CLONE_SETTLS) X(SA_RESTORER) X(ELFMAG0)       \
     X(CLONE_VFORK)                                                          \
+    /* <lightc/syscall.h>: close_range's flags (<linux/close_range.h>);     \
+     * src/kernel.h: the clone flag and the limit lc_process_spawn and      \
+     * lc_close_range use (<linux/sched.h>, <asm/resource.h>) */            \
+    X(CLOSE_RANGE_UNSHARE) X(CLOSE_RANGE_CLOEXEC) X(CLONE_PIDFD)            \
+    X(RLIMIT_NOFILE)                                                        \
     X(ELFMAG1) X(ELFMAG2) X(ELFMAG3) X(ELFCLASS64) X(ELFDATA2LSB) X(ET_DYN) \
     X(EM_X86_64) X(EM_AARCH64) X(PT_NULL) X(PT_LOAD) X(PT_DYNAMIC) X(PF_X)  \
     X(PF_W) X(PF_R) X(DT_NULL) X(DT_NEEDED) X(DT_HASH) X(DT_STRTAB)         \
@@ -286,6 +292,10 @@ struct sockaddr {
     X(LC_PIDFD_NONBLOCK, PIDFD_NONBLOCK) X(LC_WAIT_NOHANG, WNOHANG)         \
     X(LC_WAIT_STOPPED, WSTOPPED) X(LC_WAIT_CONTINUED, WCONTINUED)           \
     X(LC_WAIT_NOWAIT, WNOWAIT)                                              \
+    /* <lightc/process.h>: the flags of lc_close_range and                  \
+     * lc_close_all_except */                                               \
+    X(LC_CLOSE_RANGE_UNSHARE, CLOSE_RANGE_UNSHARE)                          \
+    X(LC_CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_CLOEXEC)                          \
     /* <lightc/event.h>: lc_poll's and lc_wait_fd's events */               \
     X(LC_POLLIN, POLLIN) X(LC_POLLPRI, POLLPRI) X(LC_POLLOUT, POLLOUT)      \
     X(LC_POLLERR, POLLERR) X(LC_POLLHUP, POLLHUP) X(LC_POLLNVAL, POLLNVAL)  \
@@ -469,6 +479,9 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_MAX_ATEXIT_HANDLERS)                                               \
     X(LC_MAX_ATFORK_HANDLERS)                                               \
     X(LC_SHUTDOWN_HANGUP)                                                   \
+    /* <lightc/process.h>: lc_spawn_options's flags, which ask the spawn    \
+     * for a pidfd and for a mask of the caller's choosing */               \
+    X(LC_SPAWN_PIDFD) X(LC_SPAWN_SET_MASK)                                  \
     /* <lightc/coroutine.h> */                                              \
     X(LC_COROUTINE_STACK_SIZE) X(LC_MAX_COROUTINES)                         \
     /* <lightc/thread.h> */                                                 \
@@ -692,6 +705,10 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef CLONE_CHILD_CLEARTID
 #undef CLONE_SETTLS
 #undef CLONE_VFORK
+#undef CLOSE_RANGE_UNSHARE
+#undef CLOSE_RANGE_CLOEXEC
+#undef CLONE_PIDFD
+#undef RLIMIT_NOFILE
 #undef SA_RESTORER
 #undef SA_SIGINFO
 #undef SIGPOLL

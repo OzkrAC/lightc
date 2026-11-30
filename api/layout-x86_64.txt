@@ -338,6 +338,25 @@ lc_socket_address6.port offset 2 size 2: uint16_t
 lc_socket_address6.flowinfo offset 4 size 4: uint32_t
 lc_socket_address6.addr offset 8 size 16: uint8_t[16]
 lc_socket_address6.scope_id offset 24 size 4: uint32_t
+lc_spawn_action size 32 align 8
+lc_spawn_action.kind offset 0 size 4: lc_spawn_action_kind
+lc_spawn_action.fd offset 4 size 4: int32_t
+lc_spawn_action.from offset 8 size 4: int32_t
+lc_spawn_action.last offset 12 size 4: uint32_t
+lc_spawn_action.flags offset 16 size 4: uint32_t
+lc_spawn_action.mode offset 20 size 4: uint32_t
+lc_spawn_action.path offset 24 size 8: const char *
+lc_spawn_options size 48 align 8
+lc_spawn_options.path offset 0 size 8: const char *
+lc_spawn_options.argv offset 8 size 8: char *const *
+lc_spawn_options.envp offset 16 size 8: char *const *
+lc_spawn_options.mask offset 24 size 8: uint64_t
+lc_spawn_options.default_signals offset 32 size 8: uint64_t
+lc_spawn_options.flags offset 40 size 4: uint32_t
+lc_spawn_result size 12 align 4
+lc_spawn_result.pid offset 0 size 4: int32_t
+lc_spawn_result.pidfd offset 4 size 4: int32_t
+lc_spawn_result.failed_step offset 8 size 4: int32_t
 lc_spinlock size 4 align 4
 lc_spinlock.state offset 0 size 4: _Atomic(uint32_t)
 lc_statfs size 120 align 8

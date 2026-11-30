@@ -499,6 +499,32 @@ _Static_assert(sizeof(lc_resource_usage) == 144, "lc_resource_usage must be 144 
     return lc_syscall5(SYS_waitid, idtype, id, (int64_t)info, options, (int64_t)usage);
 }
 
+/* --- close_range --- */
+
+/* close_range's flags. CLOSE_RANGE_UNSHARE gives the caller a table of fds
+ * of its own first, as unshare(CLONE_FILES) does, where it shares one with
+ * another process or thread: the fds are then closed in that copy alone,
+ * and the kernel copies none of the range into it. CLOSE_RANGE_CLOEXEC,
+ * from Linux 5.11, marks the fds close-on-exec instead of closing them:
+ * Linux 5.10 refuses it with -EINVAL. */
+#define CLOSE_RANGE_UNSHARE  (1U << 1)
+#define CLOSE_RANGE_CLOEXEC  (1U << 2)
+
+/*
+ * Close every open fd from first to last, both included, as close_range
+ * does, or with CLOSE_RANGE_CLOEXEC in flags mark each close-on-exec.
+ * Returns 0. A last above the highest open fd stops there, so (3, ~0U, 0)
+ * closes every fd from 3 up. -EINVAL for first above last or another
+ * flag, and -ENOMEM where CLOSE_RANGE_UNSHARE cannot copy the table. It is
+ * from Linux 5.9, older than lightc's floor of 5.10, but a seccomp filter
+ * can answer it with -ENOSYS, as lc_probe_kernel(LC_KFEAT_CLOSE_RANGE)
+ * tells; <lightc/process.h>'s lc_close_range then closes what
+ * /proc/self/fd lists instead.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_close_range(uint32_t first, uint32_t last, uint32_t flags) {
+    return lc_syscall3(SYS_close_range, first, last, flags);
+}
+
 /* --- File I/O --- */
 
 /* Open `path`, relative to the current directory. Returns the fd. */

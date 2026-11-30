@@ -207,6 +207,17 @@ struct iovec {
 
 #define CLONE_VFORK           0x00004000
 
+/* --- clone and prlimit64, for spawn.c: the pidfd that a clone gives the
+ * parent, and the limit below which a process's new fds are --- */
+
+/* <linux/sched.h>: the kernel writes a pidfd of the child, close-on-exec,
+ * to clone's parent_tid */
+#define CLONE_PIDFD           0x00001000
+
+/* <asm-generic/resource.h>, both arches: prlimit64's resource for the
+ * number of fds, one more than the highest a new fd can take */
+#define RLIMIT_NOFILE         7
+
 /* --- arch_prctl (<asm/prctl.h>, x86_64 only), for heap.c --- */
 
 #if defined(__x86_64__)

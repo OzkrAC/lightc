@@ -512,6 +512,7 @@ static void case_lc_kernel_create_event_fd(void) { enter(); (void)lc_kernel_crea
 static void case_lc_kernel_sync_file(void) { enter(); (void)lc_kernel_sync_file(-1); }
 static void case_lc_kernel_renameat2(void) { enter(); (void)lc_kernel_renameat2(-1, "x", -1, "y", 0); }
 static void case_lc_kernel_pidfd_open(void) { enter(); (void)lc_kernel_pidfd_open(-1, 0); }
+static void case_lc_kernel_close_range(void) { enter(); (void)lc_kernel_close_range(100000, 100001, 0); }
 static void case_lc_kernel_pidfd_send_signal(void) { enter(); (void)lc_kernel_pidfd_send_signal(-1, 0, NULL, 0); }
 static void case_lc_kernel_waitid(void) {
     lc_child_info info;
@@ -909,6 +910,28 @@ static void case_lc_wait_status_exit_code(void) {
     (void)lc_wait_status_exit_code(&s);
 }
 
+/* lc_close_range closes fds far above any the case has; lc_close_all_except
+ * every one but the standard three, none of which the case needs after
+ * enter(). lc_process_spawn starts a program that is not there: its
+ * child, under the same filter and in the same memory, makes the calls of
+ * an exec that fails, and the spawn reaps it. A call the filter refused
+ * would kill that child by SIGSYS, whose handler it has reset, so that
+ * the spawn would report a start: the case exits 97 then. */
+static void case_lc_close_range(void) { enter(); (void)lc_close_range(100000, 100001, 0); }
+static void case_lc_close_all_except(void) {
+    static const int32_t keep[] = { 0, 1, 2 };
+    enter();
+    (void)lc_close_all_except(keep, 3, 0);
+}
+static void case_lc_process_spawn(void) {
+    char *none[] = { NULL };
+    lc_spawn_options options = { .path = "/nonexistent-lightc", .argv = none, .envp = none,
+                                 .flags = LC_SPAWN_PIDFD };
+    lc_spawn_result result;
+    enter();
+    if (lc_process_spawn(&options, NULL, 0, &result).error != LC_ERR_NOENT) lc_kernel_exit(97);
+}
+
 /* lightc/userns.h: the maps of the suite's own process, which the kernel
  * never lets anyone write, so the call opens both files, writes the gid
  * map, which fails, and closes them. */
@@ -1037,6 +1060,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_wait_for_signal),
     CASE(lc_kernel_openat2),
     CASE(lc_kernel_open_tree), CASE(lc_kernel_move_mount), CASE(lc_kernel_mount_setattr),
+    CASE(lc_kernel_close_range),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -1088,6 +1112,7 @@ static const index_case cases[] = {
     CASE(lc_poll), CASE(lc_wait_fd),
     CASE(lc_pidfd_open), CASE(lc_pidfd_send_signal), CASE(lc_process_wait), CASE(lc_process_wait_pid),
     CASE(lc_wait_status_exit_code),
+    CASE(lc_close_range), CASE(lc_close_all_except), CASE(lc_process_spawn),
 
     CASE(lc_userns_set_maps),
     CASE(lc_netlink_begin), CASE(lc_netlink_add_data), CASE(lc_netlink_add_attr), CASE(lc_netlink_add_attr_u8),

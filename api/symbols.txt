@@ -54,6 +54,8 @@ T lc_barrier_init
 T lc_barrier_wait
 T lc_call_once
 T lc_clone_start
+T lc_close_all_except
+T lc_close_range
 T lc_condvar_broadcast
 T lc_condvar_signal
 T lc_condvar_wait
@@ -219,6 +221,7 @@ T lc_print_signed
 T lc_print_string
 T lc_print_unsigned
 T lc_probe_kernel
+T lc_process_spawn
 T lc_process_wait
 T lc_process_wait_pid
 T lc_reader_create
