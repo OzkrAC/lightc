@@ -1520,6 +1520,65 @@ static inline lc_sysret lc_kernel_execveat(int32_t dirfd, const char *path, char
     return lc_syscall5(SYS_execveat, dirfd, (int64_t)path, (int64_t)argv, (int64_t)envp, flags);
 }
 
+/* --- Opening a path with openat2 --- */
+
+/*
+ * openat2's resolve flags, which say how the path is looked up
+ * (<linux/openat2.h>). RESOLVE_NO_XDEV fails with -EXDEV where the lookup
+ * would cross a mount point, a bind mount's too. RESOLVE_NO_MAGICLINKS
+ * fails with -ELOOP at a magic link, such as /proc/self/exe or
+ * /proc/self/fd/N, which leads to a file whatever its path.
+ * RESOLVE_NO_SYMLINKS fails with -ELOOP at any symlink, as O_NOFOLLOW at
+ * every component would. RESOLVE_BENEATH fails with -EXDEV where the
+ * lookup would leave dirfd: an absolute path, an absolute symlink or a
+ * ".." above it. RESOLVE_IN_ROOT looks the path up as if dirfd were the
+ * root of the process: "/", an absolute symlink and a ".." at the top lead
+ * to dirfd, never above it. RESOLVE_CACHED (Linux 5.12) fails with -EAGAIN
+ * unless the kernel's caches alone can look the path up. With
+ * RESOLVE_BENEATH or RESOLVE_IN_ROOT, a lookup that meets a ".." while a
+ * rename or a mount is made anywhere on the machine fails with -EAGAIN, as
+ * the kernel cannot then be sure that the ".." stayed below dirfd: the
+ * caller tries again.
+ */
+#define RESOLVE_NO_XDEV        0x01
+#define RESOLVE_NO_MAGICLINKS  0x02
+#define RESOLVE_NO_SYMLINKS    0x04
+#define RESOLVE_BENEATH        0x08
+#define RESOLVE_IN_ROOT        0x10
+#define RESOLVE_CACHED         0x20
+
+/*
+ * The kernel's struct open_how, 24 bytes on both arches: how openat2
+ * opens. flags are the open flags, O_* as openat takes them, but openat2
+ * refuses a flag it does not know with -EINVAL, where openat ignores it.
+ * mode is the permission bits of a file that O_CREAT or O_TMPFILE makes,
+ * and must be 0 otherwise, or -EINVAL. resolve holds RESOLVE_* flags. A
+ * later kernel may add fields after these three: openat2 takes the
+ * struct's size, and a struct larger than the kernel's only when its
+ * bytes past the kernel's fields are 0, or it gives -E2BIG.
+ */
+typedef struct {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+} lc_open_how;
+
+_Static_assert(sizeof(lc_open_how) == 24, "lc_open_how must be 24 bytes");
+
+/*
+ * Open path, relative to dirfd, as openat2 does: with how->flags and
+ * how->mode, as openat takes them, and looked up as how->resolve says.
+ * Returns the fd. size is the size of *how: sizeof(lc_open_how), 24, which
+ * every kernel with openat2 takes; one below 24 gives -EINVAL. openat2 is
+ * from Linux 5.6, and a seccomp filter can take it away, with -ENOSYS or
+ * -EPERM: lc_probe_kernel(LC_KFEAT_OPENAT2) tells. lc_openat_in, in
+ * <lightc/io.h>, opens a path confined to a root with it.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_openat2(int32_t dirfd, const char *path,
+                                                       const lc_open_how *how, size_t size) {
+    return lc_syscall4(SYS_openat2, dirfd, (int64_t)path, (int64_t)how, (int64_t)size);
+}
+
 /* --- Namespaces / Containers --- */
 
 /* clone flags for namespaces */

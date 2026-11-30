@@ -109,6 +109,7 @@ A `write(2)` to a pipe, or to a socket, whose reading end has closed still raise
 | Files: the fds `lc_file_read_all` and `lc_file_write_all` hold during the call. | `test_io`: `test_file_functions_close_on_exec` |
 | Safe writes: the fds `lc_file_write_all_flags` holds during the call, the file's, and an atomic write's directory and temporary file. | `test_io`: `test_file_write_flags_close_on_exec` |
 | Directories: the fd of `lc_directory_open`. | `test_io`: `test_directory_fd_close_on_exec` |
+| Confinement and walks: the fd of `lc_openat_in`, which adds `O_CLOEXEC` to the flags it is given, the fds `lc_file_write_all_at` holds during the call, and those of each directory `lc_directory_walk` is in. | `test_openat`: `test_openat_in_symlinks_stay_in_root`, `test_walk_visits_each_entry_in_order` |
 | Plugins: the fd `lc_library_open` holds while it reads the file. | `regress/LIB-cloexec` |
 | Rings: the fd of `lc_async_ring_create`, as the kernel makes every io_uring fd. | `test_async`: `test_async_ring_fd_close_on_exec` |
 | Event counters, signals and timers: the fds of `lc_event_fd_create`, `lc_signal_fd_create` and `lc_timer_fd_create`. `LC_EVENT_FD_INHERIT`, `LC_SIGNAL_FD_INHERIT` and `LC_TIMER_FD_INHERIT` opt one out, as `LC_SOCK_INHERIT` does a socket. Each is blocking unless its `LC_*_FD_NONBLOCK` flag is given. | `test_fd`: `test_fds_close_on_exec_unless_inherit` |
@@ -136,6 +137,7 @@ A writer's buffer is the program's memory: a fork copies it, so flush a writer b
 | A file the call makes has the caller's mode less the umask, as `open(2)` gives it, so 0600 is 0600 under any umask that leaves the owner's bits. | `test_io`: `test_file_write_flags_mode` |
 | `lc_file_remove_durable` unlinks a file, then fsyncs its directory with `lc_file_sync_parent`, so the removal outlasts a power cut. A path with no file is no error, and its directory is synced all the same: a sync that fails after the unlink gives its error with value 1, the file gone, and a call made again finishes the work. | `test_io`: `test_file_remove_durable`, and in the faultinject build `test_file_helpers_fault_steps` |
 | `lc_directory_create_all` takes a directory of the path that another process or thread makes meanwhile as made, so calls that make one path at once all succeed, and each directory is made once. A file that stands in the path, as its last component too, gives `LC_ERR_NOTDIR`. | `test_io`: `test_directory_create_all_race`, `test_directory_create_all_not_a_directory` |
+| An atomic write with `LC_FILE_WRITE_NO_SYNC` opens its directory `O_PATH`, as only the fsync it leaves out reads it, so a directory the caller may write and search but not read takes one. | `test_io`: `test_file_write_atomic_no_sync_needs_no_read` |
 
 `<lightc/io.h>` gives the steps of an atomic write, its temporary file's name, and the error of each step.
 
@@ -170,6 +172,23 @@ The answers are the text's. A symlink can lead out of any directory, so a path t
 | The rootless fixture of `tests/sandbox.h` maps its children with `lc_userns_set_maps`, and runs a static lightc program as pid 1 of a tmpfs root it pivots into. | `test_userns`: `test_userns_fixture_runs_init_in_tmpfs_root`, `test_sandbox` |
 
 `<lightc/userns.h>` gives who may map which ids, and the error of each step.
+
+## Confinement and walks {#confinement}
+
+`lc_openat_in(root_fd, path, flags, mode)` opens a path as a process whose root is `root_fd`'s directory would find it, as a container's setup opens files in the container's root filesystem. `lc_directory_walk` goes through a tree without ever following a symlink, for a removal, a copy or a check of a tree that someone else can change while it runs.
+
+| Default | Enforced by |
+|---|---|
+| `lc_openat_in` calls `openat2` with `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`: `".."` at the top of the root stays there, and `"/"` and an absolute symlink's target start at the root, so no path, and no symlink in the root, leads out of it. A magic link, such as `/proc/self/exe`, gives `LC_ERR_LOOP`. | `test_openat`: `test_openat_in_dot_dot_stays_in_root`, `test_openat_in_symlinks_stay_in_root`, `test_openat_in_magic_links_fail`, `test_openat_in_creates_in_root` |
+| Confinement fails closed. Without `openat2`, before Linux 5.6 or under a seccomp filter that answers it with `ENOSYS` or `EPERM`, `lc_openat_in` fails with that error, `LC_ERR_NOSYS` or `LC_ERR_PERM`, and opens nothing: it never falls back to `openat`, which would follow a symlink out of the root. So do `lc_file_write_all_at` and `lc_file_write_all_flags` with `LC_FILE_WRITE_IN_ROOT`, which write nothing. | `test_openat`: `test_openat_in_fails_closed_enosys`, `test_openat_in_fails_closed_eperm` |
+| `openat2` gives `EAGAIN` where a `".."` of the lookup meets a rename or a mount made anywhere on the machine meanwhile. `lc_openat_in` tries again, up to 32 calls in all, then gives `LC_ERR_AGAIN`. | `test_openat`: `test_openat_in_retries_eagain_of_renames`, and in the faultinject build `test_openat_in_eagain_tries_32_times` |
+| `lc_file_write_all_at` with `LC_FILE_WRITE_IN_ROOT` writes in the root, plain or atomic, whatever symlinks the root holds: a plain write opens the file with `lc_openat_in`, and an atomic one its directory, then names single entries of it. | `test_openat`: `test_file_write_all_at_in_root` |
+| `lc_directory_walk` opens each directory by one name relative to its parent's fd, with `O_NOFOLLOW` and `O_DIRECTORY`, so it never follows a symlink, nor one that a rename puts in a directory's place between the listing and the open: each is a visit of a symlink. It never goes up by `".."`. | `test_openat`: `test_walk_never_follows_a_symlink`, `test_walk_never_follows_a_symlink_swapped_in` |
+| It visits each directory before and after its entries, depth first, and each other entry once. A visit can skip a directory, stop the walk or end it with an error. Every error is a visit first, which ends the walk unless the visit skips it. | `test_openat`: `test_walk_visits_each_entry_in_order`, `test_walk_skip_and_stop`, `test_walk_reports_errors`, and in the faultinject build `test_walk_fault_steps` |
+| It holds an fd and a 4 KiB buffer per level, and enters directories down to depth `LC_WALK_DEPTH_MAX`, 256: one deeper, or an open at the limit of fds, is an error visit, `LC_ERR_FULL` or `LC_ERR_MFILE`. It closes every fd it opened, however it ends. | `test_openat`: `test_walk_depth_limit`, `test_walk_at_the_fd_limit` |
+| It crosses mount points, unless `LC_WALK_SAME_MOUNT` keeps it on the start's mount: a directory that is a mount's root, a bind mount's too, or has another device or mount id, is then visited and not entered. | `test_openat`: `test_walk_same_mount_stays_out_of_dev_pts`, `test_walk_same_mount_bind_and_tmpfs` |
+
+`<lightc/io.h>`'s sections Opening in a Root and Directory Walk give the rest: the visits and what each returns, the errors, the bounds and the races. A walk uses lightc's heap; `lc_openat_in` and `lc_file_write_all_at` use only the caller's stack, so a signal handler and the child of a raw clone can call them.
 
 ## Logging {#logging}
 
@@ -257,7 +276,7 @@ Two system calls lightc can make are newer than 5.10: `fchmodat2`, from 6.6, and
 |---|---|---|---|---|
 | `fchmodat2` | `FCHMODAT2` | 6.6 | `lc_kernel_fchmodat` with flags returns `-EOPNOTSUPP` and changes nothing; [below](#fchmodat2) is what a caller can do instead | `test_probe`: `test_fchmodat_without_fchmodat2`, `regress/RT-fchmodat-flags` |
 | `faccessat2` | `FACCESSAT2` | 5.8 | `lc_kernel_faccessat2` returns `-ENOSYS`: lightc has no `faccessat` to fall back to | `test_probe`: `test_faccessat2_without_faccessat2` |
-| `openat2` | `OPENAT2` | 5.6 | nothing in lightc uses it | `test_probe`: `test_each_probe_is_absent_under_enosys` |
+| `openat2` | `OPENAT2` | 5.6 | `lc_openat_in`, and `lc_file_write_all_at` and `lc_file_write_all_flags` with `LC_FILE_WRITE_IN_ROOT`, fail with `LC_ERR_NOSYS` or `LC_ERR_PERM` and open nothing: none falls back to `openat`, which would follow a symlink out of the root. See [Confinement](#confinement) | `test_openat`: `test_openat_in_fails_closed_enosys`, `test_openat_in_fails_closed_eperm` |
 | `close_range` | `CLOSE_RANGE` | 5.9 | nothing in lightc uses it | as above |
 | `clone3` | `CLONE3` | 5.3 | nothing in lightc uses it | as above |
 | `pidfd_open` | `PIDFD` | 5.3 | `lc_pidfd_open` fails with `LC_ERR_NOSYS` or `LC_ERR_PERM`, as does `lc_pidfd_send_signal` where `pidfd_send_signal`, from 5.1, is taken too, which this probe does not test: neither falls back to a pid, which another process could take over. `lc_process_wait_pid` waits by pid, with no pidfd | `test_process`: `test_without_pidfds_under_enosys`, `test_without_pidfds_under_eperm` |

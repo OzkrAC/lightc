@@ -66,6 +66,8 @@ T lc_directory_create_all
 T lc_directory_is_empty
 T lc_directory_next
 T lc_directory_open
+T lc_directory_walk
+T lc_directory_walk_path
 T lc_env_get
 T lc_erff
 T lc_event_fd_create
@@ -86,6 +88,7 @@ T lc_file_stat_at
 T lc_file_stat_fd
 T lc_file_sync_parent
 T lc_file_write_all
+T lc_file_write_all_at
 T lc_file_write_all_flags
 T lc_format_add_binary
 T lc_format_add_bool
@@ -197,6 +200,7 @@ T lc_netlink_read_header
 T lc_netlink_request
 T lc_on_crash
 T lc_on_shutdown
+T lc_openat_in
 T lc_path_is_under
 T lc_path_join
 T lc_path_normalize

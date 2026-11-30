@@ -1240,7 +1240,7 @@ static void test_file_write_flags_existing(void) {
 static void test_file_write_flags_refused(void) {
     TEST_REQUIRE(write_dir_make());
     TEST_REQUIRE_OK(lc_file_write_all(WRITE_DIR "/file", "x", 1));
-    static const int32_t unknown[] = { 0x10, 0x40000000, -1 };
+    static const int32_t unknown[] = { 0x20, 0x40000000, -1 };
     for (size_t i = 0; i < sizeof unknown / sizeof unknown[0]; i++)
         TEST_ASSERT_EQ(lc_file_write_all_flags(WRITE_TARGET, "x", 1, 0600, unknown[i]).error, LC_ERR_INVAL);
 
@@ -1648,6 +1648,30 @@ static void test_file_write_atomic_concurrent(void) {
     for (int64_t i = 1; whole && i < n; i++) whole = final[i] == final[0];
     TEST_ASSERT(whole);
     TEST_ASSERT_EQ(dir_count(WRITE_DIR), 1);
+    write_dir_remove();
+}
+
+/* An atomic write with LC_FILE_WRITE_NO_SYNC opens its directory O_PATH,
+ * so a directory the caller may write and search but not read takes one;
+ * without the flag the fsync needs it open to read, and the write gives
+ * LC_ERR_ACCES, with nothing made. Root reads any directory, so as root
+ * only the write with the flag is checked. */
+static void test_file_write_atomic_no_sync_needs_no_read(void) {
+    TEST_REQUIRE(write_dir_make());
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, WRITE_DIR "/unread", 0300), 0);
+    TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, WRITE_DIR "/unread", 0300, 0), 0);
+    TEST_ASSERT_OK(lc_file_write_all_flags(WRITE_DIR "/unread/f", "volatile", 8, 0600,
+                                           LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NO_SYNC));
+    TEST_ASSERT_OK(lc_file_write_all_flags(WRITE_DIR "/unread/f", "again", 5, 0600,
+                                           LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NO_SYNC | LC_FILE_WRITE_NOFOLLOW));
+    if (lc_kernel_getuid() != 0) {
+        TEST_ASSERT_EQ(lc_file_write_all_flags(WRITE_DIR "/unread/g", "durable", 7, 0600,
+                                               LC_FILE_WRITE_ATOMIC).error, LC_ERR_ACCES);
+        TEST_ASSERT_EQ(info_of(WRITE_DIR "/unread/g").type, LC_DT_UNKNOWN);
+    }
+    TEST_ASSERT_EQ(lc_kernel_fchmodat(AT_FDCWD, WRITE_DIR "/unread", 0700, 0), 0);
+    TEST_ASSERT(file_is(WRITE_DIR "/unread/f", "again"));
+    TEST_ASSERT_EQ(dir_count(WRITE_DIR "/unread"), 1);
     write_dir_remove();
 }
 
@@ -2321,6 +2345,7 @@ int main(int argc, char **argv, char **envp) {
      * and a slower disk's fsyncs take longer. */
     TEST_RUN_TIMEOUT(test_file_write_atomic_reader, 30000);
     TEST_RUN(test_file_write_atomic_concurrent);
+    TEST_RUN(test_file_write_atomic_no_sync_needs_no_read);
     TEST_RUN(test_file_sync_parent);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_file_write_atomic_fault_steps);

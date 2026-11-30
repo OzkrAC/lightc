@@ -34,6 +34,17 @@ test_index      14
 # implements, and threads that probe at once agree.
 test_probe      6
 
+# qemu-user 8.2, which this job runs, has no openat2 and answers it with
+# ENOSYS, so test_openat's seven tests that need openat2 skip, and its test
+# of lc_openat_in without openat2 runs against qemu's own ENOSYS, with no
+# filter. Its test of a filter's EPERM skips, as qemu-user runs no seccomp
+# filter, and so does its test of bind and tmpfs mounts in a user
+# namespace, as unshare(CLONE_NEWUSER) fails in qemu-user's threaded
+# process: 9. A later qemu-user, as 11.1, passes openat2 to the host, and
+# there 3 skip: the ENOSYS test then has no ENOSYS to meet, and the two
+# others.
+test_openat     9
+
 # test_process stands in for a kernel without pidfds, or without waitid,
 # and for a sandbox without the clock or ppoll, with a seccomp filter, so
 # its four tests that install one skip. The others run: qemu-user has

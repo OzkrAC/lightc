@@ -73,6 +73,11 @@ lightc/io.h: typedef struct { ... } lc_directory_entry;
 lightc/io.h: [[nodiscard]] lc_result lc_directory_is_empty(const char *path);
 lightc/io.h: bool lc_directory_next(lc_directory *dir, lc_directory_entry *entry);
 lightc/io.h: [[nodiscard]] lc_result lc_directory_open(lc_directory *dir, const char *path);
+lightc/io.h: [[nodiscard]] lc_result lc_directory_walk(int32_t dirfd, const char *path, int32_t flags, lc_directory_walk_fn visit, void *arg);
+lightc/io.h: typedef struct { ... } lc_directory_walk_entry;
+lightc/io.h: typedef int32_t (*lc_directory_walk_fn)(const lc_directory_walk_entry *entry, void *arg);
+lightc/io.h: [[nodiscard]] lc_result lc_directory_walk_path(const lc_directory_walk_entry *entry, char *buf, size_t size);
+lightc/io.h: struct lc_directory_walker;
 lightc/io.h: [[nodiscard]] lc_result lc_file_exists(const char *path);
 lightc/io.h: [[nodiscard]] lc_result lc_file_get_size(const char *path);
 lightc/io.h: typedef struct { ... } lc_file_info;
@@ -85,7 +90,9 @@ lightc/io.h: [[nodiscard]] lc_result lc_file_stat_fd(int32_t fd, lc_file_info *i
 lightc/io.h: [[nodiscard]] lc_result lc_file_sync_parent(const char *path);
 lightc/io.h: typedef struct { ... } lc_file_time;
 lightc/io.h: [[nodiscard]] lc_result lc_file_write_all(const char *path, const void *data, size_t size);
+lightc/io.h: [[nodiscard]] lc_result lc_file_write_all_at(int32_t dirfd, const char *path, const void *data, size_t size, int32_t mode, int32_t flags);
 lightc/io.h: [[nodiscard]] lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size, int32_t mode, int32_t flags);
+lightc/io.h: [[nodiscard]] lc_result lc_openat_in(int32_t root_fd, const char *path, int32_t flags, int32_t mode);
 lightc/io.h: typedef struct { ... } lc_reader;
 lightc/io.h: lc_reader lc_reader_create(int32_t fd, size_t buffer_size);
 lightc/io.h: void lc_reader_destroy(lc_reader *reader);
@@ -543,6 +550,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_mknodat(int32_t dirfd, const
 lightc/syscall.h: static inline lc_sysret lc_kernel_mount(const char *source, const char *target, const char *fstype, uint64_t flags, const void *data);
 lightc/syscall.h: static inline lc_sysret lc_kernel_open_file(const char *path, int32_t flags, int32_t mode);
 lightc/syscall.h: static inline lc_sysret lc_kernel_open_file_at(int32_t dirfd, const char *path, int32_t flags, int32_t mode);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_openat2(int32_t dirfd, const char *path, const lc_open_how *how, size_t size);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_pidfd_open(int32_t pid, uint32_t flags);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_pidfd_send_signal(int32_t pidfd, int32_t signal, const lc_queued_signal *info, uint32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_pivot_root(const char *new_root, const char *put_old);
@@ -587,6 +595,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_wait_for_signal(const uint64
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_waitid(int32_t idtype, int32_t id, lc_child_info *info, int32_t options, lc_resource_usage *usage);
 lightc/syscall.h: static inline lc_sysret lc_kernel_write_all(int32_t fd, const void *buf, size_t count);
 lightc/syscall.h: static inline lc_sysret lc_kernel_write_bytes(int32_t fd, const void *buf, size_t count);
+lightc/syscall.h: typedef struct { ... } lc_open_how;
 lightc/syscall.h: typedef struct lc_pollfd { ... } lc_pollfd;
 lightc/syscall.h: typedef struct { ... } lc_queued_signal;
 lightc/syscall.h: typedef struct { ... } lc_resource_usage;

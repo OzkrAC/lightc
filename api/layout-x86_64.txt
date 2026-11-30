@@ -71,6 +71,15 @@ lc_directory.done offset 4120 size 1: bool
 lc_directory_entry size 16 align 8
 lc_directory_entry.name offset 0 size 8: const char *
 lc_directory_entry.type offset 8 size 1: uint8_t
+lc_directory_walk_entry size 40 align 8
+lc_directory_walk_entry.visit offset 0 size 4: int32_t
+lc_directory_walk_entry.error offset 4 size 4: int32_t
+lc_directory_walk_entry.parent_fd offset 8 size 4: int32_t
+lc_directory_walk_entry.fd offset 12 size 4: int32_t
+lc_directory_walk_entry.name offset 16 size 8: const char *
+lc_directory_walk_entry.type offset 24 size 1: uint8_t
+lc_directory_walk_entry.depth offset 28 size 4: uint32_t
+lc_directory_walk_entry.walker offset 32 size 8: const struct lc_directory_walker *
 lc_duration size 16 align 8
 lc_duration.seconds offset 0 size 8: int64_t
 lc_duration.nanoseconds offset 8 size 8: int64_t
@@ -200,6 +209,10 @@ lc_nlmsghdr.sequence offset 8 size 4: uint32_t
 lc_nlmsghdr.port_id offset 12 size 4: uint32_t
 lc_once size 4 align 4
 lc_once.state offset 0 size 4: _Atomic(uint32_t)
+lc_open_how size 24 align 8
+lc_open_how.flags offset 0 size 8: uint64_t
+lc_open_how.mode offset 8 size 8: uint64_t
+lc_open_how.resolve offset 16 size 8: uint64_t
 lc_pollfd size 8 align 4
 lc_pollfd.fd offset 0 size 4: int32_t
 lc_pollfd.events offset 4 size 2: int16_t

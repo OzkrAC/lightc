@@ -9,8 +9,10 @@
  * Writers buffer output and flush to the kernel in batches.
  * Readers buffer input and refill from the kernel when exhausted.
  * File utilities handle common whole-file operations.
+ * Opening in a root confines a path to a directory with openat2.
  * File status comes from the statx syscall.
- * Directory listing wraps the getdents64 syscall.
+ * Directory listing wraps the getdents64 syscall, and the directory walk
+ * goes through a tree with it, one fd per level, following no symlink.
  */
 
 /* ========================================================================
@@ -181,6 +183,19 @@ bool lc_reader_is_end(const lc_reader *reader);
  *                           empty file. For what no reboot outlives, such as
  *                           the records of what runs. A plain write makes
  *                           no fsync with it or without it.
+ *   LC_FILE_WRITE_IN_ROOT   look path up in a root, as lc_openat_in does
+ *                           (see Opening in a Root below): with
+ *                           lc_file_write_all_at, the directory dirfd is
+ *                           open on, and with lc_file_write_all_flags the
+ *                           current one. "/", ".." and symlinks, the one at
+ *                           the end of path too, then never lead out of it.
+ *                           A plain write opens the file so; an atomic one
+ *                           opens the directory that holds path so, and its
+ *                           steps then name single entries of it, which
+ *                           follow no symlink. Without openat2 it fails as
+ *                           lc_openat_in does, with LC_ERR_NOSYS or
+ *                           LC_ERR_PERM, and writes nothing: it never falls
+ *                           back to a lookup that could leave the root.
  *
  * mode is the permission bits of a file the call makes, from 0 to 07777,
  * and the umask takes bits out of it, as open(2) does: 0600 makes a file of
@@ -191,7 +206,10 @@ bool lc_reader_is_end(const lc_reader *reader);
  * to the old file keeps the old content.
  *
  * An atomic write works in the directory that holds path, which must let
- * the caller read it, write it and search it. It opens that directory and:
+ * the caller write it and search it, and read it unless the call has
+ * LC_FILE_WRITE_NO_SYNC: only step 5's fsync needs the directory open to
+ * read, so with that flag it opens the directory O_PATH, which needs no
+ * read permission. It opens that directory and:
  *   1. with LC_FILE_WRITE_NOFOLLOW, looks at path's last component without
  *      following it, and stops with LC_ERR_LOOP at a symlink, or
  *      LC_ERR_ISDIR at a directory. A symlink made there after that look
@@ -227,6 +245,9 @@ bool lc_reader_is_end(const lc_reader *reader);
  *                 a new file cannot take the place of one of the kernel's,
  *                 and for any other a check that path is there could not
  *                 be one step with the rename.
+ *   with LC_FILE_WRITE_IN_ROOT: LC_ERR_NOSYS or LC_ERR_PERM where openat2
+ *                 is not there, and lc_openat_in's errors, such as
+ *                 LC_ERR_LOOP for a magic link, before anything is made.
  *   a plain write's: the errno of the open, such as LC_ERR_NOENT,
  *                 LC_ERR_LOOP, LC_ERR_ISDIR or LC_ERR_ACCES, or of the
  *                 write, such as LC_ERR_NOSPC, LC_ERR_FBIG or LC_ERR_IO; a
@@ -250,14 +271,29 @@ bool lc_reader_is_end(const lc_reader *reader);
 #define LC_FILE_WRITE_EXISTING  0x2
 #define LC_FILE_WRITE_ATOMIC    0x4
 #define LC_FILE_WRITE_NO_SYNC   0x8
+#define LC_FILE_WRITE_IN_ROOT   0x10
 
 /* Write a buffer to a file, as lc_file_write_all does, with a mode and the
  * LC_FILE_WRITE_* flags: refusing a symlink, only to a file that is there,
  * or replacing the file in one step. lc_file_write_all(path, data, size)
- * is lc_file_write_all_flags(path, data, size, 0644, 0). The section above
- * says the rest. value = size on success. */
+ * is lc_file_write_all_flags(path, data, size, 0644, 0), and this call is
+ * lc_file_write_all_at(AT_FDCWD, path, ...). The section above says the
+ * rest. value = size on success. */
 [[nodiscard]] lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size,
                                                 int32_t mode, int32_t flags);
+
+/*
+ * Write a buffer to the file at path, relative to the directory dirfd is
+ * open on, as lc_file_write_all_flags does with the same mode and flags:
+ * an absolute path is looked up as is, and AT_FDCWD is the current
+ * directory. dirfd may be an O_PATH fd. With LC_FILE_WRITE_IN_ROOT, dirfd
+ * is a root that path never leads out of, as lc_openat_in has it: so
+ * lc_file_write_all_at(root, "etc/hosts", data, size, 0644,
+ * LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_IN_ROOT) replaces a container's
+ * etc/hosts, whatever symlinks its etc holds. value = size on success.
+ */
+[[nodiscard]] lc_result lc_file_write_all_at(int32_t dirfd, const char *path, const void *data, size_t size,
+                                             int32_t mode, int32_t flags);
 
 /*
  * Fsync the directory that holds path, so that a change of its entries,
@@ -274,6 +310,65 @@ bool lc_reader_is_end(const lc_reader *reader);
  * filesystem with no fsync, as /proc.
  */
 [[nodiscard]] lc_result lc_file_sync_parent(const char *path);
+
+/* ========================================================================
+ * Opening in a Root
+ *
+ * lc_openat_in opens path as a process whose root directory is the one
+ * root_fd is open on would find it, a container's root filesystem for
+ * one. It calls openat2 with RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS:
+ *   - "/" at the start of path, or of a symlink's target, is root_fd's
+ *     directory, and a ".." there stays there, so neither leads out of it:
+ *     "../../etc/passwd", "/etc/passwd" and a symlink to "/etc/passwd" all
+ *     name root_fd's etc/passwd;
+ *   - a symlink is followed, inside the root, the last component's too,
+ *     unless flags has O_NOFOLLOW, which then gives LC_ERR_LOOP;
+ *   - a magic link, such as /proc/self/exe or /proc/self/fd/N where the
+ *     root holds a /proc, gives LC_ERR_LOOP, as it leads to its file
+ *     whatever its path, outside the root too;
+ *   - a mount point in the root is crossed, as the lookup of a process
+ *     rooted there crosses it: a bind mount of a directory from outside
+ *     leads there. lc_kernel_openat2 with RESOLVE_NO_XDEV refuses that.
+ * root_fd may be AT_FDCWD, for the current directory, or an O_PATH fd.
+ *
+ * It fails closed. openat2 is from Linux 5.6, and a seccomp filter can
+ * take it away, with ENOSYS or EPERM, as some container profiles do: the
+ * call then fails with that error, LC_ERR_NOSYS or LC_ERR_PERM, and opens
+ * nothing. It never falls back to openat, which would follow a symlink out
+ * of the root. lc_probe_kernel(LC_KFEAT_OPENAT2) tells beforehand.
+ *
+ * openat2 gives EAGAIN where the lookup meets a ".." while a rename or a
+ * mount is made anywhere on the machine, as the kernel cannot then tell
+ * that the ".." stayed in the root. lc_openat_in tries again, up to 32
+ * times in all, and then fails with LC_ERR_AGAIN, which the caller can
+ * try again later: only a machine that renames without pause, or one who
+ * renames to stop the call, gets that far. A path with no ".." in it, nor
+ * in a symlink it meets, never gets EAGAIN. It passes openat2 the 24
+ * bytes of lc_open_how, which every openat2 takes, so it never gets E2BIG.
+ * It returns EINTR, as from the open of a FIFO that a signal interrupts,
+ * as openat does.
+ *
+ * It uses no memory of lightc's, only some 50 bytes of the caller's stack,
+ * so a signal handler, and the child of a raw clone, can call it.
+ * ======================================================================== */
+
+/*
+ * Open path in the root that root_fd is open on, so that neither "..",
+ * nor "/", nor a symlink, leads out of it, with openat2. flags are the
+ * open flags, O_* as openat takes them, and the call adds O_CLOEXEC, as
+ * every fd lightc's modules open is close-on-exec: lc_kernel_fcntl's
+ * F_SETFD clears it. A flag openat2 does not know gives LC_ERR_INVAL.
+ * mode is the permission bits of a file that O_CREAT or O_TMPFILE makes,
+ * less the umask, and must be 0 without them, or LC_ERR_INVAL, as openat2
+ * has it. value = the fd. The errors are openat2's, such as LC_ERR_NOENT,
+ * LC_ERR_NOTDIR, LC_ERR_ACCES, LC_ERR_EXIST with O_CREAT | O_EXCL, and
+ * LC_ERR_LOOP for a magic link, for a symlink at the end with O_NOFOLLOW,
+ * or for too many symlinks; LC_ERR_XDEV where the file it found was moved
+ * out of the root while it looked, which the kernel checks last; and
+ * LC_ERR_NOSYS or LC_ERR_PERM without openat2, and LC_ERR_AGAIN after 32
+ * tries. The section above says the rest.
+ */
+[[nodiscard]] lc_result lc_openat_in(int32_t root_fd, const char *path, int32_t flags, int32_t mode);
 
 /* ========================================================================
  * Directory Listing
@@ -327,6 +422,175 @@ bool lc_directory_next(lc_directory *dir, lc_directory_entry *entry);
 /* Close the directory. Its buffer is emptied, so lc_directory_next returns
  * false afterwards; a second close closes nothing. */
 void lc_directory_close(lc_directory *dir);
+
+/* ========================================================================
+ * Directory Walk
+ *
+ * lc_directory_walk goes through a tree, the directory at path relative to
+ * dirfd and everything below it, and calls visit for each entry. It looks
+ * no path up twice: it opens each directory relative to the fd of the one
+ * that holds it, by the single name getdents64 gave, with openat and
+ * O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, and lists it through
+ * that fd. So it never follows a symlink, the start's neither, which gives
+ * LC_ERR_NOTDIR: a symlink is visited as one, LC_DT_LNK, whatever it
+ * points at, and so is a symlink that takes a directory's place between
+ * the listing and the open, which O_NOFOLLOW refuses; a statx of the name
+ * with AT_SYMLINK_NOFOLLOW then gives what is there. It never goes up by
+ * "..": it leaves a directory by closing its fd and going on with the
+ * parent's, so a directory that is renamed while the walk is in it is
+ * walked where it is.
+ *
+ * The visits, by entry->visit:
+ *   LC_WALK_PRE    a directory, before its entries, with entry->fd open on
+ *                  it. The first visit is the start's, at depth 0.
+ *   LC_WALK_POST   the same directory after its entries, fd still open.
+ *                  The start's is the last visit. The order is depth
+ *                  first, so a removal of a tree removes each directory at
+ *                  its LC_WALK_POST, after what it held.
+ *   LC_WALK_LEAF   an entry the walk does not enter: what is no directory,
+ *                  a symlink to one too, and, with LC_WALK_SAME_MOUNT, a
+ *                  directory on another mount. fd is -1: the walk opens no
+ *                  such file, so a FIFO or a device sees no open.
+ *   LC_WALK_ERROR  a step failed, and entry->error is its errno: the
+ *                  errors below say which and what entry names then.
+ * A directory's entries come in getdents64's order, which is no order of
+ * names, and "." and ".." are never visited.
+ *
+ * What visit returns:
+ *   0             go on, after any visit but LC_WALK_ERROR, which it ends
+ *                 with entry->error: a visit that does not look at errors
+ *                 stops at the first.
+ *   LC_WALK_SKIP  after LC_WALK_PRE, do not enter the directory: none of
+ *                 its entries is visited, nor its LC_WALK_POST. After
+ *                 LC_WALK_ERROR, pass over what failed and go on. After
+ *                 any other, go on.
+ *   LC_WALK_STOP  end the walk now, with error 0.
+ *   above 0       end the walk now, with that error: an LC_ERR_* or a
+ *                 code of the caller's own.
+ * Any other value ends it with LC_ERR_INVAL. A walk that ends early makes
+ * no LC_WALK_POST for the directories it was in, and closes their fds.
+ *
+ * The entry:
+ *   parent_fd  the directory that holds it, open: with name, it is what
+ *              the *at calls take, such as unlinkat, lc_file_stat_at with
+ *              AT_SYMLINK_NOFOLLOW, or openat with O_NOFOLLOW. For the
+ *              start it is dirfd.
+ *   name       its name there, one component; for the start, path.
+ *   fd         the directory itself, at LC_WALK_PRE and LC_WALK_POST, and
+ *              at an LC_WALK_ERROR of its listing: for fstat, fgetxattr or
+ *              fsync. -1 otherwise.
+ *   type       its LC_DT_*, as getdents64 gave it at the listing. Where
+ *              that is LC_DT_UNKNOWN, as some filesystems give for every
+ *              entry, the walk asks statx, with AT_SYMLINK_NOFOLLOW and
+ *              AT_NO_AUTOMOUNT: one system call more per entry. Only an
+ *              LC_WALK_ERROR of that statx, or of the start's open, has
+ *              LC_DT_UNKNOWN.
+ *   depth      0 for the start, 1 for its entries, 2 for theirs.
+ *   error      the errno of an LC_WALK_ERROR, 0 for the other visits.
+ * The fds are the walk's: visit may use them, and must not close them.
+ * The entry, name and the walk's fds are valid only during the visit, and
+ * lc_directory_walk_path gives the entry's path from the start then.
+ *
+ * The errors, each an LC_WALK_ERROR of the entry it names first:
+ *   - the start's open, at depth 0 with fd -1, as LC_ERR_NOTDIR for a
+ *     start that is a symlink or no directory;
+ *   - a directory's open, with fd -1, as LC_ERR_ACCES for one the caller
+ *     may not read, or LC_ERR_MFILE at the limit of fds;
+ *   - getdents64's, which ends the listing of a directory: its
+ *     LC_WALK_ERROR, with fd open, takes the place of its LC_WALK_POST,
+ *     after the entries it listed;
+ *   - LC_ERR_FULL for a directory below LC_WALK_DEPTH_MAX, which is not
+ *     opened, and LC_ERR_NOMEM where the walk gets no memory for a level;
+ *   - the statx of an entry of type LC_DT_UNKNOWN, or LC_ERR_NODATA where
+ *     statx gives no type either;
+ *   - with LC_WALK_SAME_MOUNT, the statx of a directory, or of the start.
+ * An entry that is gone by its open or statx (LC_ERR_NOENT) is passed
+ * over with no visit, as a listing made a moment later would not have it.
+ *
+ * Mounts: the walk crosses mount points, as a lookup does, unless flags
+ * has LC_WALK_SAME_MOUNT: a directory on another mount than the start is
+ * then an LC_WALK_LEAF, of LC_DT_DIR, which the walk does not enter. A
+ * directory is on another mount where statx of its fd says it is the root
+ * of a mount (LC_STATX_ATTR_MOUNT_ROOT), or gives another mount id or
+ * device than the start's, so a bind mount of a directory of the start's
+ * own filesystem counts too. That costs a statx per directory.
+ *
+ * Bounds: each level the walk is in holds an fd and a buffer of 4 KiB,
+ * from lightc's heap, made as the walk first gets that deep and kept to
+ * the end of the call. It enters directories down to depth
+ * LC_WALK_DEPTH_MAX, so it holds at most LC_WALK_DEPTH_MAX + 1 fds and
+ * about 1 MiB; a directory deeper than that is an LC_WALK_ERROR of
+ * LC_ERR_FULL, which visit can skip to go on with the rest, or walk with
+ * a walk of its own. It goes in a loop, with no recursion, on some 2.5 KiB
+ * of the caller's stack whatever the depth. It uses the heap, so neither
+ * a signal handler nor the child of a raw clone may call it.
+ *
+ * Races: a listing is of its moment, as getdents64's is. An entry made
+ * after it may not be visited, and type is what the listing saw, so an
+ * entry can be another file by the time visit looks: an *at call with
+ * O_NOFOLLOW or AT_SYMLINK_NOFOLLOW checks what is there.
+ * ======================================================================== */
+
+/* What a visit is of: lc_directory_walk_entry's visit. */
+#define LC_WALK_PRE    1
+#define LC_WALK_POST   2
+#define LC_WALK_LEAF   3
+#define LC_WALK_ERROR  4
+
+/* What visit returns, besides 0 and an error above 0. */
+#define LC_WALK_SKIP   (-1)
+#define LC_WALK_STOP   (-2)
+
+/* lc_directory_walk's flag: enter no directory on another mount. */
+#define LC_WALK_SAME_MOUNT  0x1
+
+/* The deepest that lc_directory_walk enters: the start is at depth 0. */
+#define LC_WALK_DEPTH_MAX   256
+
+/* The state of a walk, which only lc_directory_walk_path reads. */
+struct lc_directory_walker;
+
+/* An entry that lc_directory_walk visits. The section above says what
+ * each field holds. */
+typedef struct {
+    int32_t     visit;      /* LC_WALK_PRE, LC_WALK_POST, LC_WALK_LEAF or LC_WALK_ERROR */
+    int32_t     error;      /* LC_WALK_ERROR's errno, else 0 */
+    int32_t     parent_fd;  /* the directory that holds it, open */
+    int32_t     fd;         /* a directory's own fd, open, or -1 */
+    const char *name;       /* its name in parent_fd */
+    uint8_t     type;       /* LC_DT_* */
+    uint32_t    depth;      /* 0 for the start */
+    const struct lc_directory_walker *walker;   /* the walk's, for lc_directory_walk_path */
+} lc_directory_walk_entry;
+
+/* What lc_directory_walk calls for each entry, with the arg it was given:
+ * 0 to go on, or LC_WALK_SKIP, LC_WALK_STOP or an error above 0. */
+typedef int32_t (*lc_directory_walk_fn)(const lc_directory_walk_entry *entry, void *arg);
+
+/*
+ * Walk the tree at path, relative to dirfd, calling visit(entry, arg) for
+ * the directory and each entry below it, depth first, and never following
+ * a symlink. dirfd is AT_FDCWD for the current directory, and may be an
+ * O_PATH fd; path "." walks dirfd's own directory. flags is 0 or
+ * LC_WALK_SAME_MOUNT. value = the number of LC_WALK_PRE and LC_WALK_LEAF
+ * visits made, on an error too. error is 0 when the walk went through, or
+ * ended with LC_WALK_STOP, or the error that ended it: that of an
+ * LC_WALK_ERROR whose visit returned 0, or what visit returned.
+ * LC_ERR_INVAL for a flag lightc does not know or a NULL visit or path,
+ * before any system call. The section above says the rest.
+ */
+[[nodiscard]] lc_result lc_directory_walk(int32_t dirfd, const char *path, int32_t flags,
+                                          lc_directory_walk_fn visit, void *arg);
+
+/*
+ * Write the path of entry from the walk's start into buf, of size bytes,
+ * with a NUL: "." for the start, the name for an entry of it, and the
+ * names of the directories between before it, each with a "/" after it,
+ * as "a/b/name", deeper. value = its length. LC_ERR_NAMETOOLONG when it
+ * does not fit, with buf then "" where size is not 0. Only during the
+ * visit of entry, whose walk the names belong to.
+ */
+[[nodiscard]] lc_result lc_directory_walk_path(const lc_directory_walk_entry *entry, char *buf, size_t size);
 
 /* ========================================================================
  * File Status

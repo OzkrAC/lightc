@@ -547,6 +547,11 @@ static void case_lc_kernel_wait_for_signal(void) {
     enter();
     (void)lc_kernel_wait_for_signal(&none, NULL, &now);
 }
+static void case_lc_kernel_openat2(void) {
+    lc_open_how how = { .flags = O_RDONLY, .resolve = RESOLVE_IN_ROOT };
+    enter();
+    (void)lc_kernel_openat2(-1, "x", &how, sizeof how);
+}
 
 /* lightc/io.h */
 
@@ -639,6 +644,53 @@ static void case_lc_file_is_directory(void) { enter(); (void)lc_file_is_director
 static void case_lc_directory_is_empty(void) { enter(); (void)lc_directory_is_empty("/dev"); }
 static void case_lc_directory_create_all(void) { enter(); (void)lc_directory_create_all("/", 0755); }
 static void case_lc_file_remove_durable(void) { enter(); (void)lc_file_remove_durable("/dev/lightc-test-index-none"); }
+/*
+ * Opening in a root, a write in one and the walk. In a directory the case
+ * makes in the suite's own, before enter(), an atomic write in that root
+ * opens its directory with openat2 and goes through every step, and one
+ * of a directory there fails at the rename and removes its temporary
+ * file; a plain write of /dev/null opens no new file. The case removes
+ * what it made after, with unlinkat, which the function makes too. The
+ * walk goes through /dev and the directories in it, with
+ * LC_WALK_SAME_MOUNT, so that it makes its statx, and its path is asked
+ * in a visit, after which the case exits.
+ */
+static void case_lc_openat_in(void) { enter(); (void)lc_openat_in(-1, "x", O_RDONLY, 0); }
+static void case_lc_file_write_all_at(void) {
+    static char dir[4096 + 64];
+    size_t n = lc_string_length(root) - 3;   /* the suite's directory: root without its "../" */
+    lc_bytes_copy(dir, root, n);
+    lc_bytes_copy(dir + n, "test_index_write_at.dir", sizeof "test_index_write_at.dir");
+    (void)lc_kernel_mkdirat(AT_FDCWD, dir, 0700);
+    int32_t at = (int32_t)lc_kernel_open_file(dir, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    (void)lc_kernel_mkdirat(at, "sub", 0700);
+    const int32_t in_root = LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_IN_ROOT;
+    enter();
+    (void)lc_file_write_all_at(at, "/file", "x", 1, 0600, in_root | LC_FILE_WRITE_NOFOLLOW);
+    (void)lc_file_write_all_at(at, "../sub", "x", 1, 0600, in_root);
+    (void)lc_file_write_all_at(AT_FDCWD, "/dev/null", "x", 1, 0, LC_FILE_WRITE_EXISTING);
+    (void)lc_kernel_unlinkat(at, "file", 0);
+    (void)lc_kernel_unlinkat(at, "sub", AT_REMOVEDIR);
+    (void)lc_kernel_unlinkat(AT_FDCWD, dir, AT_REMOVEDIR);
+}
+static int32_t index_walk_visit(const lc_directory_walk_entry *entry, void *arg) {
+    (void)arg;
+    if (entry->visit == LC_WALK_ERROR) return LC_WALK_SKIP;
+    return entry->visit == LC_WALK_PRE && entry->depth >= 2 ? LC_WALK_SKIP : 0;
+}
+static void case_lc_directory_walk(void) {
+    enter();
+    (void)lc_directory_walk(AT_FDCWD, "/dev", LC_WALK_SAME_MOUNT, index_walk_visit, NULL);
+}
+static int32_t index_walk_path(const lc_directory_walk_entry *entry, void *arg) {
+    (void)arg;
+    if (entry->depth == 0) return 0;
+    char path[64];
+    enter();
+    (void)lc_directory_walk_path(entry, path, sizeof path);
+    lc_kernel_exit(0);
+}
+static void case_lc_directory_walk_path(void) { (void)lc_directory_walk(AT_FDCWD, "/", 0, index_walk_path, NULL); }
 
 /* lightc/socket.h */
 
@@ -974,6 +1026,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_memfd_create), CASE(lc_kernel_execveat),
     CASE(lc_kernel_ppoll),
     CASE(lc_kernel_wait_for_signal),
+    CASE(lc_kernel_openat2),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -985,6 +1038,7 @@ static const index_case cases[] = {
     CASE(lc_file_write_all_flags), CASE(lc_file_sync_parent),
     CASE(lc_file_exists), CASE(lc_file_is_directory), CASE(lc_directory_is_empty),
     CASE(lc_directory_create_all), CASE(lc_file_remove_durable),
+    CASE(lc_openat_in), CASE(lc_file_write_all_at), CASE(lc_directory_walk), CASE(lc_directory_walk_path),
 
     CASE(lc_host_to_network_16), CASE(lc_host_to_network_32), CASE(lc_network_to_host_16),
     CASE(lc_network_to_host_32), CASE(lc_socket_address_create), CASE(lc_socket_address_any),

@@ -368,12 +368,50 @@ lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_siz
     return lc_ok((int64_t)len);
 }
 
-/* Open path with open_flags and mode, and write the whole of data to it:
- * lc_file_write_all, and lc_file_write_all_flags without
- * LC_FILE_WRITE_ATOMIC. */
-static lc_result file_write_open(const char *path, int32_t open_flags, int32_t mode,
-                                 const void *data, size_t size) {
-    lc_sysret fd_ret = lc_kernel_open_file(path, open_flags, mode);
+/* --- Opening in a root, which the writes below take too --- */
+
+/* How many times lc_openat_in makes openat2 while it gives EAGAIN. */
+#define OPENAT_IN_TRIES 32
+
+/* lc_openat_in, as the kernel's result: the fd, or -errno. */
+static lc_sysret openat_in(int32_t root_fd, const char *path, int32_t flags, int32_t mode) {
+    /* Through uint32_t, so that no flag or mode is sign-extended into bits
+     * that openat2 would take for flags of its own. */
+    lc_open_how how = {
+        .flags   = (uint32_t)(flags | O_CLOEXEC),
+        .mode    = (uint32_t)mode,
+        .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+    };
+    /* EAGAIN says that a rename or mount raced a ".." of the lookup: the
+     * next try sees the tree after it. Never openat: that would follow
+     * what the root does not hold. */
+    lc_sysret fd = -LC_ERR_AGAIN;
+    for (uint32_t tries = 0; tries < OPENAT_IN_TRIES && fd == -LC_ERR_AGAIN; tries++)
+        fd = lc_kernel_openat2(root_fd, path, &how, sizeof how);
+    return fd;
+}
+
+lc_result lc_openat_in(int32_t root_fd, const char *path, int32_t flags, int32_t mode) {
+    lc_sysret fd = openat_in(root_fd, path, flags, mode);
+    if (fd < 0) return lc_err((int32_t)(-fd));
+    return lc_ok(fd);
+}
+
+/* Open path, relative to dirfd, with open_flags and mode: in the root that
+ * dirfd is with in_root, as lc_openat_in does, which takes a mode only with
+ * O_CREAT, or with openat. */
+static lc_sysret open_relative(int32_t dirfd, const char *path, int32_t open_flags, int32_t mode,
+                               bool in_root) {
+    if (in_root) return openat_in(dirfd, path, open_flags, (open_flags & O_CREAT) ? mode : 0);
+    return lc_kernel_open_file_at(dirfd, path, open_flags, mode);
+}
+
+/* Write the whole of data to the file that the open opened, fd_ret, or
+ * fail with the open's error, and close it: lc_file_write_all, and
+ * lc_file_write_all_at without LC_FILE_WRITE_ATOMIC. The caller opens, so
+ * that lc_file_write_all, which opens with openat alone, makes no other
+ * open. */
+static lc_result file_write_opened(lc_sysret fd_ret, const void *data, size_t size) {
     if (fd_ret < 0) return lc_err((int32_t)(-fd_ret));
     int32_t fd = (int32_t)fd_ret;
 
@@ -388,7 +426,8 @@ static lc_result file_write_open(const char *path, int32_t open_flags, int32_t m
 }
 
 lc_result lc_file_write_all(const char *path, const void *data, size_t size) {
-    return file_write_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, data, size);
+    return file_write_opened(lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644),
+                             data, size);
 }
 
 /* The room for the directory part of a path, with its NUL: PATH_MAX, the
@@ -403,7 +442,8 @@ lc_result lc_file_write_all(const char *path, const void *data, size_t size) {
 #define FILE_TEMP_TRIES  64
 
 #define FILE_WRITE_FLAGS (LC_FILE_WRITE_NOFOLLOW | LC_FILE_WRITE_EXISTING | \
-                          LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NO_SYNC)
+                          LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NO_SYNC | \
+                          LC_FILE_WRITE_IN_ROOT)
 
 /*
  * The directory that holds the last component of path[0, end), as POSIX
@@ -518,9 +558,9 @@ static lc_result write_atomic_in(int32_t dirfd, const char *name, size_t name_le
     return lc_ok((int64_t)size);
 }
 
-/* An atomic write: the checks of path, then the directory's open, then
- * write_atomic_in. */
-static lc_result write_atomic(const char *path, const void *data, size_t size,
+/* An atomic write: the checks of path, then the directory's open, relative
+ * to dirfd or in the root it is, then write_atomic_in. */
+static lc_result write_atomic(int32_t dirfd, const char *path, const void *data, size_t size,
                               int32_t mode, int32_t flags) {
     size_t end = lc_string_length(path);
     if (end == 0) return lc_err(LC_ERR_NOENT);
@@ -534,24 +574,34 @@ static lc_result write_atomic(const char *path, const void *data, size_t size,
     if (name[0] == '.' && (name_length == 1 || (name_length == 2 && name[1] == '.')))
         return lc_err(LC_ERR_ISDIR);
 
-    lc_sysret dirfd = lc_kernel_open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (dirfd < 0) return lc_err((int32_t)(-dirfd));
-    lc_result result = write_atomic_in((int32_t)dirfd, name, name_length, data, size, mode, flags);
-    lc_kernel_close_file((int32_t)dirfd);
+    /* Only the fsync of step 5 reads the directory: without it, O_PATH
+     * holds it for the *at calls, with search permission alone. */
+    int32_t access = (flags & LC_FILE_WRITE_NO_SYNC) ? O_PATH : O_RDONLY;
+    lc_sysret held = open_relative(dirfd, dir, access | O_DIRECTORY | O_CLOEXEC, 0,
+                                   (flags & LC_FILE_WRITE_IN_ROOT) != 0);
+    if (held < 0) return lc_err((int32_t)(-held));
+    lc_result result = write_atomic_in((int32_t)held, name, name_length, data, size, mode, flags);
+    lc_kernel_close_file((int32_t)held);
     return result;
 }
 
-lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size,
-                                  int32_t mode, int32_t flags) {
+lc_result lc_file_write_all_at(int32_t dirfd, const char *path, const void *data, size_t size,
+                               int32_t mode, int32_t flags) {
     if ((flags & ~FILE_WRITE_FLAGS) || (mode & ~07777)) return lc_err(LC_ERR_INVAL);
     if (flags & LC_FILE_WRITE_ATOMIC) {
         if (flags & LC_FILE_WRITE_EXISTING) return lc_err(LC_ERR_INVAL);
-        return write_atomic(path, data, size, mode, flags);
+        return write_atomic(dirfd, path, data, size, mode, flags);
     }
     int32_t open_flags = O_WRONLY | O_TRUNC | O_CLOEXEC;
     if (!(flags & LC_FILE_WRITE_EXISTING)) open_flags |= O_CREAT;
     if (flags & LC_FILE_WRITE_NOFOLLOW) open_flags |= O_NOFOLLOW;
-    return file_write_open(path, open_flags, mode, data, size);
+    return file_write_opened(open_relative(dirfd, path, open_flags, mode, (flags & LC_FILE_WRITE_IN_ROOT) != 0),
+                             data, size);
+}
+
+lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size,
+                                  int32_t mode, int32_t flags) {
+    return lc_file_write_all_at(AT_FDCWD, path, data, size, mode, flags);
 }
 
 lc_result lc_file_sync_parent(const char *path) {
@@ -869,4 +919,290 @@ lc_result lc_file_remove_durable(const char *path) {
      * is on the disk when the call succeeds. */
     lc_result synced = lc_file_sync_parent(path);
     return (lc_result){ .value = ret == 0, .error = synced.error };
+}
+
+/* ========================================================================
+ * Directory Walk
+ * ======================================================================== */
+
+/* How the walk opens each directory: by one name, relative to the fd of
+ * the one that holds it, and never through a symlink. */
+#define WALK_OPEN (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+
+#define WALK_FLAGS LC_WALK_SAME_MOUNT
+
+/* A directory the walk is in: its fd and listing, and its name, which
+ * points into the listing of the level above, unchanged while the walk is
+ * below it, or is the start's path. */
+typedef struct {
+    lc_directory dir;
+    const char  *name;
+} walk_level;
+
+/* What lc_directory_walk_path reads: the levels from the start down. A
+ * level is made the first time the walk gets that deep, and kept, closed,
+ * for the next directory at that depth. */
+struct lc_directory_walker {
+    walk_level *levels[LC_WALK_DEPTH_MAX + 1];
+};
+
+/* The rest of a walk's state. */
+typedef struct {
+    struct lc_directory_walker walker;
+    lc_directory_walk_fn       visit;
+    void                      *arg;
+    int32_t                    flags;
+    int64_t                    count;      /* LC_WALK_PRE and LC_WALK_LEAF visits */
+    int32_t                    end;        /* the error a WALK_END ends with */
+    /* The start's mount, with LC_WALK_SAME_MOUNT. */
+    bool                       has_mount_id;
+    uint64_t                   mount_id;
+    uint32_t                   dev_major, dev_minor;
+} walk_state;
+
+/* What the walk does after a visit. */
+enum { WALK_GO_ON, WALK_PASS, WALK_END };
+
+/* Makes the visit described, and turns what it returned into what the walk
+ * does: WALK_PASS for LC_WALK_SKIP, and WALK_END, with s->end set, for an
+ * end. */
+static int32_t walk_visit(walk_state *s, int32_t visit, int32_t error, int32_t parent_fd, int32_t fd,
+                          const char *name, uint8_t type, uint32_t depth) {
+    lc_directory_walk_entry entry = {
+        .visit = visit, .error = error, .parent_fd = parent_fd, .fd = fd,
+        .name = name, .type = type, .depth = depth, .walker = &s->walker,
+    };
+    if (visit == LC_WALK_PRE || visit == LC_WALK_LEAF) s->count++;
+    int32_t answer = s->visit(&entry, s->arg);
+    if (answer == LC_WALK_SKIP) return WALK_PASS;
+    if (answer == 0 && visit != LC_WALK_ERROR) return WALK_GO_ON;
+    if (answer == 0) s->end = error;          /* an error nobody passed over */
+    else if (answer == LC_WALK_STOP) s->end = 0;
+    else if (answer > 0) s->end = answer;
+    else s->end = LC_ERR_INVAL;
+    return WALK_END;
+}
+
+/* The type of name in dirfd, a symlink's own, from statx, mounting no
+ * automount point: 0 with *type its LC_DT_*, -LC_ERR_NODATA when statx
+ * gives none, or statx's -errno. */
+static lc_sysret walk_type(int32_t dirfd, const char *name, uint8_t *type) {
+    struct statx stx;
+    lc_sysret ret = lc_syscall5(SYS_statx, dirfd, (int64_t)name, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+                                LC_STATX_TYPE, (int64_t)&stx);
+    if (ret < 0) return ret;
+    if (!(stx.stx_mask & LC_STATX_TYPE)) return -LC_ERR_NODATA;
+    *type = (uint8_t)(stx.stx_mode >> 12);
+    return 0;
+}
+
+/* The mount of the directory fd is open on, from statx: 0, with *other
+ * whether it is another than the start's, or with the start's set when
+ * start is true; or statx's -errno. */
+static lc_sysret walk_mount(walk_state *s, int32_t fd, bool start, bool *other) {
+    struct statx stx;
+    lc_sysret ret = lc_syscall5(SYS_statx, fd, (int64_t)"", AT_EMPTY_PATH, LC_STATX_MNT_ID, (int64_t)&stx);
+    if (ret < 0) return ret;
+    bool has_id = (stx.stx_mask & LC_STATX_MNT_ID) != 0;
+    if (start) {
+        s->has_mount_id = has_id;
+        s->mount_id     = stx.stx_mnt_id;
+        s->dev_major    = stx.stx_dev_major;
+        s->dev_minor    = stx.stx_dev_minor;
+        return 0;
+    }
+    /* The root of a mount, a bind mount's too, is one; so is a directory
+     * of another device or mount id, which a filesystem or an emulator
+     * that does not report the attribute still gives. */
+    *other = (stx.stx_attributes_mask & LC_STATX_ATTR_MOUNT_ROOT) &&
+             (stx.stx_attributes & LC_STATX_ATTR_MOUNT_ROOT);
+    if (stx.stx_dev_major != s->dev_major || stx.stx_dev_minor != s->dev_minor) *other = true;
+    if (has_id && s->has_mount_id && stx.stx_mnt_id != s->mount_id) *other = true;
+    return 0;
+}
+
+/* Level depth, made if it is not yet, open on fd and named name: false
+ * when there is no memory for it. */
+static bool walk_enter(walk_state *s, uint32_t depth, int32_t fd, const char *name) {
+    walk_level *level = s->walker.levels[depth];
+    if (level == NULL) {
+        lc_result_ptr made = lc_heap_allocate(sizeof(walk_level));
+        if (lc_ptr_is_err(made)) return false;
+        level = made.value;
+        s->walker.levels[depth] = level;
+    }
+    level->dir.fd       = fd;
+    level->dir.error    = 0;
+    level->dir.filled   = 0;
+    level->dir.position = 0;
+    level->dir.done     = false;
+    level->name         = name;
+    return true;
+}
+
+/* The walk of lc_directory_walk, from its start's open on. Returns 0 when
+ * it went through, or ended with LC_WALK_STOP, or the error that ended it.
+ * The levels it leaves open lc_directory_walk closes. */
+static int32_t walk_tree(walk_state *s, int32_t dirfd, const char *path) {
+    walk_level **levels = s->walker.levels;
+
+    lc_sysret fd = lc_kernel_open_file_at(dirfd, path, WALK_OPEN, 0);
+    if (fd < 0) {
+        if (walk_visit(s, LC_WALK_ERROR, (int32_t)(-fd), dirfd, -1, path, LC_DT_UNKNOWN, 0) == WALK_END)
+            return s->end;
+        return 0;
+    }
+    if (s->flags & LC_WALK_SAME_MOUNT) {
+        lc_sysret ret = walk_mount(s, (int32_t)fd, true, NULL);
+        if (ret < 0) {
+            lc_kernel_close_file((int32_t)fd);
+            if (walk_visit(s, LC_WALK_ERROR, (int32_t)(-ret), dirfd, -1, path, LC_DT_DIR, 0) == WALK_END)
+                return s->end;
+            return 0;
+        }
+    }
+    if (!walk_enter(s, 0, (int32_t)fd, path)) {
+        lc_kernel_close_file((int32_t)fd);
+        if (walk_visit(s, LC_WALK_ERROR, LC_ERR_NOMEM, dirfd, -1, path, LC_DT_DIR, 0) == WALK_END)
+            return s->end;
+        return 0;
+    }
+    int32_t done = walk_visit(s, LC_WALK_PRE, 0, dirfd, (int32_t)fd, path, LC_DT_DIR, 0);
+    if (done == WALK_END) return s->end;
+    if (done == WALK_PASS) return 0;
+
+    /* The level the walk is in, and what it does next: each turn of the
+     * loop reads one entry of it, or leaves it at its end. */
+    uint32_t depth = 0;
+    for (;;) {
+        walk_level *level = levels[depth];
+        lc_directory_entry read;
+        if (!lc_directory_next(&level->dir, &read)) {
+            /* The end of its listing, or an error that ended it. */
+            int32_t parent_fd = depth > 0 ? levels[depth - 1]->dir.fd : dirfd;
+            int32_t error = level->dir.error;
+            done = walk_visit(s, error ? LC_WALK_ERROR : LC_WALK_POST, error, parent_fd, level->dir.fd,
+                              level->name, LC_DT_DIR, depth);
+            lc_directory_close(&level->dir);
+            if (done == WALK_END) return s->end;
+            if (depth == 0) return 0;
+            depth--;
+            continue;
+        }
+        if (is_dot_entry(read.name)) continue;
+
+        int32_t parent_fd = level->dir.fd;
+        uint32_t below = depth + 1;
+        uint8_t type = read.type;
+        if (type == LC_DT_UNKNOWN) {
+            lc_sysret ret = walk_type(parent_fd, read.name, &type);
+            if (ret == -LC_ERR_NOENT) continue;
+            if (ret < 0) {
+                done = walk_visit(s, LC_WALK_ERROR, (int32_t)(-ret), parent_fd, -1, read.name, LC_DT_UNKNOWN, below);
+                if (done == WALK_END) return s->end;
+                continue;
+            }
+        }
+        if (type != LC_DT_DIR) {
+            if (walk_visit(s, LC_WALK_LEAF, 0, parent_fd, -1, read.name, type, below) == WALK_END)
+                return s->end;
+            continue;
+        }
+
+        /* A directory: open it by its name, through no symlink. */
+        if (below > LC_WALK_DEPTH_MAX) {
+            done = walk_visit(s, LC_WALK_ERROR, LC_ERR_FULL, parent_fd, -1, read.name, LC_DT_DIR, below);
+            if (done == WALK_END) return s->end;
+            continue;
+        }
+        lc_sysret child = lc_kernel_open_file_at(parent_fd, read.name, WALK_OPEN, 0);
+        if (child == -LC_ERR_NOENT) continue;
+        if (child == -LC_ERR_NOTDIR || child == -LC_ERR_LOOP) {
+            /* No directory now: a symlink, or another file, took its place
+             * after the listing. Visit what is there, unless it is a
+             * directory again, which the open did not see. */
+            lc_sysret ret = walk_type(parent_fd, read.name, &type);
+            if (ret == -LC_ERR_NOENT) continue;
+            if (ret == 0 && type != LC_DT_DIR) {
+                if (walk_visit(s, LC_WALK_LEAF, 0, parent_fd, -1, read.name, type, below) == WALK_END)
+                    return s->end;
+                continue;
+            }
+        }
+        if (child < 0) {
+            done = walk_visit(s, LC_WALK_ERROR, (int32_t)(-child), parent_fd, -1, read.name, LC_DT_DIR, below);
+            if (done == WALK_END) return s->end;
+            continue;
+        }
+        if (s->flags & LC_WALK_SAME_MOUNT) {
+            bool other = false;
+            lc_sysret ret = walk_mount(s, (int32_t)child, false, &other);
+            if (ret < 0 || other) {
+                lc_kernel_close_file((int32_t)child);
+                done = ret < 0
+                    ? walk_visit(s, LC_WALK_ERROR, (int32_t)(-ret), parent_fd, -1, read.name, LC_DT_DIR, below)
+                    : walk_visit(s, LC_WALK_LEAF, 0, parent_fd, -1, read.name, LC_DT_DIR, below);
+                if (done == WALK_END) return s->end;
+                continue;
+            }
+        }
+        if (!walk_enter(s, below, (int32_t)child, read.name)) {
+            lc_kernel_close_file((int32_t)child);
+            done = walk_visit(s, LC_WALK_ERROR, LC_ERR_NOMEM, parent_fd, -1, read.name, LC_DT_DIR, below);
+            if (done == WALK_END) return s->end;
+            continue;
+        }
+        depth = below;
+        done = walk_visit(s, LC_WALK_PRE, 0, parent_fd, (int32_t)child, read.name, LC_DT_DIR, depth);
+        if (done == WALK_END) return s->end;
+        if (done == WALK_PASS) {
+            lc_directory_close(&levels[depth]->dir);
+            depth--;
+        }
+    }
+}
+
+lc_result lc_directory_walk(int32_t dirfd, const char *path, int32_t flags,
+                            lc_directory_walk_fn visit, void *arg) {
+    if ((flags & ~WALK_FLAGS) || visit == NULL || path == NULL) return lc_err(LC_ERR_INVAL);
+    walk_state s;
+    lc_bytes_fill(&s, 0, sizeof s);
+    s.visit = visit;
+    s.arg   = arg;
+    s.flags = flags;
+    int32_t error = walk_tree(&s, dirfd, path);
+    /* Close what an early end left open, and free every level. A level
+     * that is closed has fd -1, which lc_directory_close leaves alone. */
+    for (uint32_t depth = 0; depth <= LC_WALK_DEPTH_MAX && s.walker.levels[depth] != NULL; depth++) {
+        lc_directory_close(&s.walker.levels[depth]->dir);
+        lc_heap_free(s.walker.levels[depth]);
+    }
+    return (lc_result){ .value = s.count, .error = error };
+}
+
+lc_result lc_directory_walk_path(const lc_directory_walk_entry *entry, char *buf, size_t size) {
+    if (size > 0) buf[0] = '\0';
+    if (entry->depth == 0) {
+        if (size < 2) return lc_err(LC_ERR_NAMETOOLONG);
+        buf[0] = '.';
+        buf[1] = '\0';
+        return lc_ok(1);
+    }
+    if (entry->walker == NULL || entry->depth > LC_WALK_DEPTH_MAX + 1) return lc_err(LC_ERR_INVAL);
+    /* The directories between the start and the entry are levels 1 to
+     * depth - 1: each is open while the walk is below it. */
+    size_t at = 0;
+    for (uint32_t depth = 1; depth <= entry->depth; depth++) {
+        const char *name = depth < entry->depth ? entry->walker->levels[depth]->name : entry->name;
+        size_t length = lc_string_length(name);
+        /* The name, its "/" or the NUL. */
+        if (length + 1 > size - at) {
+            if (size > 0) buf[0] = '\0';
+            return lc_err(LC_ERR_NAMETOOLONG);
+        }
+        lc_bytes_copy(buf + at, name, length);
+        at += length;
+        buf[at++] = depth < entry->depth ? '/' : '\0';
+    }
+    return lc_ok((int64_t)(at - 1));
 }

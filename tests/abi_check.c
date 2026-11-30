@@ -67,6 +67,7 @@
 #include <linux/memfd.h>     /* MFD_* */
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
 #include <linux/mount.h>     /* MS_* */
+#include <linux/openat2.h>   /* RESOLVE_*, struct open_how */
 #include <linux/pidfd.h>     /* PIDFD_NONBLOCK */
 #include <linux/poll.h>      /* POLL*, struct pollfd */
 #include <linux/resource.h>  /* struct rusage */
@@ -203,6 +204,9 @@ struct sockaddr {
     X(IFF_POINTOPOINT) X(IFF_RUNNING) X(IFF_NOARP) X(IFF_PROMISC)           \
     X(IFF_ALLMULTI) X(IFF_MULTICAST) X(IFF_LOWER_UP) X(IFNAMSIZ)            \
     X(SIOCGIFFLAGS) X(SIOCSIFFLAGS)                                         \
+    /* <lightc/syscall.h>: openat2's resolve flags (<linux/openat2.h>) */   \
+    X(RESOLVE_NO_XDEV) X(RESOLVE_NO_MAGICLINKS) X(RESOLVE_NO_SYMLINKS)      \
+    X(RESOLVE_BENEATH) X(RESOLVE_IN_ROOT) X(RESOLVE_CACHED)                 \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -434,6 +438,13 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     /* <lightc/time.h>: the deadline of a wait with no time limit, which    \
      * lc_poll turns into ppoll's NULL timeout */                           \
     X(LC_DEADLINE_NEVER)                                                    \
+    /* <lightc/io.h>: lc_file_write_all_at's flag of a lookup in a root,    \
+     * which lightc turns into openat2's resolve flags, and the walk's      \
+     * visits, answers, flag and depth limit */                             \
+    X(LC_FILE_WRITE_IN_ROOT)                                                \
+    X(LC_WALK_PRE) X(LC_WALK_POST) X(LC_WALK_LEAF) X(LC_WALK_ERROR)         \
+    X(LC_WALK_SKIP) X(LC_WALK_STOP) X(LC_WALK_SAME_MOUNT)                   \
+    X(LC_WALK_DEPTH_MAX)                                                    \
     /* <lightc/version.h> */                                                \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
@@ -907,6 +918,12 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef IFNAMSIZ
 #undef SIOCGIFFLAGS
 #undef SIOCSIFFLAGS
+#undef RESOLVE_NO_XDEV
+#undef RESOLVE_NO_MAGICLINKS
+#undef RESOLVE_NO_SYMLINKS
+#undef RESOLVE_BENEATH
+#undef RESOLVE_IN_ROOT
+#undef RESOLVE_CACHED
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp
@@ -1158,6 +1175,12 @@ SAME_FIELD(lc_flock, whence, struct flock, l_whence)
 SAME_FIELD(lc_flock, start, struct flock, l_start)
 SAME_FIELD(lc_flock, length, struct flock, l_len)
 SAME_FIELD(lc_flock, pid, struct flock, l_pid)
+
+/* openat2 reads a struct open_how, of the size it is given (<linux/openat2.h>). */
+SAME_SIZE(lc_open_how, struct open_how)
+SAME_FIELD(lc_open_how, flags, struct open_how, flags)
+SAME_FIELD(lc_open_how, mode, struct open_how, mode)
+SAME_FIELD(lc_open_how, resolve, struct open_how, resolve)
 
 /*
  * src/kernel.h: io_uring. The kernel's sqe ends in a union whose first
