@@ -195,6 +195,10 @@ syscall mount_setattr      442     442      5    # 5.12
 syscall pidfd_send_signal  424     424      4    # 5.1
 syscall waitid             247     95       5
 
+# waits on descriptors until a monotonic deadline (lc_poll and lc_wait_fd,
+# <lightc/event.h>, and lc_kernel_ppoll); aarch64 has ppoll, not poll
+syscall ppoll              271     73       5
+
 # fault injection: the chaos points of the faultinject build (src/fault.c)
 syscall sched_yield        24      124      0
 

@@ -35,10 +35,11 @@ test_index      12
 test_probe      6
 
 # test_process stands in for a kernel without pidfds, or without waitid,
-# with a seccomp filter, so its three tests that install one skip. The
-# others run: qemu-user has pidfd_open, pidfd_send_signal and
-# waitid(P_PIDFD), and passes them to the host's kernel.
-test_process    3
+# and for a sandbox without the clock or ppoll, with a seccomp filter, so
+# its four tests that install one skip. The others run: qemu-user has
+# pidfd_open, pidfd_send_signal, waitid(P_PIDFD) and ppoll, and passes them
+# to the host's kernel, which also reports a guest's pidfd ready to ppoll.
+test_process    4
 
 # qemu-user's clone refuses CLONE_NEWUSER and the other namespace flags, so
 # every test of test_sandbox, each of which runs in a sandbox of

@@ -883,6 +883,64 @@ typedef struct {
     return lc_syscall2(SYS_eventfd2, initial, flags);
 }
 
+/* --- Waiting on descriptors: ppoll --- */
+
+/* ppoll's events, the same on both arches (asm-generic/poll.h): what an
+ * lc_pollfd waits for, in events, and what the kernel found, in revents.
+ * POLLERR, POLLHUP and POLLNVAL come in revents whether events asks for
+ * them or not. <lightc/event.h> names them LC_POLL*. */
+#define POLLIN     0x0001   /* data to read, or an end of file; for a pidfd, its process has ended */
+#define POLLPRI    0x0002   /* urgent data, or a change that the file reports so */
+#define POLLOUT    0x0004   /* a write would not wait */
+#define POLLERR    0x0008   /* an error; for a pipe's write end, no reader is left */
+#define POLLHUP    0x0010   /* hung up: for a pipe's read end, no writer is left */
+#define POLLNVAL   0x0020   /* fd is no open descriptor */
+#define POLLRDHUP  0x2000   /* the peer of a stream socket has shut its writing down */
+
+/* The kernel's struct pollfd, 8 bytes on both arches: one descriptor that
+ * ppoll waits on. fd is the descriptor, or below 0 for an entry that the
+ * kernel skips and whose revents it sets to 0. events holds the POLL*
+ * flags to wait for, and the kernel writes the ones it found to revents,
+ * which the caller need not clear. */
+typedef struct lc_pollfd {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+} lc_pollfd;
+
+_Static_assert(sizeof(lc_pollfd) == 8, "lc_pollfd must be 8 bytes");
+
+/*
+ * Wait until one of the count descriptors of fds is ready, as ppoll does,
+ * and write to each entry's revents what the kernel found on its fd.
+ * Returns how many entries have a revents other than 0, or 0 when timeout
+ * ran out first.
+ *
+ * timeout is how long to wait, on CLOCK_MONOTONIC: NULL waits with no
+ * limit, and 0 looks once without waiting. Linux writes what is left of it
+ * back to *timeout as the call returns, 0 once it has run out, which is why
+ * it is not const; a timeout of 0 stays 0. <lightc/event.h>'s lc_poll takes
+ * a deadline instead and computes the timeout for each call.
+ *
+ * mask, unless NULL, is the thread's signal mask for the wait alone, a
+ * 64-bit bitmask of which bit n - 1 is signal n, and mask_size its size,
+ * 8: the kernel sets it as the wait starts and puts the thread's own back
+ * as it ends, in one step each, so a signal that the thread blocks and
+ * mask does not is taken during the wait only, and one already pending
+ * ends the wait at once, unless a descriptor is ready. Another mask_size
+ * gives -EINVAL.
+ *
+ * A handled signal ends the wait with -EINTR, also from a handler
+ * installed with SA_RESTART: the kernel never restarts a poll. A count
+ * above RLIMIT_NOFILE gives -EINVAL, and so does a timeout with negative
+ * seconds or nanoseconds outside 0 to 999999999.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_ppoll(lc_pollfd *fds, uint32_t count, lc_timespec *timeout,
+                                                     const uint64_t *mask, size_t mask_size) {
+    return lc_syscall5(SYS_ppoll, (int64_t)fds, (int64_t)count, (int64_t)timeout, (int64_t)mask,
+                       (int64_t)mask_size);
+}
+
 /* --- Filesystem --- */
 
 /* mount flags */

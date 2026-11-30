@@ -1,6 +1,8 @@
 /*
  * test_process — the pidfds and waits of <lightc/process.h>, and the
  * pidfd_open, pidfd_send_signal and waitid wrappers of <lightc/syscall.h>.
+ * And the waits of <lightc/event.h> until a deadline, lc_wait_fd and
+ * lc_poll, on pidfds above all, with the ppoll wrapper they make.
  *
  * Each test forks the children it waits for. A child that is to wait reads
  * a pipe that only the test's process holds open, so it exits as soon as
@@ -13,12 +15,18 @@
  * which the test removes again.
  *
  * A seccomp filter stands in for a kernel without pidfds, or for a sandbox
- * that takes them or waitid away, as in test_probe. qemu-user runs no
- * guest's filter, so there those three tests skip, as ci/qemu-skips.txt
- * counts.
+ * that takes them, waitid, ppoll or the clock away, as in test_probe.
+ * qemu-user runs no guest's filter, so there those four tests skip, as
+ * ci/qemu-skips.txt counts.
+ *
+ * A test of a wait until a deadline checks that the wait ended at the
+ * deadline or after it, never before, which the kernel holds to, and, of
+ * one that is to end early, that it ended before a deadline seconds away,
+ * so that no check depends on how fast a loaded machine runs.
  */
 
 #include "test.h"
+#include <lightc/event.h>
 #include <lightc/io.h>
 #include <lightc/probe.h>
 #include <lightc/process.h>
@@ -765,6 +773,379 @@ static void test_exit_code_is_the_shells(void) {
     TEST_ASSERT_EQ(lc_wait_status_exit_code(&running), -1);
 }
 
+/* ===== lc_wait_fd and lc_poll: waits until a deadline ===== */
+
+#define MILLISECONDS 1000000LL   /* in nanoseconds, as deadlines are written */
+
+/* The monotonic clock, in the form of a deadline. */
+static int64_t clock_now(void) {
+    return lc_time_now_ns(LC_CLOCK_MONOTONIC);
+}
+
+/* What a handler of SIGUSR1 set: how many times it ran, and a flag that
+ * asks the test to stop, as a server's handler sets one. */
+static volatile int32_t usr1_count;
+static volatile int32_t stop_asked;
+
+static void ask_to_stop(int signo) {
+    (void)signo;
+    usr1_count++;
+    stop_asked = 1;
+}
+
+static void ask_to_stop_from_action(int signo, const lc_signal_info *info, void *context) {
+    (void)info;
+    (void)context;
+    ask_to_stop(signo);
+}
+
+/* Fork a child that sends signal to this process every 10 ms, so that one
+ * comes while a wait of this process waits, whenever the wait starts. It
+ * sends through a pidfd, so it never reaches a process that took this
+ * one's pid over: it ends when stop_signaller kills it, or once this
+ * process has ended and been reaped. Its pid, or -1. */
+static int32_t fork_signaller(int32_t signal) {
+    int32_t target = lc_kernel_get_process_id();
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        close_held();
+        lc_result fd = lc_pidfd_open(target, 0);
+        if (lc_is_err(fd)) lc_kernel_exit(1);
+        while (lc_is_ok(lc_pidfd_send_signal((int32_t)fd.value, signal))) lc_time_sleep_milliseconds(10);
+        lc_kernel_exit(0);
+    }
+    return pid < 0 ? -1 : (int32_t)pid;
+}
+
+/* Kill the child of fork_signaller and reap it. A signal it sent before
+ * it died is taken by the time the reaping wait returns, which a handler
+ * that runs during that wait ends with LC_ERR_INTR, so none comes after. */
+static void stop_signaller(int32_t pid) {
+    if (pid <= 0) return;
+    (void)lc_kernel_send_signal(pid, SIGKILL);
+    while (lc_process_wait_pid(pid, 0, NULL).error == LC_ERR_INTR) {
+    }
+}
+
+/*
+ * lc_wait_fd on a child's pidfd: LC_ERR_TIMEDOUT while the child runs, at
+ * the deadline and not before, and at once for a deadline that has
+ * passed; LC_POLLIN once the child has exited, before it is reaped and
+ * after, also for a deadline as far as an int64_t goes.
+ */
+static void test_wait_fd_on_a_childs_pidfd(void) {
+    waiting_child c = fork_waiting();
+    TEST_REQUIRE(c.pid > 0);
+    int32_t fd = pidfd_of(c.pid);
+    if (fd < 0) {
+        release(&c);
+        (void)lc_process_wait_pid(c.pid, 0, NULL);
+        return;
+    }
+
+    int64_t deadline = clock_now() + 50 * MILLISECONDS;
+    TEST_ASSERT_EQ(lc_wait_fd(fd, LC_POLLIN, deadline).error, LC_ERR_TIMEDOUT);
+    int64_t ended = clock_now();
+    TEST_ASSERT(ended >= deadline);
+    TEST_ASSERT(ended < deadline + 5000 * MILLISECONDS);
+
+    /* A deadline that has passed looks once, without waiting. */
+    TEST_ASSERT_EQ(lc_wait_fd(fd, LC_POLLIN, deadline).error, LC_ERR_TIMEDOUT);
+    TEST_ASSERT_EQ(lc_wait_fd(fd, LC_POLLIN, 0).error, LC_ERR_TIMEDOUT);
+    TEST_ASSERT_EQ(lc_wait_fd(fd, LC_POLLIN, INT64_MIN).error, LC_ERR_TIMEDOUT);
+    TEST_ASSERT(clock_now() < ended + 1000 * MILLISECONDS);
+
+    /* Released, the child exits, long before this deadline. */
+    release(&c);
+    deadline = clock_now() + 5000 * MILLISECONDS;
+    lc_result r = lc_wait_fd(fd, LC_POLLIN, deadline);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT((r.value & LC_POLLIN) != 0);
+    TEST_ASSERT(clock_now() < deadline);
+
+    /* The pidfd stays ready, while the child is not reaped and after. */
+    r = lc_wait_fd(fd, LC_POLLIN, LC_DEADLINE_NEVER);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT((r.value & LC_POLLIN) != 0);
+    lc_wait_status s;
+    r = lc_process_wait(fd, 0, &s);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)c.pid);
+    expect_exited(&s, 0);
+    r = lc_wait_fd(fd, LC_POLLIN, 0);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT((r.value & LC_POLLIN) != 0);
+    r = lc_wait_fd(fd, LC_POLLIN, LC_DEADLINE_NEVER - 1);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT((r.value & LC_POLLIN) != 0);
+    (void)lc_kernel_close_file(fd);
+}
+
+/*
+ * lightbox's stop is not the parent of the container's init, so it can
+ * neither reap init nor wait for it with lc_process_wait: it waits on
+ * init's pidfd with lc_wait_fd. Here the test's process stops a
+ * grandchild so. A child forks the grandchild, which waits on a pipe that
+ * the test holds, reports its pid, and reaps it in the end. The test opens
+ * the grandchild's pidfd, finds no child of its own to wait for there,
+ * waits on it until a deadline, which passes, then sends it SIGTERM
+ * through the pidfd and waits on it again, which returns once it has died.
+ * The child exits with the shell's code of the grandchild's end: 143.
+ */
+static void test_wait_fd_on_the_pidfd_of_a_process_that_is_no_child(void) {
+    TEST_REQUIRE_OK(lc_signal_reset(LC_SIGTERM));
+    TEST_REQUIRE_OK(lc_signal_unblock(LC_SIGTERM));
+    int32_t hold[2], report[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(hold, O_CLOEXEC), (lc_sysret)0);
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(report, O_CLOEXEC), (lc_sysret)0);
+    lc_sysret middle = lc_kernel_fork();
+    if (middle == 0) {
+        close_held();
+        (void)lc_kernel_close_file(hold[1]);
+        (void)lc_kernel_close_file(report[0]);
+        lc_sysret grandchild = lc_kernel_fork();
+        if (grandchild == 0) {
+            (void)lc_kernel_close_file(report[1]);
+            char byte;
+            while (lc_kernel_read_bytes(hold[0], &byte, 1) == -LC_ERR_INTR) {
+            }
+            lc_kernel_exit(0);
+        }
+        (void)lc_kernel_close_file(hold[0]);
+        int32_t pid = (int32_t)grandchild;
+        (void)lc_kernel_write_all(report[1], &pid, sizeof pid);
+        (void)lc_kernel_close_file(report[1]);
+        if (grandchild < 0) lc_kernel_exit(1);
+        lc_wait_status s;
+        lc_result r;
+        do {
+            r = lc_process_wait_pid(pid, 0, &s);
+        } while (r.error == LC_ERR_INTR);
+        lc_kernel_exit(lc_is_ok(r) ? lc_wait_status_exit_code(&s) : 1);
+    }
+    (void)lc_kernel_close_file(hold[0]);
+    (void)lc_kernel_close_file(report[1]);
+    TEST_REQUIRE(middle > 0);
+
+    int32_t grandchild = -1;
+    lc_sysret n = lc_kernel_read_retry(report[0], &grandchild, sizeof grandchild);
+    (void)lc_kernel_close_file(report[0]);
+    int32_t fd = n == (lc_sysret)sizeof grandchild && grandchild > 0 ? pidfd_of(grandchild) : -1;
+    TEST_ASSERT(fd >= 0);
+    if (fd >= 0) {
+        lc_wait_status s;
+        TEST_ASSERT_EQ(lc_process_wait(fd, LC_WAIT_NOHANG, &s).error, LC_ERR_CHILD);
+        int64_t deadline = clock_now() + 50 * MILLISECONDS;
+        TEST_ASSERT_EQ(lc_wait_fd(fd, LC_POLLIN, deadline).error, LC_ERR_TIMEDOUT);
+        TEST_ASSERT(clock_now() >= deadline);
+
+        TEST_ASSERT_OK(lc_pidfd_send_signal(fd, LC_SIGTERM));
+        deadline = clock_now() + 5000 * MILLISECONDS;
+        lc_result r = lc_wait_fd(fd, LC_POLLIN, deadline);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT((r.value & LC_POLLIN) != 0);
+        TEST_ASSERT(clock_now() < deadline);
+        (void)lc_kernel_close_file(fd);
+    }
+    (void)lc_kernel_close_file(hold[1]);   /* the grandchild exits now if it has not ended */
+    lc_wait_status s;
+    TEST_ASSERT_OK(lc_process_wait_pid((int32_t)middle, 0, &s));
+    expect_exited(&s, fd >= 0 ? 128 + LC_SIGTERM : 0);
+}
+
+/*
+ * lightc's handlers have no SA_RESTART, and neither wait retries an
+ * EINTR: a handled SIGUSR1 ends lc_wait_fd on a pidfd with LC_ERR_INTR
+ * long before its deadline, and lc_poll too, and the handler's stop flag
+ * is set as each returns. The caller then waits again, to the same
+ * deadline, and sees the child end.
+ */
+static void test_wait_fd_ends_with_intr_before_its_deadline(void) {
+    TEST_REQUIRE_OK(lc_signal_handle(LC_SIGUSR1, ask_to_stop));
+    waiting_child c = fork_waiting();
+    TEST_REQUIRE(c.pid > 0);
+    int32_t fd = pidfd_of(c.pid);
+    int32_t signaller = fork_signaller(LC_SIGUSR1);
+    TEST_ASSERT(signaller > 0);
+    int64_t deadline = clock_now() + 5000 * MILLISECONDS;
+    if (fd >= 0 && signaller > 0) {
+        usr1_count = 0;
+        stop_asked = 0;
+        TEST_ASSERT_EQ(lc_wait_fd(fd, LC_POLLIN, deadline).error, LC_ERR_INTR);
+        TEST_ASSERT(clock_now() < deadline);
+        TEST_ASSERT(stop_asked == 1);
+
+        stop_asked = 0;
+        lc_pollfd one = { .fd = fd, .events = LC_POLLIN, .revents = 0 };
+        TEST_ASSERT_EQ(lc_poll(&one, 1, deadline).error, LC_ERR_INTR);
+        TEST_ASSERT(clock_now() < deadline);
+        TEST_ASSERT(stop_asked == 1);
+        TEST_ASSERT(usr1_count >= 2);
+    }
+    stop_signaller(signaller);
+    release(&c);
+    if (fd >= 0) {
+        lc_result r = lc_wait_fd(fd, LC_POLLIN, deadline);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT((r.value & LC_POLLIN) != 0);
+        TEST_ASSERT(clock_now() < deadline);
+        (void)lc_kernel_close_file(fd);
+    }
+    (void)lc_process_wait_pid(c.pid, 0, NULL);
+}
+
+/* The kernel never restarts a poll: a handler installed with
+ * LC_SIGNAL_RESTART, through which a read of a pipe would wait on, still
+ * ends lc_wait_fd with LC_ERR_INTR. */
+static void test_wait_fd_ends_with_intr_under_signal_restart_too(void) {
+    TEST_REQUIRE_OK(lc_signal_action(LC_SIGUSR1, ask_to_stop_from_action, lc_signal_set_empty(),
+                                     LC_SIGNAL_RESTART));
+    int32_t pipe[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(pipe, O_CLOEXEC), (lc_sysret)0);
+    int32_t signaller = fork_signaller(LC_SIGUSR1);
+    TEST_ASSERT(signaller > 0);
+    if (signaller > 0) {
+        int64_t deadline = clock_now() + 5000 * MILLISECONDS;
+        stop_asked = 0;
+        TEST_ASSERT_EQ(lc_wait_fd(pipe[0], LC_POLLIN, deadline).error, LC_ERR_INTR);
+        TEST_ASSERT(clock_now() < deadline);
+        TEST_ASSERT(stop_asked == 1);
+    }
+    stop_signaller(signaller);
+    (void)lc_kernel_close_file(pipe[0]);
+    (void)lc_kernel_close_file(pipe[1]);
+}
+
+/*
+ * lc_poll over a pipe, a pidfd and an entry it skips: with none ready, 0
+ * once the deadline has passed; then each entry's revents as its fd
+ * becomes ready, and how many are. With no descriptor at all it waits to
+ * its deadline. What each wait gives for an error bit on its fd: lc_poll
+ * counts the entry as ready, with the bit in revents; lc_wait_fd gives
+ * the fd's revents for LC_POLLHUP and LC_POLLERR, and LC_ERR_BADF for
+ * LC_POLLNVAL, and for an fd below 0, which ppoll would skip.
+ */
+static void test_poll_reports_each_descriptor(void) {
+    int64_t deadline = clock_now() + 20 * MILLISECONDS;
+    lc_result r = lc_poll(NULL, 0, deadline);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)0);
+    TEST_ASSERT(clock_now() >= deadline);
+
+    int32_t data[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(data, O_CLOEXEC), (lc_sysret)0);
+    waiting_child c = fork_waiting();
+    TEST_REQUIRE(c.pid > 0);
+    int32_t fd = pidfd_of(c.pid);
+    TEST_REQUIRE(fd >= 0);
+    lc_pollfd fds[3] = {
+        { .fd = data[0], .events = LC_POLLIN, .revents = -1 },
+        { .fd = fd, .events = LC_POLLIN, .revents = -1 },
+        { .fd = -1, .events = LC_POLLIN, .revents = -1 },
+    };
+    deadline = clock_now() + 20 * MILLISECONDS;
+    r = lc_poll(fds, 3, deadline);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)0);
+    TEST_ASSERT(clock_now() >= deadline);
+    for (int i = 0; i < 3; i++) TEST_ASSERT_EQ(fds[i].revents, (int16_t)0);
+    r = lc_poll(fds, 3, 0);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)0);
+
+    /* A byte in the pipe. */
+    TEST_REQUIRE_EQ(lc_kernel_write_bytes(data[1], "x", 1), (lc_sysret)1);
+    r = lc_poll(fds, 3, LC_DEADLINE_NEVER);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)1);
+    TEST_ASSERT_EQ(fds[0].revents, (int16_t)LC_POLLIN);
+    TEST_ASSERT_EQ(fds[1].revents, (int16_t)0);
+    TEST_ASSERT_EQ(fds[2].revents, (int16_t)0);
+
+    /* The byte read and the pipe's write end closed: LC_POLLHUP, which
+     * events did not ask for. And the child ended: two entries ready. */
+    char byte;
+    TEST_ASSERT_EQ(lc_kernel_read_bytes(data[0], &byte, 1), (lc_sysret)1);
+    (void)lc_kernel_close_file(data[1]);
+    release(&c);
+    TEST_ASSERT_OK(lc_wait_fd(fd, LC_POLLIN, clock_now() + 5000 * MILLISECONDS));
+    r = lc_poll(fds, 3, 0);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)2);
+    TEST_ASSERT_EQ(fds[0].revents, (int16_t)LC_POLLHUP);
+    TEST_ASSERT((fds[1].revents & LC_POLLIN) != 0);
+    TEST_ASSERT_EQ(fds[2].revents, (int16_t)0);
+    r = lc_wait_fd(data[0], LC_POLLIN, 0);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)LC_POLLHUP);
+
+    /* A pipe's write end with no reader left: LC_POLLOUT and LC_POLLERR. */
+    int32_t lone[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(lone, O_CLOEXEC), (lc_sysret)0);
+    (void)lc_kernel_close_file(lone[0]);
+    r = lc_wait_fd(lone[1], LC_POLLOUT, 0);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)(LC_POLLOUT | LC_POLLERR));
+    lc_pollfd out = { .fd = lone[1], .events = LC_POLLOUT, .revents = 0 };
+    r = lc_poll(&out, 1, 0);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)1);
+    TEST_ASSERT_EQ(out.revents, (int16_t)(LC_POLLOUT | LC_POLLERR));
+
+    /* lone[0], closed, is no open fd: no other thread opens one here. */
+    lc_pollfd gone = { .fd = lone[0], .events = LC_POLLIN, .revents = 0 };
+    r = lc_poll(&gone, 1, LC_DEADLINE_NEVER);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)1);
+    TEST_ASSERT_EQ(gone.revents, (int16_t)LC_POLLNVAL);
+    TEST_ASSERT_EQ(lc_wait_fd(lone[0], LC_POLLIN, LC_DEADLINE_NEVER).error, LC_ERR_BADF);
+    TEST_ASSERT_EQ(lc_wait_fd(-1, LC_POLLIN, LC_DEADLINE_NEVER).error, LC_ERR_BADF);
+
+    (void)lc_kernel_close_file(lone[1]);
+    (void)lc_kernel_close_file(data[0]);
+    (void)lc_kernel_close_file(fd);
+    (void)lc_process_wait_pid(c.pid, 0, NULL);
+}
+
+/*
+ * lc_kernel_ppoll passes every argument. The time left comes back in
+ * *timeout, 0 once it has run out. A mask of another size than 8 is
+ * refused. A mask that keeps a pending signal blocked lets a wait run out
+ * with the signal still pending; one that unblocks it ends the wait at
+ * once with -EINTR, after the handler ran, and the signal is blocked again
+ * after it.
+ */
+static void test_kernel_ppoll_passes_its_mask(void) {
+    int32_t p[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(p, O_CLOEXEC), (lc_sysret)0);
+    lc_pollfd one = { .fd = p[0], .events = LC_POLLIN, .revents = 0 };
+    lc_timespec left = { 0, 20 * MILLISECONDS };
+    TEST_ASSERT_EQ(lc_kernel_ppoll(&one, 1, &left, NULL, 0), (lc_sysret)0);
+    TEST_ASSERT_EQ(left.seconds, (int64_t)0);
+    TEST_ASSERT_EQ(left.nanoseconds, (int64_t)0);
+
+    TEST_REQUIRE_OK(lc_signal_handle(LC_SIGUSR1, ask_to_stop));
+    uint64_t usr1 = 1ULL << (LC_SIGUSR1 - 1), none = 0, old = 0;
+    TEST_REQUIRE_EQ(lc_kernel_set_signal_mask(LC_SIG_BLOCK, &usr1, NULL), (lc_sysret)0);
+    left = (lc_timespec){ 0, 0 };
+    TEST_ASSERT_EQ(lc_kernel_ppoll(&one, 1, &left, &none, 4), -(lc_sysret)LC_ERR_INVAL);
+
+    usr1_count = 0;
+    TEST_REQUIRE_EQ(lc_kernel_send_signal(lc_kernel_get_process_id(), LC_SIGUSR1), (lc_sysret)0);
+    TEST_ASSERT_EQ(lc_kernel_ppoll(&one, 1, &left, &usr1, sizeof usr1), (lc_sysret)0);
+    TEST_ASSERT(usr1_count == 0);
+
+    left = (lc_timespec){ 5, 0 };
+    int64_t start = clock_now();
+    TEST_ASSERT_EQ(lc_kernel_ppoll(&one, 1, &left, &none, sizeof none), -(lc_sysret)LC_ERR_INTR);
+    TEST_ASSERT(clock_now() < start + 5000 * MILLISECONDS);
+    TEST_ASSERT(usr1_count == 1);
+    TEST_ASSERT_EQ(lc_kernel_set_signal_mask(LC_SIG_BLOCK, &none, &old), (lc_sysret)0);
+    TEST_ASSERT((old & usr1) != 0);
+    (void)lc_kernel_close_file(p[0]);
+    (void)lc_kernel_close_file(p[1]);
+}
+
 /* ===== lc_kernel_waitid ===== */
 
 /* Spend at least 20 ms of CPU time, then exit with status 3. */
@@ -989,6 +1370,38 @@ static void test_without_waitid(void) {
     if (fd >= 0) (void)lc_kernel_close_file(fd);
 }
 
+/*
+ * Where a filter answers clock_gettime with EPERM, a wait to a deadline
+ * gives LC_ERR_PERM, with no wait, while one with no time limit, and one
+ * that does not wait, read no clock and still see the fd ready. Where it
+ * answers ppoll with ENOSYS too, both waits give LC_ERR_NOSYS.
+ */
+static void test_waits_without_the_clock_or_ppoll(void) {
+    REQUIRE_SECCOMP();
+    int32_t p[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(p, O_CLOEXEC), (lc_sysret)0);
+    TEST_REQUIRE_EQ(lc_kernel_write_bytes(p[1], "x", 1), (lc_sysret)1);
+    int64_t deadline = clock_now() + 5000 * MILLISECONDS;
+    static const int64_t clock[] = { SYS_clock_gettime };
+    TEST_REQUIRE(refuse(clock, 1, LC_ERR_PERM));
+    TEST_ASSERT_EQ(lc_wait_fd(p[0], LC_POLLIN, deadline).error, LC_ERR_PERM);
+    lc_pollfd one = { .fd = p[0], .events = LC_POLLIN, .revents = 0 };
+    TEST_ASSERT_EQ(lc_poll(&one, 1, deadline).error, LC_ERR_PERM);
+    lc_result r = lc_wait_fd(p[0], LC_POLLIN, LC_DEADLINE_NEVER);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)LC_POLLIN);
+    r = lc_wait_fd(p[0], LC_POLLIN, 0);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, (int64_t)LC_POLLIN);
+
+    static const int64_t poll[] = { SYS_ppoll };
+    TEST_REQUIRE(refuse(poll, 1, LC_ERR_NOSYS));
+    TEST_ASSERT_EQ(lc_wait_fd(p[0], LC_POLLIN, 0).error, LC_ERR_NOSYS);
+    TEST_ASSERT_EQ(lc_poll(&one, 1, LC_DEADLINE_NEVER).error, LC_ERR_NOSYS);
+    (void)lc_kernel_close_file(p[0]);
+    (void)lc_kernel_close_file(p[1]);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -1014,8 +1427,16 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_exit_code_is_the_shells);
     TEST_RUN(test_kernel_waitid_fills_info_and_usage);
 
+    TEST_RUN(test_wait_fd_on_a_childs_pidfd);
+    TEST_RUN(test_wait_fd_on_the_pidfd_of_a_process_that_is_no_child);
+    TEST_RUN(test_wait_fd_ends_with_intr_before_its_deadline);
+    TEST_RUN(test_wait_fd_ends_with_intr_under_signal_restart_too);
+    TEST_RUN(test_poll_reports_each_descriptor);
+    TEST_RUN(test_kernel_ppoll_passes_its_mask);
+
     TEST_RUN(test_without_pidfds_under_enosys);
     TEST_RUN(test_without_pidfds_under_eperm);
     TEST_RUN(test_without_waitid);
+    TEST_RUN(test_waits_without_the_clock_or_ppoll);
     return test_main();
 }

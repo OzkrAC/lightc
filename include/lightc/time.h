@@ -93,6 +93,23 @@ size_t lc_time_format_time(const lc_date_time *dt, char *buf, size_t buf_size);
 [[gnu::nonnull(1, 2)]]
 size_t lc_time_format_iso8601(const lc_date_time *dt, char *buf, size_t buf_size);
 
+/* --- Deadlines --- */
+
+/*
+ * A deadline is a time of CLOCK_MONOTONIC in nanoseconds, as
+ * lc_time_now_ns(LC_CLOCK_MONOTONIC) gives it, so that time plus
+ * 50000000 is 50 ms from now. lc_time_sleep_until sleeps to one, and
+ * <lightc/event.h>'s lc_poll and lc_wait_fd wait on descriptors until one.
+ * A wait that a signal handler ends early can wait again to the same
+ * deadline, so that signals do not put its end off. A deadline that has
+ * passed, as 0 or any negative one has, ends a wait at once: lc_poll and
+ * lc_wait_fd then look once without waiting.
+ */
+
+/* The deadline that never comes, for a wait with no time limit: the
+ * largest int64_t, which CLOCK_MONOTONIC reaches 292 years after boot. */
+#define LC_DEADLINE_NEVER  INT64_MAX
+
 /* --- Sleep --- */
 
 /* Sleep until CLOCK_MONOTONIC reaches `deadline_ns`, a time of

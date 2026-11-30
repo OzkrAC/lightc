@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (643 tests in 37 suites)
+ninja test           # build and run the test suites (650 tests in 37 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork stress test (tests/stress_fork.c)
@@ -90,7 +90,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `time.h` | Monotonic clock, wall clock, date/time conversion, formatting |
 | `log.h` | Leveled logging with plain text and JSON output |
 | `signal.h` | Signal handling (portable across x86_64/aarch64) |
-| `event.h` | Event counters on `eventfd`: a write adds to a 64-bit counter and a read takes it, to wake a thread or an event loop, from a signal handler too; close-on-exec unless asked otherwise, as are `signal.h`'s signalfd and `time.h`'s timerfd |
+| `event.h` | Event counters on `eventfd`: a write adds to a 64-bit counter and a read takes it, to wake a thread or an event loop, from a signal handler too; close-on-exec unless asked otherwise, as are `signal.h`'s signalfd and `time.h`'s timerfd. Waits on descriptors until a monotonic deadline, on `ppoll`: `lc_poll` for several, and `lc_wait_fd` for one, such as a pidfd, which is ready once its process has ended; each returns `LC_ERR_INTR` when a handler interrupts it, so the caller sees the handler's stop flag |
 | `process.h` | Processes by pidfd: `lc_pidfd_open`, and `lc_pidfd_send_signal`, which never signals a process that took the pid over; waits that reap a child through its pidfd (`lc_process_wait`) or by pid (`lc_process_wait_pid`) and decode how it ended into an `lc_wait_status`, its exit status or the signal that killed it and whether it dumped core, and `lc_wait_status_exit_code`, the exit status a shell gives it |
 | `userns.h` | User-namespace id maps: `lc_userns_set_maps` checks a child's uid and gid maps as the kernel would, then writes each in one write, and denies it setgroups only when asked |
 | `lifecycle.h` | `atexit` handler chain with SIGTERM integration, and `lc_atfork`'s hooks around each fork |

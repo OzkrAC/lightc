@@ -538,6 +538,7 @@ static void case_lc_kernel_execveat(void) {
     enter();
     (void)lc_kernel_execveat(-1, "", none, none, AT_EMPTY_PATH);
 }
+static void case_lc_kernel_ppoll(void) { lc_timespec ts = { 0, 0 }; enter(); (void)lc_kernel_ppoll(NULL, 0, &ts, NULL, 0); }
 
 /* lightc/io.h */
 
@@ -777,6 +778,14 @@ static int32_t event_fd(uint32_t initial) { return (int32_t)lc_event_fd_create(i
 static void case_lc_event_fd_create(void) { enter(); (void)lc_event_fd_create(0, 0); }
 static void case_lc_event_fd_write(void) { int32_t fd = event_fd(0); enter(); (void)lc_event_fd_write(fd, 1); }
 static void case_lc_event_fd_read(void) { int32_t fd = event_fd(1); uint64_t n; enter(); (void)lc_event_fd_read(fd, &n); }
+/* A deadline of 1 has passed, so each reads the clock and polls once:
+ * /dev/null is ready to read. */
+static void case_lc_poll(void) {
+    lc_pollfd one = { .fd = devnull(), .events = LC_POLLIN, .revents = 0 };
+    enter();
+    (void)lc_poll(&one, 1, 1);
+}
+static void case_lc_wait_fd(void) { int32_t fd = devnull(); enter(); (void)lc_wait_fd(fd, LC_POLLIN, 1); }
 /* lightc/process.h: the case's child has no child of its own, so each
  * wait gives LC_ERR_CHILD at once, and fd -1 is no pidfd. */
 
@@ -886,6 +895,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_utimensat), CASE(lc_kernel_umask), CASE(lc_kernel_flock), CASE(lc_kernel_fcntl),
     CASE(lc_kernel_fcntl_pointer), CASE(lc_kernel_statfs), CASE(lc_kernel_fstatfs),
     CASE(lc_kernel_memfd_create), CASE(lc_kernel_execveat),
+    CASE(lc_kernel_ppoll),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -933,6 +943,7 @@ static const index_case cases[] = {
     CASE(lc_probe_kernel),
 
     CASE(lc_event_fd_create), CASE(lc_event_fd_write), CASE(lc_event_fd_read),
+    CASE(lc_poll), CASE(lc_wait_fd),
     CASE(lc_pidfd_open), CASE(lc_pidfd_send_signal), CASE(lc_process_wait), CASE(lc_process_wait_pid),
     CASE(lc_wait_status_exit_code),
 

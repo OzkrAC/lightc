@@ -234,6 +234,7 @@ lc_kernel_open_file_at	openat	x86_64 aarch64
 lc_kernel_pidfd_open	pidfd_open	x86_64 aarch64
 lc_kernel_pidfd_send_signal	pidfd_send_signal	x86_64 aarch64
 lc_kernel_pivot_root	pivot_root	x86_64 aarch64
+lc_kernel_ppoll	ppoll	x86_64 aarch64
 lc_kernel_prctl	prctl	x86_64 aarch64
 lc_kernel_protect_memory	mprotect	x86_64 aarch64
 lc_kernel_read_all	read	x86_64 aarch64
@@ -316,6 +317,8 @@ lc_on_crash	rt_sigaction	x86_64 aarch64
 lc_on_shutdown	rt_sigaction	x86_64 aarch64
 lc_pidfd_open	pidfd_open	x86_64 aarch64
 lc_pidfd_send_signal	pidfd_send_signal	x86_64 aarch64
+lc_poll	clock_gettime	x86_64 aarch64
+lc_poll	ppoll	x86_64 aarch64
 lc_print_byte_hex	write	x86_64 aarch64
 lc_print_char	write	x86_64 aarch64
 lc_print_double	write	x86_64 aarch64
@@ -491,6 +494,8 @@ lc_tls_set	mmap	x86_64 aarch64
 lc_userns_set_maps	close	x86_64 aarch64
 lc_userns_set_maps	openat	x86_64 aarch64
 lc_userns_set_maps	write	x86_64 aarch64
+lc_wait_fd	clock_gettime	x86_64 aarch64
+lc_wait_fd	ppoll	x86_64 aarch64
 lc_writer_create	arch_prctl	x86_64
 lc_writer_create	exit_group	x86_64 aarch64
 lc_writer_create	gettid	x86_64 aarch64

@@ -68,6 +68,7 @@
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
 #include <linux/mount.h>     /* MS_* */
 #include <linux/pidfd.h>     /* PIDFD_NONBLOCK */
+#include <linux/poll.h>      /* POLL*, struct pollfd */
 #include <linux/resource.h>  /* struct rusage */
 #include <linux/sched.h>     /* CLONE_* */
 #include <linux/signal.h>    /* SS_ONSTACK, SS_DISABLE */
@@ -140,6 +141,9 @@
     X(WEXITED) X(WCONTINUED) X(WNOWAIT) X(CLD_EXITED) X(CLD_KILLED)         \
     X(CLD_DUMPED) X(CLD_TRAPPED) X(CLD_STOPPED) X(CLD_CONTINUED)            \
     X(SI_QUEUE)                                                             \
+    /* <lightc/syscall.h>: ppoll's events (<linux/poll.h>) */               \
+    X(POLLIN) X(POLLPRI) X(POLLOUT) X(POLLERR) X(POLLHUP) X(POLLNVAL)       \
+    X(POLLRDHUP)                                                            \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -203,6 +207,10 @@
     X(LC_PIDFD_NONBLOCK, PIDFD_NONBLOCK) X(LC_WAIT_NOHANG, WNOHANG)         \
     X(LC_WAIT_STOPPED, WSTOPPED) X(LC_WAIT_CONTINUED, WCONTINUED)           \
     X(LC_WAIT_NOWAIT, WNOWAIT)                                              \
+    /* <lightc/event.h>: lc_poll's and lc_wait_fd's events */               \
+    X(LC_POLLIN, POLLIN) X(LC_POLLPRI, POLLPRI) X(LC_POLLOUT, POLLOUT)      \
+    X(LC_POLLERR, POLLERR) X(LC_POLLHUP, POLLHUP) X(LC_POLLNVAL, POLLNVAL)  \
+    X(LC_POLLRDHUP, POLLRDHUP)                                              \
     /* <lightc/socket.h> */                                                 \
     X(LC_IPPROTO_TCP, IPPROTO_TCP) X(LC_IPPROTO_UDP, IPPROTO_UDP)           \
     X(LC_SOL_SOCKET, SOL_SOCKET) X(LC_SO_REUSEADDR, SO_REUSEADDR)           \
@@ -354,6 +362,9 @@
     X(LC_USERNS_DENY_SETGROUPS) X(LC_USERNS_WROTE_SETGROUPS)                \
     X(LC_USERNS_WROTE_GID_MAP) X(LC_USERNS_WROTE_UID_MAP)                   \
     X(LC_USERNS_MAP_MAX_BYTES)                                              \
+    /* <lightc/time.h>: the deadline of a wait with no time limit, which    \
+     * lc_poll turns into ppoll's NULL timeout */                           \
+    X(LC_DEADLINE_NEVER)                                                    \
     /* <lightc/version.h> */                                                \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
@@ -668,6 +679,13 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef CLD_STOPPED
 #undef CLD_CONTINUED
 #undef SI_QUEUE
+#undef POLLIN
+#undef POLLPRI
+#undef POLLOUT
+#undef POLLERR
+#undef POLLHUP
+#undef POLLNVAL
+#undef POLLRDHUP
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp
@@ -760,7 +778,7 @@ UAPI_FUNCTIONS(CHECK_FUNCTION)
     X(io_uring_setup) X(io_uring_enter) X(io_uring_register) X(open_tree)   \
     X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open)  \
     X(clone3) X(close_range) X(openat2) X(mount_setattr)                    \
-    X(pidfd_send_signal) X(waitid) X(sched_yield)
+    X(pidfd_send_signal) X(waitid) X(ppoll) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)
@@ -1086,6 +1104,12 @@ SAME_FIELD(lc_resource_usage, messages_received, struct rusage, ru_msgrcv)
 SAME_FIELD(lc_resource_usage, signals, struct rusage, ru_nsignals)
 SAME_FIELD(lc_resource_usage, voluntary_switches, struct rusage, ru_nvcsw)
 SAME_FIELD(lc_resource_usage, involuntary_switches, struct rusage, ru_nivcsw)
+
+/* ppoll reads an array of struct pollfd and writes each one's revents. */
+SAME_SIZE(lc_pollfd, struct pollfd)
+SAME_FIELD(lc_pollfd, fd, struct pollfd, fd)
+SAME_FIELD(lc_pollfd, events, struct pollfd, events)
+SAME_FIELD(lc_pollfd, revents, struct pollfd, revents)
 
 /*
  * src/kernel.h: the siginfo_t the kernel gives a handler of SA_SIGINFO,

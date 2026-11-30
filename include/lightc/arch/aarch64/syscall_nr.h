@@ -39,6 +39,7 @@
 #define SYS_read              63   /* 3 args */
 #define SYS_write             64   /* 3 args */
 #define SYS_writev            66   /* 3 args */
+#define SYS_ppoll             73   /* 5 args */
 #define SYS_signalfd4         74   /* 4 args */
 #define SYS_readlinkat        78   /* 4 args */
 #define SYS_fstat             80   /* 2 args */

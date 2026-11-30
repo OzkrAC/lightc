@@ -84,6 +84,7 @@
 #define SYS_symlinkat         266  /* 3 args */
 #define SYS_readlinkat        267  /* 4 args */
 #define SYS_fchmodat          268  /* 3 args */
+#define SYS_ppoll             271  /* 5 args */
 #define SYS_unshare           272  /* 1 arg */
 #define SYS_utimensat         280  /* 4 args */
 #define SYS_timerfd_create    283  /* 2 args */
