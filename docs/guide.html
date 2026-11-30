@@ -278,6 +278,29 @@ A symlink in the joined path can still lead out of `rootfs` when it is opened: t
 {.source}
 Header: `include/lightc/path.h`. Source: `src/path.c`.
 
+## Parsing numbers {#parse}
+
+`parse.h` reads numbers from text: whole numbers in decimal, and durations. Each function takes the text and its length, and reads no byte past it, so a field cut out of a line or a buffer read from a file is parsed in place, with no NUL after it. None makes a system call, keeps state or allocates. The whole text is the number, so a caller that reads a line drops its newline first, and the digits have no zero in front but in `0` itself, so no text means one number here and another to a reader that takes `010` for octal.
+
+| Function | Takes |
+|---|---|
+| `lc_parse_int64(text, length, min, max)` | `-9223372036854775808` to `9223372036854775807`, with `-` in front of a negative number and no `+`; `-0` is refused |
+| `lc_parse_uint64(text, length, min, max)` | `0` to `18446744073709551615`, with no sign; `.value` holds the 64 bits, so read it as `(uint64_t)r.value` |
+| `lc_parse_duration_ms(text, length, min_ms, max_ms)` | a number and a unit, `ms`, `s`, `m`, `h` or `d`, or none for seconds, with up to three digits after a point in any unit but `ms`: `500ms`, `2s`, `1.5m` and `90` are 500, 2000, 90000 and 90000 ms; one part only, so `1m30s` is refused, and no sign |
+
+Each gives `LC_ERR_INVAL` for text of another form, or bounds the wrong way round, and `LC_ERR_RANGE` for a value outside `[min, max]` or past what the result holds, in any unit; a value is never wrapped or clamped.
+
+```c
+lc_result r = lc_parse_uint64(field, field_length, 1, 65535);
+if (r.error) return r;   /* LC_ERR_INVAL: not a number; LC_ERR_RANGE: not a port */
+uint16_t port = (uint16_t)r.value;
+```
+
+`string.h`'s `lc_string_has_control(text, length)` tells whether text holds a control byte: one below 0x20, tab, newline and NUL among them, or 0x7f. Text that passes is one line, with no escape for a terminal, fit for a name or a value kept in a file of lines; UTF-8 passes. [Contracts](contracts.html#parse) gives the rules each function is held to.
+
+{.source}
+Headers: `include/lightc/parse.h`, `string.h`. Source: `src/parse.c`, `src/string.c`.
+
 ## Math {#math}
 
 `<math.h>` is libc's, so lightc has `math.h`, which declares only `lc_` names. `<float.h>` is the compiler's, and still gives `FLT_MAX`, `FLT_EPSILON` and the rest. lightc has no libm, and nothing in `math.h` needs one.

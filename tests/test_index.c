@@ -48,6 +48,7 @@
 #include <lightc/time.h>
 #include <lightc/userns.h>
 #include <lightc/path.h>
+#include <lightc/parse.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
@@ -1021,6 +1022,87 @@ static void case_lc_arena_get_stats(void) {
     lc_arena_get_stats(&a, &stats);
 }
 
+/* lightc/string.h and lightc/parse.h: text in and a value out, with no
+ * system call and no state. Each case calls its function on text of the
+ * program's read-only data, or on buffers of its own stack, and keeps the
+ * result in a volatile of its stack, so the call is made though its
+ * result is not used: the index calls each clone-safe, so it runs with the
+ * program's data read-only and no thread pointer. */
+
+static void case_lc_string_length(void) { volatile size_t n; enter(); n = lc_string_length("lightc"); (void)n; }
+static void case_lc_string_equal(void) { volatile bool b; enter(); b = lc_string_equal("ab", 2, "ac", 2); (void)b; }
+static void case_lc_string_compare(void) {
+    volatile int32_t c;
+    enter();
+    c = lc_string_compare("ab", 2, "abc", 3);
+    (void)c;
+}
+static void case_lc_string_starts_with(void) {
+    volatile bool b;
+    enter();
+    b = lc_string_starts_with("lightc", 6, "light", 5);
+    (void)b;
+}
+static void case_lc_string_ends_with(void) {
+    volatile bool b;
+    enter();
+    b = lc_string_ends_with("lightc", 6, "c", 1);
+    (void)b;
+}
+static void case_lc_string_find_byte(void) {
+    volatile int64_t i;
+    enter();
+    i = lc_string_find_byte("lightc", 6, 't');
+    (void)i;
+}
+static void case_lc_string_find_substring(void) {
+    volatile int64_t i;
+    enter();
+    i = lc_string_find_substring("lightc", 6, "htc", 3);
+    (void)i;
+}
+static void case_lc_string_contains(void) {
+    volatile bool b;
+    enter();
+    b = lc_string_contains("lightc", 6, "ght", 3);
+    (void)b;
+}
+static void case_lc_string_has_control(void) {
+    volatile bool b;
+    enter();
+    b = lc_string_has_control("web\n", 4);
+    (void)b;
+}
+static void case_lc_bytes_copy(void) { char a[8] = "lightc", b[8]; enter(); (void)lc_bytes_copy(b, a, sizeof a); }
+static void case_lc_bytes_move(void) { char a[8] = "lightc"; enter(); (void)lc_bytes_move(a + 1, a, 6); }
+static void case_lc_bytes_fill(void) { char a[8]; enter(); (void)lc_bytes_fill(a, 0x5a, sizeof a); }
+static void case_lc_bytes_compare(void) {
+    char a[4] = "abc", b[4] = "abd";
+    volatile int32_t c;
+    enter();
+    c = lc_bytes_compare(a, b, sizeof a);
+    (void)c;
+}
+
+static void case_lc_parse_int64(void) {
+    volatile int64_t v;
+    enter();
+    v = lc_parse_int64("-9223372036854775808", 20, INT64_MIN, INT64_MAX).value;
+    (void)v;
+}
+static void case_lc_parse_uint64(void) {
+    volatile int64_t v;
+    enter();
+    v = lc_parse_uint64("18446744073709551615", 20, 0, UINT64_MAX).value;
+    (void)v;
+}
+static void case_lc_parse_duration_ms(void) {
+    volatile int64_t v;
+    enter();
+    v = lc_parse_duration_ms("1.5m", 4, 1, INT64_MAX).value;
+    (void)v;
+}
+
 /* --- The table --- */
 
 typedef struct {
@@ -1138,6 +1220,12 @@ static const index_case cases[] = {
     CASE(lc_free_pages), CASE(lc_arena_create), CASE(lc_arena_destroy), CASE(lc_arena_allocate),
     CASE(lc_arena_allocate_aligned), CASE(lc_arena_reset), CASE(lc_arena_get_used),
     CASE(lc_arena_get_remaining), CASE(lc_arena_get_stats),
+
+    CASE(lc_string_length), CASE(lc_string_equal), CASE(lc_string_compare), CASE(lc_string_starts_with),
+    CASE(lc_string_ends_with), CASE(lc_string_find_byte), CASE(lc_string_find_substring),
+    CASE(lc_string_contains), CASE(lc_string_has_control),
+    CASE(lc_bytes_copy), CASE(lc_bytes_move), CASE(lc_bytes_fill), CASE(lc_bytes_compare),
+    CASE(lc_parse_int64), CASE(lc_parse_uint64), CASE(lc_parse_duration_ms),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -1154,6 +1242,8 @@ static const char *const covered[] = {
     "lightc/netlink.h",
     "lightc/path.h",
     "lightc/random.h",
+    "lightc/string.h",
+    "lightc/parse.h",
 };
 
 /* --- Running a case --- */
@@ -1326,6 +1416,8 @@ static void test_userns_h(void)   { check_header("lightc/userns.h"); }
 static void test_netlink_h(void)  { check_header("lightc/netlink.h"); }
 static void test_path_h(void)     { check_header("lightc/path.h"); }
 static void test_random_h(void)   { check_header("lightc/random.h"); }
+static void test_string_h(void)   { check_header("lightc/string.h"); }
+static void test_parse_h(void)    { check_header("lightc/parse.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1388,5 +1480,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_netlink_h);
     TEST_RUN(test_path_h);
     TEST_RUN(test_random_h);
+    TEST_RUN(test_string_h);
+    TEST_RUN(test_parse_h);
     return test_main();
 }

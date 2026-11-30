@@ -203,6 +203,9 @@ T lc_netlink_request
 T lc_on_crash
 T lc_on_shutdown
 T lc_openat_in
+T lc_parse_duration_ms
+T lc_parse_int64
+T lc_parse_uint64
 T lc_path_is_under
 T lc_path_join
 T lc_path_normalize
@@ -311,6 +314,7 @@ T lc_string_ends_with
 T lc_string_equal
 T lc_string_find_byte
 T lc_string_find_substring
+T lc_string_has_control
 T lc_string_length
 T lc_string_starts_with
 T lc_syscall0

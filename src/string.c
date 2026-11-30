@@ -57,3 +57,12 @@ bool lc_string_contains(const char *haystack, size_t haystack_length,
     return lc_string_find_substring(haystack, haystack_length,
                                    needle, needle_length) >= 0;
 }
+
+bool lc_string_has_control(const char *text, size_t length) {
+    if (text == NULL) return false;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x20 || c == 0x7f) return true;
+    }
+    return false;
+}

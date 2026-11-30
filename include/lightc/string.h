@@ -45,6 +45,22 @@ bool lc_string_contains(const char *haystack, size_t haystack_length,
                         const char *needle, size_t needle_length);
 
 /*
+ * Tell whether text holds a control byte: one below 0x20, or 0x7f (DEL).
+ *
+ * It reads the `length` bytes at text and no byte past them, so the text
+ * needs no NUL after it, and a NUL among them is a control byte: text that
+ * a C string would cut short is caught. Tab, newline and carriage return
+ * count, as every byte below 0x20 does, so text that passes is one line,
+ * with no ESC (0x1b) to start a terminal's escape sequence: fit for a name,
+ * or for a value kept in a file of lines. A byte from 0x80 up is no
+ * control byte here, so UTF-8 text passes; the C1 controls, U+0080 to
+ * U+009F, are not looked for. NULL text holds none. It makes no system
+ * call and keeps no state.
+ */
+[[nodiscard, gnu::pure]]
+bool lc_string_has_control(const char *text, size_t length);
+
+/*
  * Byte functions — operate on raw memory.
  * Use compiler builtins so GCC can substitute optimized versions.
  */

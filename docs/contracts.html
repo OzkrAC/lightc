@@ -205,6 +205,18 @@ The answers are the text's. A symlink can lead out of any directory, so a path t
 
 lightc keeps no random state: every byte is the kernel's, so a fork copies nothing that two processes would then share, and there is nothing to seed. A generator seeded for tests and simulations that want the same numbers again is not part of `<lightc/random.h>`, which gives each function's errors.
 
+## Parsing numbers {#parse}
+
+| Default | Enforced by |
+|---|---|
+| `lc_parse_int64`, `lc_parse_uint64`, `lc_parse_duration_ms` and `lc_string_has_control` read the `length` bytes of text they are given and no byte past them, so the text needs no NUL; none makes a system call, allocates or touches any state of the library, so a signal handler and the child of a raw clone can call them. | `test_parse`: every call of the suite is made on text that ends where a page with no access starts, and `test_the_guard_page_cannot_be_read`; `test_index`: `test_parse_h`, `test_string_h` |
+| The whole text is the number: decimal digits, with no `+`, space, newline or zero in front, and no sign for `lc_parse_uint64`; `"-0"` is refused, as zero has no sign. Text of any other form gives `LC_ERR_INVAL`, however many digits it has. | `test_parse`: `test_int64_refuses_leading_zeros`, `test_int64_refuses_empty_text`, `test_int64_refuses_plus`, `test_int64_refuses_minus_zero`, `test_int64_refuses_any_other_text`, `test_uint64_refuses_any_sign`, `test_integers_agree_with_the_model_on_short_texts` |
+| A number outside `[min, max]`, or past what the result holds, `INT64_MIN` to `INT64_MAX` or 0 to `UINT64_MAX`, gives `LC_ERR_RANGE`, however long; nothing wraps or is clamped. | `test_parse`: `test_int64_min_and_max_and_one_past_each`, `test_uint64_max_and_one_past`, `test_int64_range_of_one_value`, `test_integers_agree_with_the_model_about_the_limits` |
+| A duration is one number and one unit, `ms`, `s`, `m`, `h` or `d`, or none for seconds, with up to three digits after a point in any unit but `ms`, so it is a whole number of milliseconds. One past `INT64_MAX` ms in its unit, or a product past what 64 bits hold, gives `LC_ERR_RANGE`, never a wrapped value. | `test_parse`: `test_duration_units`, `test_duration_fractions`, `test_duration_overflows_in_its_unit`, `test_durations_agree_with_the_model_about_the_limits` |
+| `lc_string_has_control` finds every byte below 0x20, tab, newline and NUL among them, and 0x7f, and no other. | `test_parse`: `test_has_control_every_byte`, `test_has_control_tab_newline_and_nul` |
+
+`<lightc/parse.h>` gives the form each function takes, with the texts it refuses.
+
 ## Logging {#logging}
 
 | Default | Enforced by |
