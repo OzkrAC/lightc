@@ -818,6 +818,22 @@ build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/
 build smoke: run_tests \$builddir/async.example \$builddir/containers.example \$builddir/coroutine.example \$builddir/format.example \$builddir/heap.example \$builddir/io.example \$builddir/library.example \$builddir/log.example \$builddir/memory.example \$builddir/socket.example \$builddir/strings \$builddir/thread.example \$builddir/time.example \$builddir/lightio_test | \$builddir/test_plugin.so tests/run.sh
   description = Running examples
 
+# --- Stress programs ---
+
+# ninja stress runs them through tests/run.sh, as ninja test runs the
+# suites. Each is written as a suite is, with tests/test.h, but its tests
+# take longer than ninja test's 10 s each could hold on a loaded machine,
+# so it is in neither ninja test nor the tests target. stress_fork makes
+# 1000 children of lc_kernel_fork and 1000 of lc_kernel_clone while eight
+# threads allocate and log (see tests/stress_fork.c); CI runs it in every
+# x86_64 mode, in faultinject with the chaos points seeded too, natively on
+# aarch64 and under qemu-user.
+build \$builddir/stress_fork.o: cc_test tests/stress_fork.c
+build \$builddir/stress_fork: link \$builddir/stress_fork.o \$builddir/liblightc.a | \$ldscript
+
+build stress: run_tests \$builddir/stress_fork | tests/run.sh
+  description = Running stress programs
+
 # --- Regress programs ---
 
 # One program per defect, named by its ledger id: see tests/regress/manifest.

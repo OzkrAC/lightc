@@ -100,6 +100,7 @@ A shell `configure` script selects a build mode and writes `build.ninja`; `ninja
 | `ninja test` | build and run the test suites |
 | `ninja regress` | run the regress programs of fixed defects, listed in `tests/regress/manifest` |
 | `ninja smoke` | run the examples that check their own results, and `lightio_test` |
+| `ninja stress` | run the fork stress test, `tests/stress_fork.c`: 2000 children made while eight threads allocate and log |
 | `ninja bench` | run the benchmarks |
 | `ninja api-check` | check that `api/` is the snapshot of the public API: symbols, declarations, struct layouts, and the index of every function with the system calls it makes (`api/index.md`, `api/syscalls.tsv`) |
 

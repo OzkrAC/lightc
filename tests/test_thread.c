@@ -982,6 +982,64 @@ static void test_fork_child_hook_starts_a_new_count(void) {
     TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
 }
 
+/*
+ * In the child of lc_kernel_fork, and of lc_kernel_clone without CLONE_VM,
+ * where only the forking thread lives, the count is 0, as src/process.c's
+ * child hook calls lc_thread_fork_child, and the child's own threads are
+ * counted from there.
+ */
+static int child_counts(void *arg) {
+    (void)arg;
+    if (lc_thread_live_count() != 0) return 1;
+    atomic_store(&live_seen, 0);
+    lc_thread t;
+    if (lc_is_err(lc_thread_create(&t, read_live_count, NULL))) return 2;
+    lc_thread_join(&t);
+    if (atomic_load(&live_seen) != 1) return 3;
+    return lc_thread_live_count() == 0 ? 0 : 4;
+}
+
+static _Atomic(int32_t) fork_thread_up;
+
+/* Say that the thread runs, then wait for the go: the parent forks only
+ * once the thread has started, as qemu-user 8.2 hangs a child forked while
+ * another thread is starting. */
+static int32_t up_then_wait_for_go(void *arg) {
+    atomic_store(&fork_thread_up, 1);
+    return wait_for_go(arg);
+}
+
+static void test_live_count_in_a_fork_child(void) {
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, up_then_wait_for_go, NULL));
+    TEST_ASSERT_EQ(lc_thread_live_count(), 1u);
+    while (atomic_load(&fork_thread_up) == 0) (void)lc_syscall0(SYS_sched_yield);
+
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(child_counts(NULL));
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status, 0);
+
+    size_t size = 64 * 1024;
+    uint8_t *stack = lc_kernel_map_memory(NULL, size, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(stack != MAP_FAILED);
+    pid = lc_kernel_clone(SIGCHLD, stack + size, child_counts, NULL);
+    TEST_REQUIRE(pid > 0);
+    status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status, 0);
+    (void)lc_kernel_unmap_memory(stack, size);
+
+    TEST_ASSERT_EQ(lc_thread_live_count(), 1u);
+    atomic_store(&old_go, 1);
+    (void)lc_kernel_futex_wake((int32_t *)&old_go, 1);
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -1029,6 +1087,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_live_count_after_a_failed_create);
     TEST_RUN(test_exit_path_blocks_signals_before_the_count_drops);
     TEST_RUN(test_fork_child_hook_starts_a_new_count);
+    TEST_RUN(test_live_count_in_a_fork_child);
 
     return test_main();
 }

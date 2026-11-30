@@ -48,6 +48,7 @@ T lc_async_submit_write
 T lc_async_wait
 T lc_async_wait_ex
 T lc_atexit
+T lc_atfork
 T lc_auxv_get
 T lc_barrier_init
 T lc_barrier_wait

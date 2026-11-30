@@ -103,6 +103,8 @@ lightc/library.h: [[nodiscard]] lc_result_ptr lc_library_find_symbol(lc_library 
 lightc/library.h: [[nodiscard]] lc_result_ptr lc_library_open(const char *path);
 lightc/lifecycle.h: [[nodiscard]] lc_result lc_atexit(lc_atexit_func func);
 lightc/lifecycle.h: typedef void (*lc_atexit_func)(void);
+lightc/lifecycle.h: [[nodiscard]] lc_result lc_atfork(lc_atfork_func prepare, lc_atfork_func parent, lc_atfork_func child);
+lightc/lifecycle.h: typedef void (*lc_atfork_func)(void);
 lightc/lifecycle.h: void lc_exit(int code) __attribute__((noreturn));
 lightc/lifecycle.h: void lc_lifecycle_enable_shutdown_signals(void);
 lightc/log.h: typedef enum { LC_LOG_DEBUG = 0, ... } lc_log_level;

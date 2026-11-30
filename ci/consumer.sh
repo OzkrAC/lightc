@@ -27,7 +27,8 @@
 #   - a program that forks and clones but never allocates must link no
 #     heap.o for lc_kernel_fork and lc_kernel_clone, which reach the heap's
 #     fork hooks through weak references: the installed process.o must name
-#     each hook and the heap's TLS sentinel as a weak reference (nm type w),
+#     each hook, the thread module's lc_thread_fork_child among them, and
+#     the heap's TLS sentinel as a weak reference (nm type w),
 #     and on aarch64, where _start needs no heap.o, the program's link map
 #     must have neither heap.o nor thread.o. It must run and exit 0.
 #
@@ -372,15 +373,16 @@ case "$($CC -dumpmachine)" in
 esac
 # process.o names the heap's fork hooks and its TLS sentinel as weak
 # references (nm type w), which pull in no heap.o; a strong one (U) would.
+# The same for the thread module's fork hook, which would pull in thread.o.
 nm_tool=${NM:-$($CC -print-prog-name=nm)}
 "$nm_tool" "$lib" > "$work/lib.nm" 2>/dev/null || fail "$nm_tool cannot read $lib"
-for hook in lc_heap_fork_prepare lc_heap_fork_parent lc_heap_fork_child lc_heap_tls_sentinel; do
+for hook in lc_heap_fork_prepare lc_heap_fork_parent lc_heap_fork_child lc_heap_tls_sentinel lc_thread_fork_child; do
     type=$(awk -v hook="$hook" '/^process\.o:$/ { on = 1; next }
                                 /^[^ ].*:$/ { on = 0 }
                                 on && $NF == hook { print $(NF - 1) }' "$work/lib.nm")
     [ "$type" = w ] || fail "process.o refers to $hook as '${type:-nothing}', not as a weak reference (w)"
 done
-echo "ok: process.o refers to the heap's fork hooks and TLS sentinel by weak references"
+echo "ok: process.o refers to the fork hooks of the heap and the thread module, and the heap's TLS sentinel, by weak references"
 "$work/forker" || fail "the program that forks and clones exited with status $?"
 echo "ok: the program that forks and clones runs"
 

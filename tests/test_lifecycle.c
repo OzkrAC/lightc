@@ -581,6 +581,597 @@ static void test_atexit_refuses_null(void) {
     TEST_ASSERT_EQ(lc_atexit(dummy_atexit_handler).error, LC_ERR_FULL);
 }
 
+/* ===== lc_atfork =====
+ *
+ * The hooks that lc_atfork registers run around the heap's in each fork of
+ * lc_kernel_fork and each clone of lc_kernel_clone without CLONE_VM. Each
+ * test registers in a process of its own, the one TEST_RUN forked, so each
+ * starts with an empty table. What a child or a hook does is reported in
+ * a MAP_SHARED page, which every process the test makes shares, and the
+ * hooks allocate, so that a hook run while the heap's locks are held
+ * would hang the test.
+ */
+
+#include <lightc/format.h>
+#include <lightc/heap.h>
+#include <lightc/log.h>
+#include "../src/kernel.h"   /* CLONE_VM, CLONE_VFORK, CLONE_SIGHAND */
+
+#define ATFORK_TRAIL 96
+
+typedef struct {
+    _Atomic(int32_t) prepares;           /* prepare hooks run, in any process */
+    _Atomic(int32_t) parents;
+    _Atomic(int32_t) children;
+    _Atomic(int32_t) slot_children[LC_MAX_ATFORK_HANDLERS];
+    int32_t          trail_length;       /* what the hooks of one process noted */
+    char             trail[ATFORK_TRAIL];
+    int32_t          child_trail_length; /* and those of the child */
+    char             child_trail[ATFORK_TRAIL];
+    int32_t          trail_at_return;    /* child_trail_length when the fork returned 0 */
+    int32_t          wrong_thread;       /* a hook ran on another thread than it should */
+    int32_t          failed_allocations;
+    int32_t          fn_saw_child_hook;  /* lc_kernel_clone's fn, after the hooks */
+    int32_t          hook_on_child_stack;
+    int32_t          vm_fn_ran;
+    int32_t          child_status;       /* what a child that checks found */
+} atfork_report;
+
+static volatile atfork_report *atfork_shared;
+static int32_t atfork_forker_tid;   /* the thread that forks, in the parent */
+
+static bool atfork_map_report(void) {
+    void *page = lc_kernel_map_memory(NULL, 4096, PROT_READ | PROT_WRITE,
+                                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return false;
+    _Static_assert(sizeof(atfork_report) <= 4096, "the report fits its page");
+    atfork_shared = page;
+    atfork_forker_tid = lc_kernel_get_thread_id();
+    return true;
+}
+
+/* A small and a large block, each written, then freed: a hook that ran
+ * while the heap's locks were held would wait for ever here. */
+static void atfork_allocate(void) {
+    lc_result_ptr small = lc_heap_allocate(100);
+    lc_result_ptr large = lc_heap_allocate(8192);
+    if (lc_ptr_is_ok(small)) ((volatile uint8_t *)small.value)[99] = 1;
+    if (lc_ptr_is_ok(large)) ((volatile uint8_t *)large.value)[8191] = 1;
+    if (!lc_ptr_is_ok(small) || !lc_ptr_is_ok(large)) atfork_shared->failed_allocations++;
+    lc_heap_free(small.value);
+    lc_heap_free(large.value);
+}
+
+static void atfork_note(bool in_child, char what, int n) {
+    volatile atfork_report *r = atfork_shared;
+    if (in_child) {
+        if (r->child_trail_length + 2 > ATFORK_TRAIL) return;
+        r->child_trail[r->child_trail_length] = what;
+        r->child_trail[r->child_trail_length + 1] = (char)('0' + n);
+        r->child_trail_length += 2;
+    } else {
+        if (r->trail_length + 2 > ATFORK_TRAIL) return;
+        r->trail[r->trail_length] = what;
+        r->trail[r->trail_length + 1] = (char)('0' + n);
+        r->trail_length += 2;
+    }
+}
+
+static bool atfork_trail_is(const volatile char *trail, int32_t length, const char *want) {
+    size_t n = lc_string_length(want);
+    if ((size_t)length != n) return false;
+    for (size_t i = 0; i < n; i++)
+        if (trail[i] != want[i]) return false;
+    return true;
+}
+
+static void atfork_print_trail(const char *what, const volatile char *trail, int32_t length) {
+    _test_print_text("  ");
+    _test_print_text(what);
+    _test_print_text(": ");
+    for (int32_t i = 0; i < length; i++) {
+        char c = trail[i];
+        lc_print_string(TEST_FD, &c, 1);
+    }
+    lc_print_newline(TEST_FD);
+}
+
+/* The prepare and parent hooks run on the forking thread; the child's on
+ * the child's one thread, whose id is the child's pid. */
+static void atfork_check_parent_thread(void) {
+    if (lc_kernel_get_thread_id() != atfork_forker_tid) atfork_shared->wrong_thread++;
+}
+
+static void atfork_check_child_thread(void) {
+    if (lc_kernel_get_thread_id() != lc_kernel_get_process_id()) atfork_shared->wrong_thread++;
+}
+
+/* Waits for child pid and returns its wait status. */
+static int32_t atfork_reap(lc_sysret pid) {
+    int32_t status = -1;
+    while (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == -LC_ERR_INTR) {}
+    return status;
+}
+
+/* --- The order of the hooks, and that each may allocate and log --- */
+
+static int32_t atfork_log_fd = -1;
+
+#define ATFORK_ORDER_HOOKS(n)                                           \
+    static void atfork_order_prepare_##n(void) {                        \
+        atfork_check_parent_thread();                                   \
+        atfork_allocate();                                              \
+        atfork_note(false, 'p', n);                                     \
+        if (n == 1) lc_log(LC_LOG_INFO, "prepare");                     \
+    }                                                                   \
+    static void atfork_order_parent_##n(void) {                         \
+        atfork_check_parent_thread();                                   \
+        atfork_allocate();                                              \
+        atfork_note(false, 'q', n);                                     \
+        if (n == 1) lc_log(LC_LOG_INFO, "parent");                      \
+    }                                                                   \
+    static void atfork_order_child_##n(void) {                          \
+        atfork_check_child_thread();                                    \
+        atfork_allocate();                                              \
+        atfork_note(true, 'c', n);                                      \
+        if (n == 1) lc_log(LC_LOG_INFO, "child");                       \
+    }
+ATFORK_ORDER_HOOKS(0)
+ATFORK_ORDER_HOOKS(1)
+ATFORK_ORDER_HOOKS(2)
+
+/* Whether the len bytes at text hold "tid:<tid>] <word>\n" exactly once. */
+static bool atfork_logged_once(const char *text, size_t len, int32_t tid, const char *word) {
+    char want[64];
+    lc_format f = lc_format_start(want, sizeof want);
+    lc_format_add_text(&f, "tid:");
+    lc_format_add_unsigned(&f, (uint64_t)(uint32_t)tid);
+    lc_format_add_text(&f, "] ");
+    lc_format_add_text(&f, word);
+    lc_format_add_char(&f, '\n');
+    lc_format_finish(&f);
+    size_t n = lc_format_length(&f);
+    int found = 0;
+    for (size_t i = 0; i + n <= len; i++)
+        if (lc_bytes_compare(text + i, want, n) == 0) found++;
+    return found == 1;
+}
+
+/* Prepare hooks run the last registered first, before the heap's; parent
+ * and child hooks in the order of registration, after the heap's, the
+ * child's before lc_kernel_fork returns 0 there. Each allocates, and logs
+ * into a pipe, which the test then reads: one line from each. */
+static void test_atfork_hooks_run_in_order(void) {
+    TEST_REQUIRE(atfork_map_report());
+    int32_t pipe_fds[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(pipe_fds, O_CLOEXEC | O_NONBLOCK), 0);
+    atfork_log_fd = pipe_fds[1];
+    lc_log_set_output(atfork_log_fd);
+    TEST_REQUIRE_OK(lc_atfork(atfork_order_prepare_0, atfork_order_parent_0, atfork_order_child_0));
+    TEST_REQUIRE_OK(lc_atfork(atfork_order_prepare_1, atfork_order_parent_1, atfork_order_child_1));
+    TEST_REQUIRE_OK(lc_atfork(atfork_order_prepare_2, atfork_order_parent_2, atfork_order_child_2));
+
+    lc_sysret pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        atfork_shared->trail_at_return = atfork_shared->child_trail_length;
+        lc_kernel_exit(0);
+    }
+    TEST_ASSERT_EQ(atfork_reap(pid), 0);
+
+    volatile atfork_report *r = atfork_shared;
+    if (!atfork_trail_is(r->trail, r->trail_length, "p2p1p0q0q1q2"))
+        atfork_print_trail("the parent's hooks ran", r->trail, r->trail_length);
+    if (!atfork_trail_is(r->child_trail, r->child_trail_length, "c0c1c2"))
+        atfork_print_trail("the child's hooks ran", r->child_trail, r->child_trail_length);
+    TEST_ASSERT(atfork_trail_is(r->trail, r->trail_length, "p2p1p0q0q1q2"));
+    TEST_ASSERT(atfork_trail_is(r->child_trail, r->child_trail_length, "c0c1c2"));
+    TEST_ASSERT_EQ(r->trail_at_return, 6);    /* every child hook, before the return */
+    TEST_ASSERT_EQ(r->wrong_thread, 0);
+    TEST_ASSERT_EQ(r->failed_allocations, 0);
+
+    char text[512];
+    lc_sysret got = lc_kernel_read_bytes(pipe_fds[0], text, sizeof text);
+    TEST_REQUIRE(got > 0);
+    int lines = 0;
+    for (lc_sysret i = 0; i < got; i++) lines += text[i] == '\n';
+    TEST_ASSERT_EQ(lines, 3);
+    TEST_ASSERT(atfork_logged_once(text, (size_t)got, atfork_forker_tid, "prepare"));
+    TEST_ASSERT(atfork_logged_once(text, (size_t)got, atfork_forker_tid, "parent"));
+    TEST_ASSERT(atfork_logged_once(text, (size_t)got, (int32_t)pid, "child"));
+}
+
+/* --- Counting hooks --- */
+
+static void atfork_count_prepare(void) {
+    atfork_allocate();
+    atomic_fetch_add(&atfork_shared->prepares, 1);
+}
+
+static void atfork_count_parent(void) {
+    atfork_allocate();
+    atomic_fetch_add(&atfork_shared->parents, 1);
+}
+
+static void atfork_count_child(void) {
+    atfork_allocate();
+    atomic_fetch_add(&atfork_shared->children, 1);
+}
+
+/* --- lc_kernel_clone --- */
+
+#define ATFORK_STACK (64 * 1024)
+static uint8_t atfork_clone_stack[ATFORK_STACK];   /* each child has its own copy */
+static uint8_t atfork_vm_stack[ATFORK_STACK];
+static int32_t atfork_child_hook_ran;              /* in the child's copy */
+
+static void atfork_clone_child_hook(void) {
+    uint8_t here = 0;
+    uintptr_t at = (uintptr_t)&here;
+    if (at >= (uintptr_t)atfork_clone_stack && at < (uintptr_t)atfork_clone_stack + ATFORK_STACK)
+        atfork_shared->hook_on_child_stack = 1;
+    atfork_child_hook_ran = 1;
+    atfork_count_child();
+}
+
+static int atfork_clone_fn(void *arg) {
+    (void)arg;
+    atfork_shared->fn_saw_child_hook = atfork_child_hook_ran;
+    return 0;
+}
+
+static int atfork_vm_fn(void *arg) {
+    (void)arg;
+    atfork_shared->vm_fn_ran = 1;
+    return 0;
+}
+
+/* lc_kernel_clone without CLONE_VM runs the hooks, the child's on the
+ * child's stack before fn; with CLONE_VM it runs none. */
+static void test_atfork_hooks_run_around_clone(void) {
+    TEST_REQUIRE(atfork_map_report());
+    TEST_REQUIRE_OK(lc_atfork(atfork_count_prepare, atfork_count_parent, atfork_clone_child_hook));
+
+    lc_sysret pid = lc_kernel_clone(SIGCHLD, atfork_clone_stack + ATFORK_STACK, atfork_clone_fn, NULL);
+    TEST_REQUIRE(pid > 0);
+    TEST_ASSERT_EQ(atfork_reap(pid), 0);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->prepares), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->parents), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->children), 1);
+    TEST_ASSERT_EQ(atfork_shared->fn_saw_child_hook, 1);
+    TEST_ASSERT_EQ(atfork_shared->hook_on_child_stack, 1);
+    TEST_ASSERT_EQ(atfork_shared->failed_allocations, 0);
+
+    /* A vfork that shares the memory: no hook. Under qemu-user, which
+     * makes it a fork, lc_kernel_clone still sees CLONE_VM. */
+    pid = lc_kernel_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, atfork_vm_stack + ATFORK_STACK,
+                          atfork_vm_fn, NULL);
+    TEST_REQUIRE(pid > 0);
+    TEST_ASSERT_EQ(atfork_reap(pid), 0);
+    TEST_ASSERT_EQ(atfork_shared->vm_fn_ran, 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->prepares), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->parents), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->children), 1);
+}
+
+/* A clone that the kernel refuses runs the prepare and the parent hooks,
+ * and no child's: CLONE_SIGHAND without CLONE_VM is EINVAL. */
+static void test_atfork_failed_clone_runs_prepare_and_parent(void) {
+    TEST_REQUIRE(atfork_map_report());
+    TEST_REQUIRE_OK(lc_atfork(atfork_count_prepare, atfork_count_parent, atfork_count_child));
+    lc_sysret pid = lc_kernel_clone(CLONE_SIGHAND | SIGCHLD, atfork_clone_stack + ATFORK_STACK,
+                                    atfork_clone_fn, NULL);
+    if (pid > 0) (void)atfork_reap(pid);
+    TEST_ASSERT_EQ(pid, -LC_ERR_INVAL);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->prepares), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->parents), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->children), 0);
+}
+
+/* --- The slots --- */
+
+/* 16 registrations fit, and each runs; the 17th gives LC_ERR_FULL, also in
+ * a child, which keeps its parent's. */
+static void test_atfork_sixteen_slots(void) {
+    TEST_REQUIRE(atfork_map_report());
+    TEST_ASSERT_EQ(LC_MAX_ATFORK_HANDLERS, 16);
+    for (int i = 0; i < LC_MAX_ATFORK_HANDLERS; i++)
+        TEST_REQUIRE_OK(lc_atfork(atfork_count_prepare, atfork_count_parent, atfork_count_child));
+    lc_result full = lc_atfork(atfork_count_prepare, atfork_count_parent, atfork_count_child);
+    TEST_ASSERT_EQ(full.error, LC_ERR_FULL);
+
+    lc_sysret pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        lc_result again = lc_atfork(atfork_count_prepare, NULL, NULL);
+        atfork_shared->child_status = again.error;
+        lc_kernel_exit(0);
+    }
+    TEST_ASSERT_EQ(atfork_reap(pid), 0);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->prepares), 16);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->parents), 16);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->children), 16);
+    TEST_ASSERT_EQ(atfork_shared->child_status, LC_ERR_FULL);
+}
+
+/* Any hook may be NULL, but not all three, which take no slot. */
+static void test_atfork_null_hooks(void) {
+    TEST_REQUIRE(atfork_map_report());
+    lc_result none = lc_atfork(NULL, NULL, NULL);
+    TEST_ASSERT_EQ(none.error, LC_ERR_INVAL);
+    TEST_REQUIRE_OK(lc_atfork(atfork_count_prepare, NULL, NULL));
+    TEST_REQUIRE_OK(lc_atfork(NULL, atfork_count_parent, NULL));
+    TEST_REQUIRE_OK(lc_atfork(NULL, NULL, atfork_count_child));
+
+    lc_sysret pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) lc_kernel_exit(0);
+    TEST_ASSERT_EQ(atfork_reap(pid), 0);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->prepares), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->parents), 1);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->children), 1);
+
+    /* The refused one took none of the 16. */
+    for (int i = 3; i < LC_MAX_ATFORK_HANDLERS; i++)
+        TEST_REQUIRE_OK(lc_atfork(NULL, NULL, atfork_count_child));
+    TEST_ASSERT_EQ(lc_atfork(NULL, NULL, atfork_count_child).error, LC_ERR_FULL);
+}
+
+/* The child hook runs once in each child, of each fork. */
+#define ATFORK_CHILDREN 50
+
+static void test_atfork_child_hook_runs_once_per_child(void) {
+    TEST_REQUIRE(atfork_map_report());
+    TEST_REQUIRE_OK(lc_atfork(atfork_count_prepare, atfork_count_parent, atfork_count_child));
+    int wrong = 0;
+    for (int i = 0; i < ATFORK_CHILDREN; i++) {
+        atomic_store(&atfork_shared->children, 0);
+        lc_sysret pid = lc_kernel_fork();
+        TEST_REQUIRE(pid >= 0);
+        if (pid == 0) lc_kernel_exit(atomic_load(&atfork_shared->children) == 1 ? 0 : 1);
+        if (atfork_reap(pid) != 0 || atomic_load(&atfork_shared->children) != 1) wrong++;
+    }
+    TEST_ASSERT_EQ(wrong, 0);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->prepares), ATFORK_CHILDREN);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->parents), ATFORK_CHILDREN);
+}
+
+/* A child keeps its parent's registrations, and its own are its own: a
+ * grandchild runs the child hooks of both, and the parent's next fork
+ * only its own. */
+static void atfork_slot_child_0(void) { atomic_fetch_add(&atfork_shared->slot_children[0], 1); }
+static void atfork_slot_child_1(void) { atomic_fetch_add(&atfork_shared->slot_children[1], 1); }
+
+static void test_atfork_child_keeps_registrations(void) {
+    TEST_REQUIRE(atfork_map_report());
+    TEST_REQUIRE_OK(lc_atfork(NULL, NULL, atfork_slot_child_0));
+    lc_sysret pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        int32_t status = 1;
+        if (lc_atfork(NULL, NULL, atfork_slot_child_1).error == 0) {
+            lc_sysret grandchild = lc_kernel_fork();
+            if (grandchild == 0) lc_kernel_exit(0);
+            if (grandchild > 0) status = atfork_reap(grandchild);
+        }
+        lc_kernel_exit(status == 0 ? 0 : 1);
+    }
+    TEST_ASSERT_EQ(atfork_reap(pid), 0);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->slot_children[0]), 2);   /* child, grandchild */
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->slot_children[1]), 1);   /* grandchild */
+
+    pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) lc_kernel_exit(0);
+    TEST_ASSERT_EQ(atfork_reap(pid), 0);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->slot_children[0]), 3);
+    TEST_ASSERT_EQ(atomic_load(&atfork_shared->slot_children[1]), 1);
+}
+
+/* A hook that a prepare hook registers takes no part in that fork, so its
+ * parent and child hooks do not run without its prepare hook: it runs
+ * from the next fork. */
+static int32_t atfork_late_prepares;
+static int32_t atfork_late_parents;
+
+static void atfork_late_prepare(void) { atfork_late_prepares++; }
+static void atfork_late_parent(void) { atfork_late_parents++; }
+static void atfork_late_child(void) { atomic_fetch_add(&atfork_shared->slot_children[1], 1); }
+
+static void atfork_registering_prepare(void) {
+    if (atomic_fetch_add(&atfork_shared->prepares, 1) == 0 &&
+        lc_atfork(atfork_late_prepare, atfork_late_parent, atfork_late_child).error != 0)
+        atfork_shared->child_status = -1;
+}
+
+static void test_atfork_hook_registered_in_a_fork_runs_from_the_next(void) {
+    TEST_REQUIRE(atfork_map_report());
+    TEST_REQUIRE_OK(lc_atfork(atfork_registering_prepare, NULL, atfork_slot_child_0));
+    for (int fork = 1; fork <= 2; fork++) {
+        lc_sysret pid = lc_kernel_fork();
+        TEST_REQUIRE(pid >= 0);
+        if (pid == 0) lc_kernel_exit(0);
+        TEST_ASSERT_EQ(atfork_reap(pid), 0);
+        TEST_ASSERT_EQ(atomic_load(&atfork_shared->slot_children[0]), fork);
+        TEST_ASSERT_EQ(atfork_late_prepares, fork - 1);
+        TEST_ASSERT_EQ(atfork_late_parents, fork - 1);
+        TEST_ASSERT_EQ(atomic_load(&atfork_shared->slot_children[1]), fork - 1);
+    }
+    TEST_ASSERT_EQ(atfork_shared->child_status, 0);
+}
+
+/* --- Registration beside other threads and forks ---
+ *
+ * In each round a worker process starts RACE_THREADS threads, which make
+ * RACE_ATTEMPTS registrations each, of hooks of their own, a little apart,
+ * while the worker's main thread goes round the fork's hooks over and
+ * over: mostly with a clone that the kernel refuses, CLONE_SIGHAND without
+ * CLONE_VM, which runs the prepare and parent hooks and makes no process,
+ * so that it looks at the slots many times while a registration goes on,
+ * and every RACE_FORK_EVERY-th time with a fork, which runs the child's
+ * too. Each time, every registration that had returned before it began
+ * runs its hooks, and any other runs all of them or none: one that read a
+ * slot before its hooks were stored, as when the count is published
+ * first, runs a parent or child hook without its prepare. Of the 32
+ * registrations, 16 take the slots and 16 get LC_ERR_FULL. The threads
+ * start before the forks do, as qemu-user 8.2 hangs a child forked while
+ * a thread starts one, at the child's own first thread start (see
+ * regress/HEAP-fork-locks). */
+#define RACE_THREADS    4
+#define RACE_ATTEMPTS   8
+#define RACE_IDS        (RACE_THREADS * RACE_ATTEMPTS)
+#define RACE_ROUNDS     50
+#define RACE_FORK_EVERY 32
+
+typedef struct {
+    _Atomic(int32_t) child_ran[RACE_IDS];
+    int32_t          forks;
+    int32_t          clones;        /* refused clones */
+    int32_t          overlapped;    /* of both, made while registrations went on */
+} atfork_race_report;
+
+static volatile atfork_race_report *atfork_race;
+static int32_t atfork_race_prepared[RACE_IDS];   /* the worker's; only its main thread forks */
+static int32_t atfork_race_parented[RACE_IDS];
+static _Atomic(int32_t) atfork_race_registered[RACE_IDS];
+static _Atomic(int32_t) atfork_race_ready;
+static _Atomic(int32_t) atfork_race_go;
+static _Atomic(int32_t) atfork_race_done;
+static _Atomic(int32_t) atfork_race_ok;
+static _Atomic(int32_t) atfork_race_full;
+static _Atomic(int32_t) atfork_race_other;
+
+#define RACE_EACH(X)                                                    \
+    X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11)       \
+    X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22)   \
+    X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31)
+#define RACE_HOOKS(n)                                                   \
+    static void atfork_race_prepare_##n(void) { atfork_race_prepared[n]++; } \
+    static void atfork_race_parent_##n(void) { atfork_race_parented[n]++; }  \
+    static void atfork_race_child_##n(void) { atomic_fetch_add(&atfork_race->child_ran[n], 1); }
+RACE_EACH(RACE_HOOKS)
+#define RACE_PREPARE(n) atfork_race_prepare_##n,
+#define RACE_PARENT(n) atfork_race_parent_##n,
+#define RACE_CHILD(n) atfork_race_child_##n,
+static const lc_atfork_func atfork_race_prepares[RACE_IDS] = { RACE_EACH(RACE_PREPARE) };
+static const lc_atfork_func atfork_race_parents[RACE_IDS] = { RACE_EACH(RACE_PARENT) };
+static const lc_atfork_func atfork_race_children[RACE_IDS] = { RACE_EACH(RACE_CHILD) };
+
+static int32_t atfork_race_thread(void *arg) {
+    int32_t first = (int32_t)(intptr_t)arg * RACE_ATTEMPTS;
+    atomic_fetch_add(&atfork_race_ready, 1);
+    while (atomic_load(&atfork_race_go) == 0) {}
+    for (int32_t id = first; id < first + RACE_ATTEMPTS; id++) {
+        lc_result r = lc_atfork(atfork_race_prepares[id], atfork_race_parents[id],
+                                atfork_race_children[id]);
+        if (r.error == 0) {
+            atomic_store_explicit(&atfork_race_registered[id], 1, memory_order_release);
+            atomic_fetch_add(&atfork_race_ok, 1);
+        } else if (r.error == LC_ERR_FULL) {
+            atomic_fetch_add(&atfork_race_full, 1);
+        } else {
+            atomic_fetch_add(&atfork_race_other, 1);
+        }
+        lc_time_sleep_microseconds(50);
+    }
+    atomic_fetch_add(&atfork_race_done, 1);
+    return 0;
+}
+
+static uint8_t atfork_race_stack[4096];   /* for the clones the kernel refuses */
+
+/* One go round the hooks, with a fork or a refused clone: false when a
+ * hook ran without the others of its registration, or a registration that
+ * had returned before it began ran no hook. */
+static bool atfork_race_once(bool fork) {
+    int32_t before[RACE_IDS];
+    for (int i = 0; i < RACE_IDS; i++) {
+        before[i] = atomic_load_explicit(&atfork_race_registered[i], memory_order_acquire);
+        atfork_race_prepared[i] = 0;
+        atfork_race_parented[i] = 0;
+        if (fork) atomic_store(&atfork_race->child_ran[i], 0);
+    }
+    if (fork) {
+        lc_sysret pid = lc_kernel_fork();
+        if (pid == 0) lc_kernel_exit(0);
+        if (pid < 0 || atfork_reap(pid) != 0) return false;
+        atfork_race->forks++;
+    } else {
+        lc_sysret pid = lc_kernel_clone(CLONE_SIGHAND | SIGCHLD, atfork_race_stack + sizeof atfork_race_stack,
+                                        atfork_clone_fn, NULL);
+        if (pid != -LC_ERR_INVAL) {
+            if (pid > 0) (void)atfork_reap(pid);
+            return false;
+        }
+        atfork_race->clones++;
+    }
+    bool whole = true;
+    for (int i = 0; i < RACE_IDS; i++) {
+        int32_t ran = atfork_race_prepared[i];
+        if (ran > 1 || atfork_race_parented[i] != ran) whole = false;
+        if (fork && atomic_load(&atfork_race->child_ran[i]) != ran) whole = false;
+        if (before[i] && ran != 1) whole = false;
+    }
+    return whole;
+}
+
+/* A worker: 0 when every fork and clone ran whole registrations, and the
+ * slots filled as they should. */
+static int atfork_race_worker(void) {
+    lc_thread threads[RACE_THREADS];
+    for (int t = 0; t < RACE_THREADS; t++)
+        if (lc_is_err(lc_thread_create(&threads[t], atfork_race_thread, (void *)(intptr_t)t)))
+            return 2;
+    while (atomic_load(&atfork_race_ready) < RACE_THREADS) lc_time_sleep_microseconds(50);
+    atomic_store(&atfork_race_go, 1);
+    bool whole = true;
+    for (int32_t n = 1; atomic_load(&atfork_race_done) < RACE_THREADS; n++) {
+        whole = atfork_race_once(n % RACE_FORK_EVERY == 0) && whole;
+        atfork_race->overlapped++;
+    }
+    for (int t = 0; t < RACE_THREADS; t++) lc_thread_join(&threads[t]);
+    whole = atfork_race_once(true) && whole;     /* every registration, after the threads */
+    int32_t ran = 0;
+    for (int i = 0; i < RACE_IDS; i++) ran += atfork_race_prepared[i];
+    if (!whole) return 3;
+    if (atomic_load(&atfork_race_ok) != LC_MAX_ATFORK_HANDLERS || ran != LC_MAX_ATFORK_HANDLERS) return 4;
+    if (atomic_load(&atfork_race_full) != RACE_IDS - LC_MAX_ATFORK_HANDLERS) return 5;
+    if (atomic_load(&atfork_race_other) != 0) return 6;
+    return 0;
+}
+
+static void test_atfork_registers_beside_threads_and_forks(void) {
+    void *page = lc_kernel_map_memory(NULL, 4096, PROT_READ | PROT_WRITE,
+                                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(page != MAP_FAILED);
+    atfork_race = page;
+    int failed = 0;
+    for (int round = 0; round < RACE_ROUNDS; round++) {
+        lc_sysret pid = lc_kernel_fork();
+        TEST_REQUIRE(pid >= 0);
+        if (pid == 0) lc_kernel_exit(atfork_race_worker());
+        int32_t status = atfork_reap(pid);
+        if (status != 0) {
+            _test_print_text("  round ");
+            lc_print_signed(TEST_FD, round);
+            _test_print_text(": worker's wait status ");
+            lc_print_signed(TEST_FD, status);
+            lc_print_newline(TEST_FD);
+            failed++;
+        }
+    }
+    _test_print_text("  ");
+    lc_print_signed(TEST_FD, atfork_race->forks);
+    _test_print_text(" forks and ");
+    lc_print_signed(TEST_FD, atfork_race->clones);
+    _test_print_text(" refused clones in ");
+    lc_print_signed(TEST_FD, RACE_ROUNDS);
+    _test_print_text(" rounds, ");
+    lc_print_signed(TEST_FD, atfork_race->overlapped);
+    _test_print_text(" of them while threads registered\n");
+    TEST_ASSERT_EQ(failed, 0);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -607,6 +1198,16 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_atexit_on_another_thread_during_exit_is_busy);
     TEST_RUN(test_exit_while_another_thread_registers);
     TEST_RUN(test_atexit_refuses_null);
+
+    TEST_RUN(test_atfork_hooks_run_in_order);
+    TEST_RUN(test_atfork_hooks_run_around_clone);
+    TEST_RUN(test_atfork_failed_clone_runs_prepare_and_parent);
+    TEST_RUN(test_atfork_sixteen_slots);
+    TEST_RUN(test_atfork_null_hooks);
+    TEST_RUN(test_atfork_child_hook_runs_once_per_child);
+    TEST_RUN(test_atfork_child_keeps_registrations);
+    TEST_RUN(test_atfork_hook_registered_in_a_fork_runs_from_the_next);
+    TEST_RUN(test_atfork_registers_beside_threads_and_forks);
 
     return test_main();
 }

@@ -151,6 +151,10 @@ static inline int32_t lc_kernel_get_process_id(void) {
  * other threads allocated stay valid in the child, which may free them.
  * See docs/heap.html#fork.
  *
+ * Around the heap's hooks it runs those that lc_atfork registers, in
+ * <lightc/lifecycle.h>: the prepare hooks before them, and the parent and
+ * child hooks after them, the child's before it returns 0 in the child.
+ *
  * It takes the heap's locks, so it is not async-signal-safe: a signal
  * handler that forks while its thread is in a heap call waits for ever.
  * lc_syscall5(SYS_clone, SIGCHLD, 0, 0, 0, 0) stays the raw fork, which
@@ -209,6 +213,10 @@ lc_sysret lc_kernel_fork(void);
  * lc_kernel_clone has no TLS argument: with CLONE_SETTLS in flags, the
  * child's TLS register is the heap's sentinel, or 0 in a program that
  * links no heap.o, as on aarch64 one that never allocates does.
+ *
+ * Without CLONE_VM, the hooks that lc_atfork registers run as for
+ * lc_kernel_fork, the child's on the child's stack before fn, which must
+ * have room for them too; with CLONE_VM none runs.
  */
 lc_sysret lc_kernel_clone(int64_t flags, void *stack_top,
                            int (*fn)(void *), void *arg);

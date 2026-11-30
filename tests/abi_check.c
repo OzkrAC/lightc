@@ -300,6 +300,7 @@
     X(LC_PAGE_SIZE) X(LC_DEFAULT_ALIGNMENT)                                 \
     /* <lightc/lifecycle.h> */                                              \
     X(LC_MAX_ATEXIT_HANDLERS)                                               \
+    X(LC_MAX_ATFORK_HANDLERS)                                               \
     /* <lightc/coroutine.h> */                                              \
     X(LC_COROUTINE_STACK_SIZE) X(LC_MAX_COROUTINES)                         \
     /* <lightc/thread.h> */                                                 \

@@ -43,6 +43,7 @@ ninja                      # the library and the examples
 ninja test                 # build and run the test suites
 ninja regress              # run the regress programs of fixed defects
 ninja smoke                # run the examples that check their own results
+ninja stress               # run the fork stress test, tests/stress_fork.c
 ninja api-check            # check that api/ matches the tree
 ninja math-sweep           # build/math-sweep: the math functions against the host's libm
 CC=aarch64-linux-gnu-gcc ./configure release && ninja all tests   # aarch64 cross build

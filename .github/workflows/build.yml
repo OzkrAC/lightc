@@ -130,6 +130,16 @@ jobs:
         run: |
           set -o pipefail
           ninja smoke 2>&1 | tee build/smoke.log
+      # tests/stress_fork.c: 1000 children of lc_kernel_fork, and 1000 of
+      # lc_kernel_clone, made while eight threads allocate and log. Each
+      # must exit within 200 ms and run the lc_atfork child hook once. Its
+      # tests take longer than the 10 s that a test of ninja test has, so
+      # ninja stress runs it. This also runs when a step above failed.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
       # Every ELF executable and shared object in build/, which by now holds
       # the default target, the suites and the regress programs: no RWX
       # header and a GNU_STACK RW header, and in an executable no PT_TLS
@@ -244,6 +254,18 @@ jobs:
         run: |
           set -o pipefail
           LC_CHAOS="$CHAOS_SEED" sh tests/run.sh build/regress/HEAP-fork-locks 2>&1 | tee build/fork-locks-chaos.log
+      # As in the x86_64 cells, then again with the chaos points seeded,
+      # which stretch each hold of a heap lock, as for HEAP-fork-locks.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
+      - name: Run the fork stress test with the chaos points seeded
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          LC_CHAOS="$CHAOS_SEED" ninja stress 2>&1 | tee build/stress-chaos.log
       - name: Run examples
         if: ${{ !cancelled() }}
         run: |
@@ -338,6 +360,17 @@ jobs:
           ninja regress 2>&1 | tee build/regress.log
           if grep -E '^[[:space:]]*SKIP:' build/regress.log; then
             echo "A gating regress program skipped a test."
+            exit 1
+          fi
+      # As in the x86_64 cells: the hangs that the fork stress test looks
+      # for are the native arm64 runner's to show. No test may skip here.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
+          if grep -E '^[[:space:]]*SKIP:' build/stress.log; then
+            echo "The fork stress test skipped a test."
             exit 1
           fi
       # As in the pkg-config consumer job, which runs on x86_64 with a
@@ -533,6 +566,20 @@ jobs:
           if ! diff -u build/regress-skips.expected build/regress-skips.actual > build/regress-skips.diff; then
             cat build/regress-skips.diff
             echo "The SKIP: counts of the regress programs differ from ci/qemu-skips.txt (-: the list, +: this run)."
+            exit 1
+          fi
+      # The fork stress test: its threads start before its first fork and
+      # no child starts a thread, so qemu-user 8.2's hang of a child forked
+      # while a thread starts one does not apply, and no test of it may
+      # skip here. Its output stays out of the logs whose SKIP: lines the
+      # steps above count.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
+          if grep -E '^[[:space:]]*SKIP:' build/stress.log; then
+            echo "The fork stress test skipped a test under qemu-user."
             exit 1
           fi
       # The examples that check their own results, and lightio_test.
@@ -824,6 +871,11 @@ jobs:
         run: |
           set -o pipefail
           ninja smoke 2>&1 | tee build/smoke.log
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
       - name: Check the program headers of every binary
         if: ${{ !cancelled() }}
         run: sh ci/elfcheck.sh build

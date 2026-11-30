@@ -1,27 +1,38 @@
 /*
- * lightc — processes: lc_kernel_fork and lc_kernel_clone
+ * lightc — processes: lc_kernel_fork, lc_kernel_clone and lc_atfork
  *
  * Both make a child with a copy of the caller's memory and one thread, the
  * one that made it, unless lc_kernel_clone is given CLONE_VM. Around such
- * a clone they run the fork hooks: before it the prepare hook, after it the
- * parent hook in the parent, whether the clone made a child or failed, and
- * the child hook in the child before anything else. Today these are the
- * heap's (src/heap.c), which take its locks, so that the child finds none
- * of them held by a thread it does not have, and give the child's thread a
- * heap state that no later thread of the child can share.
+ * a clone they run the fork hooks: before it the prepare hooks, after it
+ * the parent hooks in the parent, whether the clone made a child or
+ * failed, and the child hooks in the child before anything else. There are
+ * two kinds. The heap's (src/heap.c) take its locks, so that the child
+ * finds none of them held by a thread it does not have, and give the
+ * child's thread a heap state that no later thread of the child can share.
+ * The program's, which lc_atfork registers, run around the heap's, where
+ * the heap is whole and no lock of lightc's is held:
+ *
+ *   prepare   the program's, the last registered first; then the heap's
+ *   (clone)
+ *   parent    the heap's; then the program's, in the order of registration
+ *   child     the heap's; then the program's, in the order of registration
  *
  * process.c names the heap's hooks as weak references. A program that
  * never allocates links no heap.o for them, and then none runs: a fork or
- * clone then touches no state of the library. On x86_64 _start links
- * heap.o in every program, so there the hooks always run; on aarch64 a
- * program that allocates nothing, such as lightbox there, links neither
- * heap.o nor thread.o.
+ * clone then touches no state of the library but the program's hooks. On
+ * x86_64 _start links heap.o in every program, so there the heap's hooks
+ * always run; on aarch64 a program that allocates nothing, such as
+ * lightbox there, links neither heap.o nor thread.o. lc_atfork references
+ * nothing outside this file but inline system calls, so it links nothing
+ * more into a program that forks.
  *
  * lc_syscall5(SYS_clone, ...) stays the raw clone, which runs no hook: its
  * child may call only the clone-safe functions of api/index.md.
  */
 
+#include <lightc/lifecycle.h>
 #include <lightc/syscall.h>
+#include <stdatomic.h>
 #include "kernel.h"          /* CLONE_* */
 
 /* The heap's fork hooks and its TLS sentinel, in heap.c. */
@@ -29,6 +40,9 @@
 [[gnu::weak]] void lc_heap_fork_parent(void);
 [[gnu::weak]] void lc_heap_fork_child(void);
 [[gnu::weak]] void *lc_heap_tls_sentinel(void);
+
+/* The thread module's fork hook, in thread.c: src/thread_internal.h. */
+[[gnu::weak]] void lc_thread_fork_child(void);
 
 /*
  * The clone trampoline, in arch/<arch>/clone.S: makes clone(flags, the
@@ -40,26 +54,181 @@
 lc_sysret lc_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
                          void *tls, void (*child_hook)(void));
 
-static void fork_prepare(void) {
+/* --- The program's hooks: lc_atfork --- */
+
+/*
+ * The registrations are a table of slots that only grows: slot i holds
+ * the hooks of the i-th registration, any of which may be NULL. Two counts
+ * go with it:
+ *
+ *   atfork_taken      the slots reserved, 0 to LC_MAX_ATFORK_HANDLERS
+ *   atfork_published  the slots whose hooks are stored: always the first
+ *                     ones, and never more than are taken
+ *
+ * lc_atfork reserves the next slot with a compare-and-swap of
+ * atfork_taken, which it does not make at LC_MAX_ATFORK_HANDLERS, stores
+ * the hooks into it, and then publishes it: it waits until
+ * atfork_published is its slot, as the registrations before it publish
+ * theirs, and stores its slot + 1 there with release order. So every slot
+ * below atfork_published is whole, its stores made before the count that
+ * covers it, and a registration has published its slot when it returns: a
+ * fork that the same thread, or any thread that has seen the return,
+ * begins afterwards runs its hooks. Publishing the count before the store,
+ * or publishing the count of reservations, would let a fork read a slot
+ * not yet stored, as item 2.10 found lc_atexit did.
+ *
+ * The wait for an earlier registration is short, as each runs with every
+ * signal of its thread blocked from before its reservation to after its
+ * publication: no signal handler runs in between, and so none can wait, on
+ * the same thread, for a slot that its own thread has yet to publish. It
+ * lasts as long as the scheduler takes to run the thread that reserved the
+ * earlier slot, or longer if that thread is stopped there, by SIGSTOP or a
+ * debugger.
+ *
+ * A fork reads atfork_published once, with acquire order, before its
+ * prepare hooks, and runs the hooks of those slots only, in its prepare,
+ * its parent and its child: a slot published during the fork, as by a
+ * hook, takes no part in it, so no parent or child hook runs without the
+ * prepare hook of its registration having run before it. A slot is never
+ * changed once published, so its hooks are read with plain loads.
+ *
+ * In the child, a slot that another thread of the parent had reserved at
+ * the clone, but not yet published, would never be: that thread is not in
+ * the child. So the library's part of the child's hook takes such
+ * reservations back, setting atfork_taken to atfork_published, before the
+ * program's child hooks run, which may register in turn.
+ */
+
+typedef struct {
+    lc_atfork_func prepare;
+    lc_atfork_func parent;
+    lc_atfork_func child;
+} atfork_slot;
+
+static atfork_slot atfork_slots[LC_MAX_ATFORK_HANDLERS];
+static _Atomic(uint32_t) atfork_taken;
+static _Atomic(uint32_t) atfork_published;
+
+/* Wait a moment for another thread to publish its slot. */
+static void atfork_wait(uint32_t *rounds) {
+    if (*rounds < 64) {
+        (void)lc_syscall0(SYS_sched_yield);
+    } else {
+        /* A thread of higher priority yields to no lower one on its CPU:
+         * sleep, so that the publishing thread gets to run. */
+        lc_timespec moment = { .seconds = 0, .nanoseconds = 1000 * 1000 };
+        (void)lc_kernel_sleep(&moment);
+    }
+    (*rounds)++;
+}
+
+lc_result lc_atfork(lc_atfork_func prepare, lc_atfork_func parent, lc_atfork_func child) {
+    if (prepare == NULL && parent == NULL && child == NULL)
+        return lc_err(LC_ERR_INVAL);
+
+    uint64_t all = UINT64_MAX;
+    uint64_t old_mask = 0;
+    lc_sysret blocked = lc_kernel_set_signal_mask(LC_SIG_BLOCK, &all, &old_mask);
+    if (blocked < 0)
+        return lc_result_from_sysret(blocked);
+
+    lc_result result = lc_ok(0);
+    uint32_t slot = atomic_load_explicit(&atfork_taken, memory_order_relaxed);
+    for (;;) {
+        if (slot >= LC_MAX_ATFORK_HANDLERS) {
+            result = lc_err(LC_ERR_FULL);
+            break;
+        }
+        if (!atomic_compare_exchange_weak_explicit(&atfork_taken, &slot, slot + 1,
+                                                   memory_order_relaxed, memory_order_relaxed))
+            continue;
+        atfork_slots[slot] = (atfork_slot){ prepare, parent, child };
+        /* Acquire, so that the release below passes on the stores of the
+         * slots before this one too, not only this one's. */
+        uint32_t rounds = 0;
+        while (atomic_load_explicit(&atfork_published, memory_order_acquire) != slot)
+            atfork_wait(&rounds);
+        atomic_store_explicit(&atfork_published, slot + 1, memory_order_release);
+        break;
+    }
+    (void)lc_kernel_set_signal_mask(LC_SIG_SETMASK, &old_mask, NULL);
+    return result;
+}
+
+/* --- The hooks around a clone --- */
+
+/* Before the clone: the program's prepare hooks, the last registered
+ * first, then the heap's, which takes its locks. Returns how many slots
+ * this fork runs, which its parent and child hooks take. */
+static uint32_t fork_prepare(void) {
+    uint32_t hooks = atomic_load_explicit(&atfork_published, memory_order_acquire);
+    for (uint32_t i = hooks; i-- > 0;)
+        if (atfork_slots[i].prepare != NULL) atfork_slots[i].prepare();
     if (lc_heap_fork_prepare) lc_heap_fork_prepare();
+    return hooks;
 }
 
-static void fork_parent(void) {
+/* In the parent after the clone, made or failed: the heap's, which
+ * releases its locks, then the program's, in the order of registration. */
+static void fork_parent(uint32_t hooks) {
     if (lc_heap_fork_parent) lc_heap_fork_parent();
+    for (uint32_t i = 0; i < hooks; i++)
+        if (atfork_slots[i].parent != NULL) atfork_slots[i].parent();
 }
 
-/* The child's hook: in the child of lc_kernel_fork once the clone has
- * returned, and in the child of lc_kernel_clone on its own stack, from
- * clone.S, before fn. */
+/* The library's part of the child's hook: in the child of lc_kernel_fork
+ * once the clone has returned, and in the child of lc_kernel_clone on its
+ * own stack, from clone.S, before fn. The heap's hook, then the thread
+ * module's, which sets the child's count of live threads to 0, and then
+ * the reservations of the threads that the child does not have are taken
+ * back, all before the program's child hooks, which so see the child as
+ * it is. The child is a process of one thread, so the order of the
+ * atomics does not matter. */
 static void fork_child(void) {
     if (lc_heap_fork_child) lc_heap_fork_child();
+    if (lc_thread_fork_child) lc_thread_fork_child();
+    uint32_t published = atomic_load_explicit(&atfork_published, memory_order_relaxed);
+    if (atomic_load_explicit(&atfork_taken, memory_order_relaxed) != published)
+        atomic_store_explicit(&atfork_taken, published, memory_order_relaxed);
+}
+
+/* Then the program's child hooks, in the order of registration. */
+static void fork_child_hooks(uint32_t hooks) {
+    for (uint32_t i = 0; i < hooks; i++)
+        if (atfork_slots[i].child != NULL) atfork_slots[i].child();
+}
+
+/*
+ * What the child of lc_kernel_clone calls instead of fn when the program
+ * has child hooks to run: clone.S calls fork_child first, then
+ * clone_entry, which runs them and then fn. lc_kernel_clone stores this at
+ * the top of the child's stack, above the stack_top it hands clone.S, so
+ * the child reads it from its own stack, not from the caller's frame. It
+ * takes 32 bytes, so that the stack below it stays 16-byte aligned.
+ */
+typedef struct {
+    int (*fn)(void *);
+    void *arg;
+    uint32_t hooks;
+} clone_start;
+
+#define CLONE_START_SIZE ((sizeof(clone_start) + 15) & ~(size_t)15)
+
+static int clone_entry(void *arg) {
+    const clone_start *start = arg;
+    fork_child_hooks(start->hooks);
+    return start->fn(start->arg);
 }
 
 lc_sysret lc_kernel_fork(void) {
-    fork_prepare();
+    uint32_t hooks = fork_prepare();
     lc_sysret pid = lc_syscall5(SYS_clone, SIGCHLD, 0, 0, 0, 0);
-    if (pid == 0) fork_child();
-    else fork_parent();
+    if (pid == 0) {
+        fork_child();
+        fork_child_hooks(hooks);
+    } else {
+        fork_parent(hooks);
+    }
     return pid;
 }
 
@@ -96,8 +265,20 @@ lc_sysret lc_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), voi
      * the child's locks are the caller's own. */
     if (flags & CLONE_VM) return lc_clone_start(flags, stack_top, fn, arg, tls, NULL);
 
-    fork_prepare();
-    lc_sysret pid = lc_clone_start(flags, stack_top, fn, arg, tls, fork_child);
-    fork_parent();
+    uint32_t hooks = fork_prepare();
+    lc_sysret pid;
+    if (hooks == 0) {
+        pid = lc_clone_start(flags, stack_top, fn, arg, tls, fork_child);
+    } else {
+        /* Stored in the caller's memory before the clone copies it, so the
+         * child finds it in its copy of its own stack. */
+        uintptr_t top = ((uintptr_t)stack_top & ~(uintptr_t)15) - CLONE_START_SIZE;
+        clone_start *start = (clone_start *)top;
+        start->fn = fn;
+        start->arg = arg;
+        start->hooks = hooks;
+        pid = lc_clone_start(flags, (void *)top, clone_entry, start, tls, fork_child);
+    }
+    fork_parent(hooks);
     return pid;
 }

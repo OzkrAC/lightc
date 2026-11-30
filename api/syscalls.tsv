@@ -56,6 +56,9 @@ lc_async_wait	io_uring_enter	x86_64 aarch64
 lc_async_wait_ex	io_uring_enter	x86_64 aarch64
 lc_atexit	gettid	x86_64 aarch64
 lc_atexit	rt_sigprocmask	x86_64 aarch64
+lc_atfork	nanosleep	x86_64 aarch64
+lc_atfork	rt_sigprocmask	x86_64 aarch64
+lc_atfork	sched_yield	x86_64 aarch64
 lc_barrier_wait	futex	x86_64 aarch64
 lc_call_once	futex	x86_64 aarch64
 lc_condvar_broadcast	futex	x86_64 aarch64
