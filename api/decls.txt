@@ -541,9 +541,12 @@ lightc/thread.h: [[nodiscard]] lc_result lc_thread_create(lc_thread *thread, lc_
 lightc/thread.h: [[nodiscard]] lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, void *arg, size_t stack_size);
 lightc/thread.h: typedef int32_t (*lc_thread_func)(void *arg);
 lightc/thread.h: void lc_thread_join(lc_thread *thread);
+lightc/thread.h: [[nodiscard]] lc_result lc_thread_join_result(lc_thread *thread);
+lightc/thread.h: typedef void (*lc_tls_destructor)(void *value);
 lightc/thread.h: void *lc_tls_get(lc_tls_key key);
 lightc/thread.h: typedef uint32_t lc_tls_key;
 lightc/thread.h: bool lc_tls_key_create(lc_tls_key *key);
+lightc/thread.h: [[nodiscard]] bool lc_tls_key_create_with_destructor(lc_tls_key *key, lc_tls_destructor destructor);
 lightc/thread.h: void lc_tls_set(lc_tls_key key, void *value);
 lightc/time.h: typedef struct { ... } lc_date_time;
 lightc/time.h: typedef struct { ... } lc_duration;

@@ -43,9 +43,9 @@ typedef struct { int32_t tid; /* … stack, liveness … */ } lc_thread;
 #define LC_DEFAULT_STACK_SIZE    (1024 * 1024)   /* 1 MiB */
 #define LC_THREAD_MIN_STACK_SIZE (16 * 1024)     /* the least the _with_stack form takes */
 ```
-A thread runs an `lc_thread_func` and is represented by an `lc_thread` the caller owns. After a successful create, `tid` is the kernel thread id. The function's `int32_t` return becomes the status the thread exits with, which nothing collects: a thread's exit status is not reported to anyone, and `lc_thread_join` returns nothing. To hand a result back, have the function store it through `arg`; the join makes that store visible to the joiner.
+A thread runs an `lc_thread_func` and is represented by an `lc_thread` the caller owns. After a successful create, `tid` is the kernel thread id. The function's `int32_t` return is the thread's result, which [`lc_thread_join_result`](#lc_thread_join_result) gives the joiner; the thread keeps it in a block at the top of its stack mapping, above the stack, until the join unmaps the mapping. A function may also hand results back through `arg`: the join makes those stores visible to the joiner.
 
-When the function returns, the thread gives its heap state back before it exits. A block it allocated, such as a result it hands back, stays valid, and any thread may free it: see [Thread exit](heap.html#thread-exit).
+When the function returns, the thread ends in this order: it keeps the result, runs the [TLS destructors](#lc_tls_key_create_with_destructor) of the keys it holds values for, blocks every signal, gives its heap state back, and exits. A block it allocated, such as a result it hands back, stays valid, and any thread may free it: see [Thread exit](heap.html#thread-exit). From the moment it blocks every signal, no handler runs on it, and a signal sent to the process, such as a `SIGTERM`, is left for a thread that does not block it. A thread that ends itself with a raw `SYS_exit` skips all of this: it has no result, runs no destructor and keeps its heap state, as [Thread exit](heap.html#thread-exit) says.
 :::
 
 :::member{#lc_thread_create}
@@ -69,7 +69,24 @@ Map a guard-paged stack, set up thread-local storage for the child, and `clone`.
 ```c
 void lc_thread_join(lc_thread *thread);
 ```
-Block until the thread exits, then unmap its stack. It returns nothing, as the thread's return value is not kept. A handle whose create failed is all zeros, and joins at once. **Idempotent**: a second join is a safe no-op, so it never double-unmaps a range a later `mmap` may have reused. There is no detached mode; join each thread you create, from the owning thread.
+Block until the thread exits, then unmap its stack. It returns nothing: [`lc_thread_join_result`](#lc_thread_join_result) is the join that gives the thread's result. A handle whose create failed is all zeros, and joins at once. **Idempotent**: a second join is a safe no-op, so it never double-unmaps a range a later `mmap` may have reused. There is no detached mode; join each thread you create, from the owning thread.
+:::
+
+:::member{#lc_thread_join_result}
+```c
+[[nodiscard]] lc_result lc_thread_join_result(lc_thread *thread);
+```
+Join the thread as `lc_thread_join` does, and return what its function returned. The thread keeps the value in the block at the top of its stack mapping, of either create: `lc_thread_create_with_stack` maps that block above the stack of the size it is given, which the block does not take from. The join reads it once the kernel has marked the thread exited, and before it unmaps the mapping, so only the first join of a thread gets it.
+
+**Returns** — `lc_result`: the function's value in `.value`. `LC_ERR_NODATA` for a thread that ended itself with a raw `SYS_exit`, which returned nothing; it is joined all the same. `LC_ERR_SRCH`, at once, for a handle that holds no thread: its create failed, or it was joined already.
+
+```c
+lc_thread t;
+if (lc_is_ok(lc_thread_create(&t, worker, &job))) {
+    lc_result r = lc_thread_join_result(&t);
+    if (lc_is_ok(r)) lc_print_signed(1, r.value);
+}
+```
 :::
 
 ## Spinlock {#spinlock}
@@ -149,6 +166,19 @@ void  lc_tls_set(lc_tls_key key, void *value);
 void *lc_tls_get(lc_tls_key key);           // NULL until set on this thread
 ```
 Generic thread-local slots, a `pthread_key`-style API with up to `LC_TLS_MAX_KEYS` keys, all of them the program's: the coroutine scheduler and lightio keep their per-thread state in slots of their own. Each thread sees its own value for a given key, and a new thread starts with every slot `NULL`, even when the kernel reuses the id of a thread that has exited; the keys themselves are process-wide. The slots live in the same per-thread structure the [heap](heap.html#tls) uses.
+:::
+
+:::member{#lc_tls_key_create_with_destructor}
+```c
+#define LC_TLS_DESTRUCTOR_ITERATIONS 4
+typedef void (*lc_tls_destructor)(void *value);
+[[nodiscard]] bool lc_tls_key_create_with_destructor(lc_tls_key *key, lc_tls_destructor destructor);
+```
+Make a key, from the same `LC_TLS_MAX_KEYS` as `lc_tls_key_create`, whose destructor runs at the end of each thread that holds a value for it, as `pthread_key_create`'s does. It returns `false` when every key is taken; a `NULL` destructor makes a key as `lc_tls_key_create` does.
+
+When the function of a thread of `lc_thread_create` returns, before the thread gives its heap state back, each key that has a destructor and a value other than `NULL` in that thread has its value set to `NULL`, and then its destructor called with the value. The keys go in the order they were created. A destructor may allocate, free, and get and set any key: a value it sets for a key with a destructor is destroyed in turn, later in the same pass or in another pass over the keys, for at most `LC_TLS_DESTRUCTOR_ITERATIONS` passes, as POSIX's `PTHREAD_DESTRUCTOR_ITERATIONS` allows. A value still set after the last pass is dropped.
+
+No destructor runs for a thread that `lc_thread_create` did not start: the main thread, whose return from `main` or call of `lc_exit` ends the process, as POSIX runs none at `exit`, or a child of `lc_kernel_clone`. None runs for a thread that ends itself with a raw `SYS_exit` either.
 :::
 
 {.source}

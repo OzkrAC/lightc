@@ -97,6 +97,7 @@ THR-min-stack-sigframe  pending
 RT-atexit-publish       gating
 RT-exit-cross-thread    gating
 RT-atexit-late          gating
+DOC-thread-result       gating
 
 # 2.16: the ordered loop teardown
 xm-destroy-inflight-unmap gating

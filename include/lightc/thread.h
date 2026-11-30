@@ -19,7 +19,8 @@
 #define LC_DEFAULT_STACK_SIZE (1024 * 1024) /* 1 MiB */
 #define LC_THREAD_MIN_STACK_SIZE (16 * 1024) /* the least lc_thread_create_with_stack takes */
 
-/* Thread function signature: takes one argument, returns exit code. */
+/* Thread function signature: takes one argument, and returns the thread's
+ * result, which lc_thread_join_result gives the joiner. */
 typedef int32_t (*lc_thread_func)(void *arg);
 
 typedef struct {
@@ -43,6 +44,18 @@ typedef struct {
 
 /* Wait for a thread to finish. Frees the thread's stack. */
 void lc_thread_join(lc_thread *thread);
+
+/*
+ * Wait for a thread to finish, free its stack as lc_thread_join does, and
+ * return what its function returned, in .value. The result is kept in a
+ * block at the top of the thread's stack mapping, of either create, which
+ * the join reads before it unmaps the mapping. A thread that ended itself
+ * with its own SYS_exit returned nothing: it is joined all the same, and
+ * the error is LC_ERR_NODATA. A handle that holds no thread, because its
+ * create failed or it was joined already, gives LC_ERR_SRCH at once, so
+ * only the first join of a thread gets its result.
+ */
+[[nodiscard]] lc_result lc_thread_join_result(lc_thread *thread);
 
 /*
  * Spinlock — simple test-and-set, no futex.
@@ -180,5 +193,30 @@ void lc_tls_set(lc_tls_key key, void *value);
 
 /* Get per-thread value for a key. Returns NULL if unset or key invalid. */
 void *lc_tls_get(lc_tls_key key);
+
+/*
+ * TLS destructors. When the function of a thread of lc_thread_create
+ * returns, before the thread gives its heap state back, each key that has
+ * a destructor and a value other than NULL in that thread has its value
+ * set to NULL and its destructor called with the value, key by key in the
+ * order the keys were created. A destructor may allocate, free and set any
+ * key. A value it sets for a key with a destructor is destroyed in turn,
+ * later in the same pass or in another pass over the keys, for at most
+ * LC_TLS_DESTRUCTOR_ITERATIONS passes, as POSIX allows; one still set after
+ * the last is dropped. No destructor runs for a thread that
+ * lc_thread_create did not start, such as the main thread, whose end ends
+ * the process, or a child of lc_kernel_clone, nor for one that ends itself
+ * with its own SYS_exit.
+ */
+#define LC_TLS_DESTRUCTOR_ITERATIONS 4
+
+/* What runs a key's value at a thread's exit; it is never called with NULL. */
+typedef void (*lc_tls_destructor)(void *value);
+
+/* Allocate a new TLS key whose destructor runs at a thread's exit, for each
+ * thread that holds a value for it. Returns true on success, false when
+ * every key is taken. A NULL destructor makes a key as lc_tls_key_create
+ * does. */
+[[nodiscard]] bool lc_tls_key_create_with_destructor(lc_tls_key *key, lc_tls_destructor destructor);
 
 #endif /* LIGHTC_THREAD_H */

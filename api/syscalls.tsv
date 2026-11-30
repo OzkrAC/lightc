@@ -410,22 +410,28 @@ lc_thread_create	arch_prctl	x86_64
 lc_thread_create	clone	x86_64 aarch64
 lc_thread_create	exit	x86_64 aarch64
 lc_thread_create	exit_group	x86_64 aarch64
+lc_thread_create	gettid	x86_64 aarch64
 lc_thread_create	madvise	x86_64 aarch64
 lc_thread_create	mmap	x86_64 aarch64
 lc_thread_create	mprotect	x86_64 aarch64
 lc_thread_create	munmap	x86_64 aarch64
+lc_thread_create	rt_sigprocmask	x86_64 aarch64
 lc_thread_create	write	x86_64 aarch64
 lc_thread_create_with_stack	arch_prctl	x86_64
 lc_thread_create_with_stack	clone	x86_64 aarch64
 lc_thread_create_with_stack	exit	x86_64 aarch64
 lc_thread_create_with_stack	exit_group	x86_64 aarch64
+lc_thread_create_with_stack	gettid	x86_64 aarch64
 lc_thread_create_with_stack	madvise	x86_64 aarch64
 lc_thread_create_with_stack	mmap	x86_64 aarch64
 lc_thread_create_with_stack	mprotect	x86_64 aarch64
 lc_thread_create_with_stack	munmap	x86_64 aarch64
+lc_thread_create_with_stack	rt_sigprocmask	x86_64 aarch64
 lc_thread_create_with_stack	write	x86_64 aarch64
 lc_thread_join	futex	x86_64 aarch64
 lc_thread_join	munmap	x86_64 aarch64
+lc_thread_join_result	futex	x86_64 aarch64
+lc_thread_join_result	munmap	x86_64 aarch64
 lc_time_elapsed_microseconds	clock_gettime	x86_64 aarch64
 lc_time_elapsed_milliseconds	clock_gettime	x86_64 aarch64
 lc_time_elapsed_nanoseconds	clock_gettime	x86_64 aarch64
@@ -531,6 +537,7 @@ lio_loop_run_threaded	mmap	x86_64 aarch64
 lio_loop_run_threaded	mprotect	x86_64 aarch64
 lio_loop_run_threaded	munmap	x86_64 aarch64
 lio_loop_run_threaded	read	x86_64 aarch64
+lio_loop_run_threaded	rt_sigprocmask	x86_64 aarch64
 lio_loop_run_threaded	shutdown	x86_64 aarch64
 lio_loop_run_threaded	write	x86_64 aarch64
 lio_loop_stop	write	x86_64 aarch64

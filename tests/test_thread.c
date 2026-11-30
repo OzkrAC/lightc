@@ -7,6 +7,11 @@
 #include <lightc/heap.h>
 #include <lightc/syscall.h>
 #include <lightc/time.h>
+#include <lightc/format.h>
+#include <lightc/lifecycle.h>
+#include <lightc/memory.h>
+#include <lightc/string.h>
+#include "../src/thread_internal.h"   /* lc_thread_live_count, lc_thread_fork_child */
 #include <stdatomic.h>
 
 /* ===== H1 regression: child allocates before main ever does ===== */
@@ -504,6 +509,479 @@ static void test_thread_adoption_races_remote_frees(void) {
     exit_race_run(true);
 }
 
+/* ===== Thread results, TLS destructors and the live count ===== */
+
+/*
+ * lc_thread_join_result gives what the thread's function returned, which
+ * the thread keeps in the start block at the top of its stack mapping
+ * before it exits; lc_tls_key_create_with_destructor's destructors run as
+ * the thread ends, before it gives its heap state back; and the live count
+ * of src/thread_internal.h, by which the library tells whether other
+ * threads run, holds each thread of lc_thread_create from before its clone
+ * until its exit path, with every signal blocked, has given its heap state
+ * back. Each test runs in a process of its own, forked from the suite's
+ * main thread, so it starts with a count of 0 and the keys it creates its
+ * own.
+ */
+
+static int32_t return_arg(void *arg) {
+    return (int32_t)(intptr_t)arg;
+}
+
+static void test_join_result_gives_the_return_value(void) {
+    static const int32_t values[] = { 42, 0, -7, INT32_MAX, INT32_MIN };
+    for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+        lc_thread t;
+        TEST_REQUIRE_OK(lc_thread_create(&t, return_arg, (void *)(intptr_t)values[i]));
+        lc_result r = lc_thread_join_result(&t);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(r.value, (int64_t)values[i]);
+    }
+
+    /* lc_thread_create_with_stack keeps it at the top of its own mapping,
+     * which the caller's stack size leaves room for: at the least size, at
+     * one that is no whole number of pages, and at one that is. */
+    const size_t sizes[] = { LC_THREAD_MIN_STACK_SIZE, 20001, 64 * 1024 };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        lc_thread t;
+        TEST_REQUIRE_OK(lc_thread_create_with_stack(&t, return_arg, (void *)(intptr_t)(100 + i),
+                                                    sizes[i]));
+        TEST_ASSERT(t.stack_size >= sizes[i] + lc_runtime_page_size());
+        lc_result r = lc_thread_join_result(&t);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(r.value, (int64_t)(100 + i));
+    }
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
+/* Only the first join of a thread gets its result; a handle whose create
+ * failed has none. Each join after the first returns at once. */
+static void test_join_result_of_a_handle_with_no_thread(void) {
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, return_arg, (void *)(intptr_t)42));
+    lc_result r = lc_thread_join_result(&t);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 42);
+    r = lc_thread_join_result(&t);
+    TEST_ASSERT_EQ(r.error, LC_ERR_SRCH);
+    lc_thread_join(&t);
+
+    TEST_REQUIRE_OK(lc_thread_create(&t, return_arg, (void *)(intptr_t)43));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(lc_thread_join_result(&t).error, LC_ERR_SRCH);
+
+    lc_thread failed;
+    TEST_REQUIRE_ERR(lc_thread_create_with_stack(&failed, return_arg, NULL, 0));
+    TEST_ASSERT_EQ(lc_thread_join_result(&failed).error, LC_ERR_SRCH);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
+/* Waits, as a join does, until the kernel has cleared t's alive. */
+static void wait_until_exited(lc_thread *t) {
+    while (atomic_load_explicit(&t->alive, memory_order_acquire) != 0)
+        (void)lc_kernel_futex_wait((int32_t *)&t->alive, t->tid);
+}
+
+static int32_t end_with_sys_exit(void *arg) {
+    (void)arg;
+    (void)lc_syscall1(SYS_exit, 5);
+    return 6;
+}
+
+/* A thread that ends itself with SYS_exit returns nothing and skips its
+ * exit path: it stays counted after it has exited, until a join takes it
+ * off, which then gives LC_ERR_NODATA. */
+static void test_join_result_of_a_thread_that_ended_itself(void) {
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, end_with_sys_exit, NULL));
+    wait_until_exited(&t);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 1u);
+    TEST_ASSERT_EQ(lc_thread_join_result(&t).error, LC_ERR_NODATA);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+
+    TEST_REQUIRE_OK(lc_thread_create(&t, end_with_sys_exit, NULL));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
+#define DTOR_THREADS 8
+
+static lc_tls_key dtor_key;
+static _Atomic(int32_t) dtor_calls;
+static _Atomic(int32_t) dtor_seen[DTOR_THREADS];
+static _Atomic(int32_t) dtor_slot_was_null;
+
+static void count_value(void *value) {
+    atomic_fetch_add(&dtor_calls, 1);
+    atomic_fetch_add((_Atomic(int32_t) *)value, 1);
+    if (lc_tls_get(dtor_key) == NULL) atomic_fetch_add(&dtor_slot_was_null, 1);
+}
+
+/* Thread i sets the key when i % 4 is 0 or 1, and sets it back to NULL
+ * when it is 1; when it is 2 it touches no key, and when it is 3 it sets a
+ * key without a destructor. */
+static lc_tls_key plain_key;
+
+static int32_t dtor_worker(void *arg) {
+    int32_t i = (int32_t)(intptr_t)arg;
+    if (i % 4 <= 1) lc_tls_set(dtor_key, (void *)&dtor_seen[i]);
+    if (i % 4 == 1) lc_tls_set(dtor_key, NULL);
+    if (i % 4 == 3) lc_tls_set(plain_key, (void *)&dtor_seen[i]);
+    return 0;
+}
+
+static void test_tls_destructor_runs_once_per_thread_that_set_its_key(void) {
+    TEST_REQUIRE(lc_tls_key_create(&plain_key));
+    TEST_REQUIRE(lc_tls_key_create_with_destructor(&dtor_key, count_value));
+    lc_thread threads[DTOR_THREADS];
+    for (int32_t i = 0; i < DTOR_THREADS; i++)
+        TEST_REQUIRE_OK(lc_thread_create(&threads[i], dtor_worker, (void *)(intptr_t)i));
+    for (int32_t i = 0; i < DTOR_THREADS; i++) lc_thread_join(&threads[i]);
+
+    TEST_ASSERT_EQ(atomic_load(&dtor_calls), DTOR_THREADS / 4);
+    for (int32_t i = 0; i < DTOR_THREADS; i++)
+        TEST_ASSERT_EQ(atomic_load(&dtor_seen[i]), i % 4 == 0 ? 1 : 0);
+    TEST_ASSERT_EQ(atomic_load(&dtor_slot_was_null), DTOR_THREADS / 4);
+
+    /* The main thread's value is its own, and no thread's exit touched it. */
+    lc_tls_set(dtor_key, (void *)&dtor_seen[1]);
+    TEST_ASSERT(lc_tls_get(dtor_key) == (void *)&dtor_seen[1]);
+    TEST_ASSERT_EQ(atomic_load(&dtor_seen[1]), 0);
+}
+
+/* The order of the calls, by key: 'a', 'b', 'c' and 'r', in the order the
+ * keys were created. */
+static lc_tls_key order_keys[4];
+static char order_log[32];
+static _Atomic(uint32_t) order_length;
+
+static void log_call(char which) {
+    uint32_t n = atomic_fetch_add(&order_length, 1);
+    if (n < sizeof order_log) order_log[n] = which;
+}
+
+static void destroy_a(void *value) { (void)value; log_call('a'); }
+static void destroy_b(void *value) { (void)value; log_call('b'); }
+/* c sets a again, which this pass has passed: a gets the next. */
+static void destroy_c(void *value) {
+    (void)value;
+    log_call('c');
+    lc_tls_set(order_keys[0], (void *)1);
+}
+/* r sets itself again each time, so it runs once per pass. */
+static void destroy_r(void *value) {
+    (void)value;
+    log_call('r');
+    lc_tls_set(order_keys[3], (void *)1);
+}
+
+static int32_t set_order_keys(void *arg) {
+    bool with_r = arg != NULL;
+    for (int k = with_r ? 3 : 2; k >= 0; k--) lc_tls_set(order_keys[k], (void *)1);
+    return 0;
+}
+
+static void test_tls_destructors_run_in_key_order_and_passes(void) {
+    TEST_REQUIRE(lc_tls_key_create_with_destructor(&order_keys[0], destroy_a));
+    TEST_REQUIRE(lc_tls_key_create_with_destructor(&order_keys[1], destroy_b));
+    TEST_REQUIRE(lc_tls_key_create_with_destructor(&order_keys[2], destroy_c));
+    TEST_REQUIRE(lc_tls_key_create_with_destructor(&order_keys[3], destroy_r));
+
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, set_order_keys, NULL));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(atomic_load(&order_length), 4u);
+    TEST_ASSERT_STR_EQ(order_log, 4, "abca", 4);
+
+    /* r sets itself again each time, so the passes stop only at
+     * LC_TLS_DESTRUCTOR_ITERATIONS, 4: a runs again in the second, after
+     * c set it in the first, and r in each. */
+    atomic_store(&order_length, 0);
+    TEST_REQUIRE_OK(lc_thread_create(&t, set_order_keys, (void *)1));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(LC_TLS_DESTRUCTOR_ITERATIONS, 4);
+    TEST_ASSERT_EQ(atomic_load(&order_length), 8u);
+    TEST_ASSERT_STR_EQ(order_log, 8, "abcrarrr", 8);
+}
+
+/* A destructor frees the block its thread allocated, and allocates and
+ * frees another: it runs while the thread still has its heap state. */
+static lc_tls_key alloc_key;
+static _Atomic(int32_t) alloc_freed;
+
+static void free_value(void *value) {
+    lc_result_ptr r = lc_heap_allocate(3000);
+    if (lc_ptr_is_ok(r)) {
+        lc_bytes_fill(r.value, 0x5a, 3000);
+        lc_heap_free(r.value);
+    }
+    uint32_t *block = value;
+    if (block[0] == 0xfeedu && lc_ptr_is_ok(r)) atomic_fetch_add(&alloc_freed, 1);
+    lc_heap_free(block);
+}
+
+static int32_t allocate_into_key(void *arg) {
+    (void)arg;
+    lc_result_ptr r = lc_heap_allocate(64);
+    if (lc_ptr_is_err(r)) return 1;
+    *(uint32_t *)r.value = 0xfeedu;
+    lc_tls_set(alloc_key, r.value);
+    return 0;
+}
+
+static void test_tls_destructor_may_allocate_and_free(void) {
+    TEST_REQUIRE(lc_tls_key_create_with_destructor(&alloc_key, free_value));
+    lc_heap_stats before;
+    lc_heap_get_stats(&before);
+    for (int i = 0; i < 20; i++) {
+        lc_thread t;
+        TEST_REQUIRE_OK(lc_thread_create(&t, allocate_into_key, NULL));
+        lc_result r = lc_thread_join_result(&t);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(r.value, 0);
+    }
+    TEST_ASSERT_EQ(atomic_load(&alloc_freed), 20);
+#if LC_STATS
+    lc_heap_stats after;
+    lc_heap_get_stats(&after);
+    TEST_ASSERT_EQ(after.active_allocations, before.active_allocations);
+#endif
+}
+
+/* No destructor runs for a thread that ends itself with SYS_exit, or for
+ * the main thread, whose lc_exit ends the process. */
+static lc_tls_key skip_key;
+static _Atomic(int32_t) skip_calls;
+
+static void count_skip(void *value) {
+    (void)value;
+    atomic_fetch_add(&skip_calls, 1);
+    lc_kernel_exit(3);   /* at the main thread's exit: not the status expected */
+}
+
+static int32_t set_then_sys_exit(void *arg) {
+    lc_tls_set(skip_key, arg);
+    (void)lc_syscall1(SYS_exit, 0);
+    return 0;
+}
+
+static void test_tls_destructor_skips_main_and_sys_exit(void) {
+    TEST_REQUIRE(lc_tls_key_create_with_destructor(&skip_key, count_skip));
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, set_then_sys_exit, (void *)1));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(atomic_load(&skip_calls), 0);
+
+    lc_tls_set(skip_key, (void *)1);
+    TEST_EXPECT_EXIT(0);
+    lc_exit(0);
+}
+
+/* The keys a destructor key takes are the keys lc_tls_key_create gives. */
+static void test_tls_key_create_with_destructor_runs_out_of_keys(void) {
+    lc_tls_key key;
+    int made = 0;
+    while (made <= LC_TLS_MAX_KEYS &&
+           lc_tls_key_create_with_destructor(&key, made % 2 ? count_value : NULL))
+        made++;
+    TEST_ASSERT_EQ(made, LC_TLS_MAX_KEYS);
+    TEST_ASSERT(!lc_tls_key_create(&key));
+}
+
+#define LIVE_PAIRS   100
+#define LIVE_THREADS 8
+
+static _Atomic(uint32_t) live_seen;
+static lc_barrier live_barrier;
+
+static int32_t read_live_count(void *arg) {
+    (void)arg;
+    atomic_store(&live_seen, lc_thread_live_count());
+    return 0;
+}
+
+static int32_t meet_at_barrier(void *arg) {
+    (void)arg;
+    lc_barrier_wait(&live_barrier);   /* all started */
+    lc_barrier_wait(&live_barrier);   /* the main thread has read the count */
+    return 0;
+}
+
+static void test_live_count_is_0_after_create_join_pairs(void) {
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+    uint32_t wrong = 0;
+    for (int i = 0; i < LIVE_PAIRS; i++) {
+        atomic_store(&live_seen, 0);
+        lc_thread t;
+        TEST_REQUIRE_OK(lc_thread_create(&t, read_live_count, NULL));
+        lc_thread_join(&t);
+        if (atomic_load(&live_seen) != 1) wrong++;
+    }
+    TEST_ASSERT_EQ(wrong, 0u);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+
+    lc_barrier_init(&live_barrier, LIVE_THREADS + 1);
+    lc_thread threads[LIVE_THREADS];
+    for (int i = 0; i < LIVE_THREADS; i++)
+        TEST_REQUIRE_OK(lc_thread_create(&threads[i], meet_at_barrier, NULL));
+    lc_barrier_wait(&live_barrier);
+    TEST_ASSERT_EQ(lc_thread_live_count(), (uint32_t)LIVE_THREADS);
+    lc_barrier_wait(&live_barrier);
+    for (int i = 0; i < LIVE_THREADS; i++) lc_thread_join(&threads[i]);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
+#define LIVE_RLIMIT_NPROC 6
+#define LIVE_NOBODY       65534
+
+/* A create whose clone fails takes its thread off the count again: with
+ * an RLIMIT_NPROC of 0, which binds a process that is not root, clone
+ * fails with EAGAIN. */
+static void test_live_count_after_a_failed_create(void) {
+    if (lc_kernel_getuid() == 0)
+        TEST_REQUIRE(lc_kernel_setgid(LIVE_NOBODY) == 0 && lc_kernel_setuid(LIVE_NOBODY) == 0);
+    uint64_t limit[2] = { 0, 0 };   /* struct rlimit: no new thread or process */
+    TEST_REQUIRE(lc_syscall4(SYS_prlimit64, 0, LIVE_RLIMIT_NPROC, (int64_t)limit, 0) == 0);
+    lc_thread t;
+    lc_result r = lc_thread_create(&t, return_arg, NULL);
+    TEST_ASSERT_EQ(r.error, LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
+/*
+ * The exit path blocks every signal before it gives the heap state back,
+ * and takes the thread off the count only after that: the heap's fork
+ * hook holds the heap's locks while a thread that allocated returns, so
+ * the thread waits in lc_heap_thread_exit for heap_global_lock. Meanwhile
+ * /proc shows the signals blocked in it, and the count still holds it.
+ *
+ * The signals checked are 1 to 31 but SIGKILL and SIGSTOP, which the kernel
+ * never blocks, and SIGABRT, SIGBUS and SIGSEGV: under qemu-user, /proc
+ * shows the mask of the emulator's host thread, which follows the guest's
+ * but keeps those three, and 32 to 34, for the emulator's own use.
+ */
+extern void lc_heap_fork_prepare(void);
+extern void lc_heap_fork_parent(void);
+
+#define SIGNAL_BIT(n)  (1ull << ((n) - 1))
+#define SIGNAL_KILL    9
+#define SIGNAL_STOP    19
+static const uint64_t exit_blocked =
+    0x7fffffffull & ~(SIGNAL_BIT(SIGNAL_KILL) | SIGNAL_BIT(SIGNAL_STOP) | SIGNAL_BIT(LC_SIGABRT) |
+                      SIGNAL_BIT(LC_SIGBUS) | SIGNAL_BIT(LC_SIGSEGV));
+
+static _Atomic(int32_t) exiting_ready;
+static _Atomic(int32_t) exiting_go;
+
+static int32_t allocate_then_return(void *arg) {
+    (void)arg;
+    lc_result_ptr r = lc_heap_allocate(100);
+    if (lc_ptr_is_ok(r)) lc_heap_free(r.value);
+    atomic_store(&exiting_ready, 1);
+    (void)lc_kernel_futex_wake((int32_t *)&exiting_ready, 1);
+    while (atomic_load(&exiting_go) == 0) (void)lc_kernel_futex_wait((int32_t *)&exiting_go, 0);
+    return 0;
+}
+
+/* The SigBlk mask of thread tid, from /proc/self/task/<tid>/status, or
+ * false. Reads into the stack, as the caller holds the heap's locks. */
+static bool read_blocked(int32_t tid, uint64_t *mask) {
+    char path[64];
+    lc_format f = lc_format_start(path, sizeof path);
+    lc_format_add_text(&f, "/proc/self/task/");
+    lc_format_add_signed(&f, tid);
+    lc_format_add_text(&f, "/status");
+    lc_format_finish(&f);
+    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return false;
+    char text[4096];
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, text, sizeof text - 1);
+    lc_kernel_close_file((int32_t)fd);
+    if (n <= 0) return false;
+    for (lc_sysret i = 0; i + 8 < n; i++) {
+        if ((i == 0 || text[i - 1] == '\n') && lc_bytes_compare(text + i, "SigBlk:\t", 8) == 0) {
+            uint64_t value = 0;
+            for (i += 8; i < n && text[i] != '\n'; i++) {
+                char c = text[i];
+                value = value * 16 + (uint64_t)(c >= 'a' ? c - 'a' + 10 : c - '0');
+            }
+            *mask = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_exit_path_blocks_signals_before_the_count_drops(void) {
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, allocate_then_return, NULL));
+    while (atomic_load(&exiting_ready) == 0)
+        (void)lc_kernel_futex_wait((int32_t *)&exiting_ready, 0);
+
+    lc_heap_fork_prepare();
+    atomic_store(&exiting_go, 1);
+    (void)lc_kernel_futex_wake((int32_t *)&exiting_go, 1);
+    uint64_t mask = 0;
+    bool read = false;
+    for (int64_t start = lc_time_start_timer(); lc_time_elapsed_milliseconds(start) < 5000;) {
+        read = read_blocked(t.tid, &mask);
+        if (read && (mask & exit_blocked) == exit_blocked) break;
+        lc_timespec ms = { 0, 1000000 };
+        (void)lc_kernel_sleep(&ms);
+    }
+    uint32_t live = lc_thread_live_count();
+    lc_heap_fork_parent();
+
+    TEST_ASSERT(read);
+    TEST_ASSERT_EQ(mask & exit_blocked, exit_blocked);
+    TEST_ASSERT_EQ(live, 1u);
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
+/*
+ * lc_thread_fork_child sets the count to 0 and starts a new generation, as
+ * in a fork's child, where only the forking thread lives. It is called here
+ * while threads of the old generation live, which the child would not have:
+ * neither the one that returns nor the one that ends itself with SYS_exit
+ * takes the count below 0, at its exit or at its join, and a thread of the
+ * new generation is counted as before.
+ */
+static _Atomic(int32_t) old_go;
+
+static int32_t wait_for_go(void *arg) {
+    while (atomic_load(&old_go) == 0) (void)lc_kernel_futex_wait((int32_t *)&old_go, 0);
+    if (arg != NULL) (void)lc_syscall1(SYS_exit, 0);
+    return 0;
+}
+
+static void test_fork_child_hook_starts_a_new_count(void) {
+    lc_thread returns, ends_itself;
+    TEST_REQUIRE_OK(lc_thread_create(&returns, wait_for_go, NULL));
+    TEST_REQUIRE_OK(lc_thread_create(&ends_itself, wait_for_go, (void *)1));
+    TEST_ASSERT_EQ(lc_thread_live_count(), 2u);
+
+    lc_thread_fork_child();
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+    atomic_store(&old_go, 1);
+    (void)lc_kernel_futex_wake((int32_t *)&old_go, 2);
+    wait_until_exited(&returns);
+    wait_until_exited(&ends_itself);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+    lc_thread_join(&returns);
+    TEST_ASSERT_EQ(lc_thread_join_result(&ends_itself).error, LC_ERR_NODATA);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+
+    atomic_store(&live_seen, 0);
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, read_live_count, NULL));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(atomic_load(&live_seen), 1u);
+    TEST_ASSERT_EQ(lc_thread_live_count(), 0u);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -537,6 +1015,20 @@ int main(int argc, char **argv, char **envp) {
     /* thread exit against remote frees and adoption */
     TEST_RUN(test_thread_exit_races_remote_frees);
     TEST_RUN(test_thread_adoption_races_remote_frees);
+
+    /* thread results, TLS destructors and the live count */
+    TEST_RUN(test_join_result_gives_the_return_value);
+    TEST_RUN(test_join_result_of_a_handle_with_no_thread);
+    TEST_RUN(test_join_result_of_a_thread_that_ended_itself);
+    TEST_RUN(test_tls_destructor_runs_once_per_thread_that_set_its_key);
+    TEST_RUN(test_tls_destructors_run_in_key_order_and_passes);
+    TEST_RUN(test_tls_destructor_may_allocate_and_free);
+    TEST_RUN(test_tls_destructor_skips_main_and_sys_exit);
+    TEST_RUN(test_tls_key_create_with_destructor_runs_out_of_keys);
+    TEST_RUN(test_live_count_is_0_after_create_join_pairs);
+    TEST_RUN(test_live_count_after_a_failed_create);
+    TEST_RUN(test_exit_path_blocks_signals_before_the_count_drops);
+    TEST_RUN(test_fork_child_hook_starts_a_new_count);
 
     return test_main();
 }

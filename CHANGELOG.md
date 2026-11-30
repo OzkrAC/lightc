@@ -23,6 +23,7 @@ Changes since 0.2.0-rc1.
 - `liblightc.a` now defines `lc_lifecycle_on_main_return`, which `_start` calls through a weak reference after `main` returns. No header declares it; a program must not define a symbol of that name.
 - `lio_tcp_serve` on a loop whose listener still accepts now fails with `LC_ERR_BUSY` and makes no socket, where it opened a second listener and leaked the first. To move a loop to another port, destroy it and make another; once an error of the listener's has stopped the accepting, the call still gives the loop a new listener, and closes the old one.
 - A child of fork can no longer use a ring, or a lightio loop, inherited from its parent: a call that reads the ring there dies of SIGSEGV (see Behaviour changes). `lc_async_ring_destroy` and `lio_loop_destroy` stay safe to call there.
+- `<lightc/thread.h>` now defines `LC_TLS_DESTRUCTOR_ITERATIONS` and the type `lc_tls_destructor`: remove any copies you defined yourself.
 
 ### Behaviour changes
 
@@ -57,6 +58,9 @@ Changes since 0.2.0-rc1.
 - `lio_loop_run_threaded` closes the connections its workers still hold, and unmaps their stacks, before it returns.
 - An accept that fails with `EBADF` or `ENOTSOCK` makes the loop drop its listener's fd number: `lio_loop_destroy` and `lio_tcp_serve` no longer close it, as it may be the program's file by then, and `lio_loop_run_threaded` on such a loop fails at once with that errno. `lio_tcp_serve` returns the errno of `setsockopt(SO_REUSEADDR)`, where it ignored it.
 - `lio_loop_destroy` now makes `io_uring_enter`, `shutdown`, `clock_gettime` and `getpid`. `lio_loop_run_threaded` makes `shutdown`, `clock_gettime` and `getpid`. `lc_async_ring_create`, `lc_async_ring_destroy`, `lio_loop_create` and `lio_loop_create_ex` make `getpid`.
+- **A thread blocks every signal on its way out.** When the function of a thread of `lc_thread_create` returns, the thread keeps the result and runs its TLS destructors. It then blocks every signal before it gives its heap state back and exits. So no handler runs on it after that, where one that allocated started a heap local that nothing gave back, and a signal sent to the process, such as a SIGTERM under SIG_DFL, is left for a thread that does not block it. The exit now makes `rt_sigprocmask`. When a TLS key has a destructor and the thread had no heap local, it also makes `gettid`, `mmap`, `munmap` and, on x86_64, `arch_prctl`. `api/syscalls.tsv` gives each function's calls.
+- `lc_thread_create_with_stack` maps the block that holds the thread's start and result above a stack of at least the size it is given, instead of taking 16 bytes of that stack. So a size that is a whole number of pages, `LC_DEFAULT_STACK_SIZE` among them, maps one more page, which the handle's `stack_size` counts.
+- `api/index.md` no longer calls `lc_thread_join` clone-safe: a join now takes a thread that ended itself with `SYS_exit` off the library's count of live threads.
 
 ### Fixed
 
@@ -76,6 +80,7 @@ Changes since 0.2.0-rc1.
 | lio-5 | low | `lio_loop_run` and `lio_loop_run_threaded` set their running flag as they started, which discarded a stop made before them, such as one from a SIGTERM during startup or one made right after the server's thread starts, and the run then served until a second stop. The stop is now kept: in 20 of 20 trials of one made right after the thread starts. |
 | RT-atexit-late | low | An `lc_atexit` made once `lc_exit` had begun, from a handler or from another thread, returned success, and the handler never ran: `lc_exit` ran only the slots it had counted as it began. A handler registered by a handler now runs next, and a registration from another thread is refused with `LC_ERR_BUSY`. |
 | LIO-shutdown-leak | low | `lio_loop_run_threaded` freed each worker's loop without closing its connections' sockets or unmapping their 64 KiB stacks, and `lio_loop_destroy` never closed its connections' sockets. With 8 connections open, each round left 8 fds and, threaded, 544 kB of VmSize, and no client saw its connection close. Both now release every slot that is not free: the process ends at the fds and VmSize it had. |
+| DOC-thread-result | low | The docs said that a thread function's return value is available to the joiner, but nothing gave it: the trampoline passed it to `SYS_exit`, whose status nothing collects for a thread, and `lc_thread_join` returns nothing. `lc_thread_join_result` now gives it, for both creates and every value from `INT32_MIN` to `INT32_MAX`. |
 
 ### Added
 
@@ -117,10 +122,13 @@ Changes since 0.2.0-rc1.
 - `docs/contracts.html`'s new Writing files section gives the defaults of the safe writes with their tests, and its File descriptors section names the fds `lc_file_write_all_flags` holds.
 - `MADV_DONTFORK` (10) in `<lightc/syscall.h>`, checked against the UAPI header in `tests/abi_check.c`.
 - `docs/contracts.html` has a Fork row for rings and an Async I/O bullet for the teardown, each with its tests.
+- `lc_thread_join_result(thread)` in `<lightc/thread.h>` joins a thread as `lc_thread_join` does and returns what its function returned in `.value`. The thread keeps the value in a block at the top of its stack mapping, which the join reads before it unmaps the mapping. A thread that ended itself with its own `SYS_exit` gives `LC_ERR_NODATA`, and is joined all the same. A handle with no thread, as after a failed create or a join, gives `LC_ERR_SRCH` at once.
+- `lc_tls_key_create_with_destructor(key, destructor)`, with `lc_tls_destructor` and `LC_TLS_DESTRUCTOR_ITERATIONS` (4), in `<lightc/thread.h>`, makes a key whose destructor runs when a thread of `lc_thread_create` returns from its function, before it gives its heap state back. It runs for each key the thread holds a value other than NULL for, in the order the keys were created, with the slot set to NULL first. A destructor may allocate, free and set keys, and a value it sets is destroyed in turn, for at most 4 passes, as POSIX allows. None runs for the main thread, a child of `lc_kernel_clone`, or a thread that ends itself with `SYS_exit`.
+- `docs/threads.html` documents both functions and the order in which a thread ends. The Exit section of `docs/contracts.html` gives that order with its tests.
 
 ### Build and CI
 
-- `ninja test` runs 565 tests in 35 suites.
+- `ninja test` runs 577 tests in 35 suites.
 - `tests/test.h` gains float assertions, for the math functions and for programs that test numeric kernels: `TEST_ASSERT_EXACT(a, b)` compares bit for bit, with any NaN equal to any NaN; `TEST_ASSERT_ULP(a, b, n)` compares by ulp distance, with +0 and -0 as one value and an infinity matching only itself; and `TEST_ASSERT_NEAR(a, b, abs, rel)` holds within max(abs, rel × max(|a|, |b|)). Their `_ARRAY` forms give how many elements failed, the first, and the worst over the whole array. Each takes two floats or two doubles, has a `TEST_REQUIRE_*` twin, and on failure prints both values as 9-digit decimals and in hex bits, with the distance or the error and the bound. `test_harness` checks each passing and failing, the ulp distance across zero and between subnormals, and the worst element of the array forms.
 - The new `test_math` checks each classification macro of `<lightc/math.h>`, and the function it calls for each type, on the special values of float and double, and checks the bits of each constant. `test_math_fast` is the same suite compiled with `-O3 -ffast-math`, without the tests that do arithmetic on a NaN, an infinity or a signed zero.
 - `test_io` checks the type and size that `lc_file_stat_at` gives for a FIFO, an AF_UNIX socket bound to a path, a `/proc` file, a sysfs attribute and a file of mode 0200, the `/proc` and sysfs ones against fstat, and that the reserved bytes of `lc_file_info` stay 0. `test_index` covers the three new functions.
@@ -187,6 +195,8 @@ Changes since 0.2.0-rc1.
 - The new gating regress programs `xm-destroy-inflight-unmap` and `LIO-shutdown-leak`. Under qemu-user their 3 and 2 tests skip, as `ci/qemu-skips.txt` pins, and the qemu job's `LIGHTC_TEST_ALLOW_SKIP` names both.
 - `test_async` checks that a forked child has no mapping of a ring, that its destroy unmaps nothing of its own, and that its use of the ring faults; in faultinject, that a ring whose madvise fails is not made. `ci/qemu-skips.txt` has `test_async 15`.
 - `test_lightio` checks that a port binds again at once after the loop, single and threaded, with SO_REUSEADDR set, and that a loop has one listener at a time and does not close a lost one. `ci/qemu-skips.txt` has `test_lightio 13`. Its receives retry on `EINTR`, which the kernel's teardown of a ring brings to the threads that used it.
+- `test_thread` checks the result for each create, every int32 edge and stack sizes on and off page boundaries; `LC_ERR_SRCH` after a join or a failed create, and `LC_ERR_NODATA` for a thread that made its own `SYS_exit`; destructors once per thread that set the key, in key order, over 4 passes, allocating and freeing, and none at the main thread's `lc_exit` or after `SYS_exit`; keys running out at 64; the live count after 100 create/join pairs, with 8 threads at once, and after a clone that `RLIMIT_NPROC` fails; signals blocked and the thread still counted while it waits in `lc_heap_thread_exit`; and the fork hook's new generation.
+- The new gating regress program `DOC-thread-result` checks that `lc_thread_join_result` returns 42 for a thread that returns 42, and each value of a set, for both creates.
 
 ## 0.2.0-rc1
 

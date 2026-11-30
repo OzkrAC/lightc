@@ -304,6 +304,7 @@
     X(LC_COROUTINE_STACK_SIZE) X(LC_MAX_COROUTINES)                         \
     /* <lightc/thread.h> */                                                 \
     X(LC_DEFAULT_STACK_SIZE) X(LC_THREAD_MIN_STACK_SIZE) X(LC_TLS_MAX_KEYS) \
+    X(LC_TLS_DESTRUCTOR_ITERATIONS)                                         \
     X(LC_SPINLOCK_INIT)                                                     \
     X(LC_MUTEX_INIT) X(LC_CONDVAR_INIT) X(LC_RWLOCK_INIT) X(LC_ONCE_INIT)   \
     /* <lightc/log.h> */                                                    \

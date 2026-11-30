@@ -268,7 +268,10 @@ T lc_syscall6
 T lc_tanhf
 T lc_thread_create
 T lc_thread_create_with_stack
+T lc_thread_fork_child
 T lc_thread_join
+T lc_thread_join_result
+T lc_thread_live_count
 T lc_thread_start
 T lc_time_elapsed_microseconds
 T lc_time_elapsed_milliseconds
@@ -292,6 +295,7 @@ T lc_timer_fd_read
 T lc_timer_fd_set
 T lc_tls_get
 T lc_tls_key_create
+T lc_tls_key_create_with_destructor
 T lc_tls_set
 T lc_writer_create
 T lc_writer_destroy
