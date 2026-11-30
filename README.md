@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (690 tests in 38 suites)
+ninja test           # build and run the test suites (718 tests in 39 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork stress test (tests/stress_fork.c)
@@ -79,6 +79,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `types.h` | `uint8_t`, `size_t` and the like, from the compiler's own freestanding `<stdint.h>` and `<stddef.h>` (not libc's); `lc_sysret`, `version.h` and `result.h` |
 | `version.h` | The version (`LC_VERSION_*`, `lc_version()`), the one place it is written, and the ABI tag that makes a program fail to link against a library of another minor version |
 | `string.h` | String ops (`length`, `find`, `compare`) and byte ops (`copy`, `fill`, `compare`) via `__builtin_*` |
+| `path.h` | Paths as text, with no system call: `lc_path_join`, which takes an absolute second part under the first, as `openat2`'s `RESOLVE_IN_ROOT` does, and refuses a `..` in it; `lc_path_normalize`, which folds `//` and `.` and refuses `..`; `lc_path_parent`; and `lc_path_is_under`, which compares whole components and refuses a `..` with an error rather than answer. They never cut a path that does not fit, and give `LC_ERR_NAMETOOLONG` with the length it needs. The text cannot see symlinks, which can lead out of any directory: `lc_openat_in` of `io.h` opens a path confined to one |
 | `memory.h` | Arena allocator (bump allocation, reset, inline fast path) and raw page allocation; the startup data anywhere in the program: `lc_runtime_argv`, `lc_runtime_envp`, `lc_env_get` and `lc_auxv_get` |
 | `heap.h` | General-purpose heap allocator with bucket allocator, large block cache, per-thread pages, optional statistics |
 | `format.h` | Type-safe format builder (no format strings, no varargs) |

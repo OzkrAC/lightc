@@ -197,6 +197,10 @@ T lc_netlink_read_header
 T lc_netlink_request
 T lc_on_crash
 T lc_on_shutdown
+T lc_path_is_under
+T lc_path_join
+T lc_path_normalize
+T lc_path_parent
 T lc_pidfd_open
 T lc_pidfd_send_signal
 T lc_poll

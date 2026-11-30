@@ -252,6 +252,30 @@ The kernel's real page size, captured from `AT_PAGESZ` at startup (`memory.h`). 
 {.source}
 Headers: `include/lightc/result.h`, `lifecycle.h`, `syscall.h`, `types.h`, `version.h`, `string.h`. Source: `src/lifecycle.c`, `src/memory.c`, `arch/<arch>/start.S`, `arch/<arch>/syscall.S`.
 
+## Paths {#paths}
+
+`path.h` works on paths as text. Its functions make no system call, keep no state and allocate nothing, so a signal handler and the child of a raw clone can call them. They read a path as components between slashes: a run of slashes is one, slashes at the end name nothing, and `.` adds nothing. `..` leads where the filesystem says, past any symlink before it, so each function refuses one it would have to see through, with `LC_ERR_INVAL`, as it does an empty path.
+
+| Function | Result |
+|---|---|
+| `lc_path_join(buf, size, a, b)` | `a`, one slash and `b`, with `b` read as a path inside `a`: an absolute `b` goes under `a`, as `openat2`'s `RESOLVE_IN_ROOT` takes it, and a `..` in `b` is refused, so the result never leaves `a` as text |
+| `lc_path_normalize(buf, size, path)` | the one spelling of `path`: `//a/./b/` is `/a/b`, `./` is `.`; a `..` anywhere is refused |
+| `lc_path_parent(buf, size, path)` | the directory that holds the last component: `/a/b/` gives `/a`, `a` gives `.`, `/` gives `/`; a last component of `.` or `..` is refused |
+| `lc_path_is_under(path, root)` | `LC_PATH_IS_ROOT`, `LC_PATH_BELOW_ROOT` or `LC_PATH_NOT_UNDER` in `value`, by whole components, so `/a/bc` is not under `/a/b`; a `..` in either is refused |
+
+The three that write take the buffer and its size, and never cut: a path that does not fit gives `LC_ERR_NAMETOOLONG`, with the length it needs in `value`, and the empty string in the buffer. Each may write in place over the path it reads: `a`, for a join.
+
+```c
+char host[4096];
+lc_result r = lc_path_join(host, sizeof host, rootfs, "/etc/resolv.conf");
+if (r.error) return r;   /* LC_ERR_NAMETOOLONG, or LC_ERR_INVAL for a ".." */
+```
+
+A symlink in the joined path can still lead out of `rootfs` when it is opened: the text cannot see it. `lc_openat_in` of `io.h` opens a path confined to a directory, and [Contracts](contracts.html#paths) gives the rules each function is held to.
+
+{.source}
+Header: `include/lightc/path.h`. Source: `src/path.c`.
+
 ## Math {#math}
 
 `<math.h>` is libc's, so lightc has `math.h`, which declares only `lc_` names. `<float.h>` is the compiler's, and still gives `FLT_MAX`, `FLT_EPSILON` and the rest. lightc has no libm, and nothing in `math.h` needs one.

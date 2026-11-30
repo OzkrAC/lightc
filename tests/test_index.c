@@ -46,6 +46,7 @@
 #include <lightc/syscall.h>
 #include <lightc/time.h>
 #include <lightc/userns.h>
+#include <lightc/path.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
@@ -857,6 +858,34 @@ static void case_lc_userns_set_maps(void) {
     (void)lc_userns_set_maps(0, one, 1, one, 1, 0);
 }
 
+/* lightc/path.h: lexical, so each case only calls its function, with any
+ * buffer on its own stack: the filter allows it no system call, and the
+ * index calls it clone-safe, so it runs with the program's data read-only
+ * and no thread pointer. */
+
+static void case_lc_path_join(void) {
+    char buf[32];
+    enter();
+    (void)lc_path_join(buf, sizeof buf, "/srv/root/", "/etc/passwd");
+}
+
+static void case_lc_path_normalize(void) {
+    char buf[32];
+    enter();
+    (void)lc_path_normalize(buf, sizeof buf, "//srv/./root//");
+}
+
+static void case_lc_path_parent(void) {
+    char buf[32];
+    enter();
+    (void)lc_path_parent(buf, sizeof buf, "/srv/root/etc/");
+}
+
+static void case_lc_path_is_under(void) {
+    enter();
+    (void)lc_path_is_under("/srv/root/etc", "/srv/root");
+}
+
 /* lightc/memory.h: the startup data is the child's copy of the suite's,
  * which _start initialized. Each case of an arena function makes its own
  * arena first. lc_runtime_init gets a stack of its own, which it keeps a
@@ -1003,6 +1032,9 @@ static const index_case cases[] = {
     CASE(lc_netlink_next_message), CASE(lc_netlink_read_header), CASE(lc_netlink_next_attr),
     CASE(lc_netlink_find_attr), CASE(lc_netlink_nested), CASE(lc_netlink_attr_u8), CASE(lc_netlink_attr_u16),
     CASE(lc_netlink_attr_u32), CASE(lc_netlink_attr_string), CASE(lc_netlink_request),
+
+    CASE(lc_path_join), CASE(lc_path_normalize), CASE(lc_path_parent), CASE(lc_path_is_under),
+
     CASE(lc_runtime_page_size), CASE(lc_runtime_init), CASE(lc_runtime_argc), CASE(lc_runtime_argv),
     CASE(lc_runtime_envp), CASE(lc_auxv_get), CASE(lc_env_get), CASE(lc_allocate_pages),
     CASE(lc_free_pages), CASE(lc_arena_create), CASE(lc_arena_destroy), CASE(lc_arena_allocate),
@@ -1022,6 +1054,7 @@ static const char *const covered[] = {
     "lightc/process.h",
     "lightc/userns.h",
     "lightc/netlink.h",
+    "lightc/path.h",
 };
 
 /* --- Running a case --- */
@@ -1192,6 +1225,7 @@ static void test_memory_h(void)   { check_header("lightc/memory.h"); }
 static void test_process_h(void)  { check_header("lightc/process.h"); }
 static void test_userns_h(void)   { check_header("lightc/userns.h"); }
 static void test_netlink_h(void)  { check_header("lightc/netlink.h"); }
+static void test_path_h(void)     { check_header("lightc/path.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1252,5 +1286,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_process_h);
     TEST_RUN(test_userns_h);
     TEST_RUN(test_netlink_h);
+    TEST_RUN(test_path_h);
     return test_main();
 }

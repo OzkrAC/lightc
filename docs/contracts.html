@@ -147,6 +147,18 @@ A writer's buffer is the program's memory: a fork copies it, so flush a writer b
 
 An answer is that of the moment of the call, and another process can change it right after. A program that goes on to use the file does so and checks what that returns, as an open with `O_CREAT | O_EXCL` fails when a file is there, rather than acting on an answer it got before. `<lightc/io.h>`'s File Helpers section gives the rest.
 
+## Paths {#paths}
+
+| Default | Enforced by |
+|---|---|
+| `lc_path_join`, `lc_path_normalize`, `lc_path_parent` and `lc_path_is_under` read only the text they are given: none makes a system call, allocates or touches any state of the library, so a signal handler and the child of a raw clone can call them. | `test_index`: `test_path_h` |
+| A path that does not fit its buffer is never cut: the call gives `LC_ERR_NAMETOOLONG`, with the length the path needs in `value`, and leaves the empty string, which no function of `path.h` takes and the kernel finds no file at. No call writes past the size it is given, and a size of 0 writes nothing. | `test_path`: `test_join_fits_exactly_or_misses_by_one`, the table of each function's test, which tries every size up to the result's, and `test_generated_paths_agree` |
+| `lc_path_join` takes an absolute second part under the first, as `openat2`'s `RESOLVE_IN_ROOT` does, never in its place, and refuses a `..` in it, so the result is the first part or below it. | `test_path`: `test_join_takes_an_absolute_second_part_under_the_first`, `test_join_refuses_dot_dot_in_the_second_part`, `test_generated_paths_agree` |
+| `..` is refused with `LC_ERR_INVAL` wherever the answer would depend on the filesystem: anywhere in `lc_path_normalize`'s path and in either of `lc_path_is_under`'s, and as the last component of `lc_path_parent`'s. `lc_path_is_under` refuses with an error, never with "not under", so a deny list that takes an error for a refusal lets no `..` by. | `test_path`: `test_normalize_refuses_dot_dot_anywhere`, `test_is_under_refuses_dot_dot_anywhere`, `test_parent_refuses_dot_and_dot_dot_last`, `test_is_under_as_a_deny_list` |
+| `lc_path_is_under` compares whole components: `/a/bc` is not under `/a/b`. | `test_path`: `test_is_under_compares_whole_components` |
+
+The answers are the text's. A symlink can lead out of any directory, so a path that these functions place under a root can name a file outside it. To open a path confined to a directory, whatever links it holds, use `lc_openat_in` of `<lightc/io.h>`, which resolves it with `openat2`'s `RESOLVE_IN_ROOT`. `<lightc/path.h>` gives each function's answer for every edge: the empty path, `/`, slashes at the end, `.` and `..`.
+
 ## User namespaces {#userns}
 
 | Default | Enforced by |
