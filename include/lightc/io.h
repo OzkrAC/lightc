@@ -434,4 +434,139 @@ typedef struct {
  * opened O_PATH. value = 0 on success. On an error *info is all zero. */
 [[nodiscard]] lc_result lc_file_stat_fd(int32_t fd, lc_file_info *info);
 
+/* ========================================================================
+ * File Helpers
+ *
+ * Questions about a path, a directory made with each one above it, and a
+ * file removed for good. They keep no state of lightc's and allocate
+ * nothing: each uses only the caller's stack, some 4.5 KiB of it for
+ * lc_directory_is_empty, lc_directory_create_all and
+ * lc_file_remove_durable, which hold a directory's buffer or a path, and
+ * under 0.5 KiB for the other two, so a signal handler, and the child of a
+ * raw clone, can call them.
+ *
+ * lc_file_exists, lc_file_is_directory and lc_directory_is_empty answer in
+ * value, 1 for yes and 0 for no, with error 0. An error means that the
+ * call could not tell, and value is then 0, so a caller that reads value
+ * alone takes "could not tell" for "no": check error first. For the first
+ * two, "no" is what the kernel's lookup of path proves:
+ *   LC_ERR_NOENT   no file is at path, nor at the target of a symlink at
+ *                  its end, so a dangling symlink is no file; or
+ *   LC_ERR_NOTDIR  a file that is no directory stands where path needs
+ *                  one, as "file/x" or "file/" has it, so nothing can be
+ *                  there.
+ * Any other failure of the lookup proves nothing, and is the call's error:
+ * LC_ERR_ACCES for a directory of the path that the caller may not search,
+ * LC_ERR_LOOP for too many symlinks, LC_ERR_NAMETOOLONG, LC_ERR_NOMEM or
+ * LC_ERR_IO. They follow a symlink at the end of path, as stat(2) does, so
+ * a symlink to a directory is a directory; lc_file_stat_at with
+ * AT_SYMLINK_NOFOLLOW asks about the symlink itself. Each makes one statx,
+ * with the caller's effective ids, as stat(2) does, where access(2) uses
+ * the real ones: it opens nothing, so a FIFO does not block it, needs no
+ * permission on the file itself, and mounts no automount point at the end
+ * of path (AT_NO_AUTOMOUNT), as stat(2) mounts none.
+ *
+ * Each answer is that of the moment of the call: another process can make,
+ * remove or replace the file right after it. A program that goes on to use
+ * the file does what it means to and checks what that returns, as an open
+ * with O_CREAT | O_EXCL fails when a file is there, rather than acting on
+ * an answer it got before.
+ * ======================================================================== */
+
+/* Tell whether a file of any type is at path, following a symlink at its
+ * end. value = 1 when one is, 0 when the lookup gives LC_ERR_NOENT or
+ * LC_ERR_NOTDIR, with error 0; any other failure is the error, with value
+ * 0. The section above says the rest. */
+[[nodiscard]] lc_result lc_file_exists(const char *path);
+
+/* Tell whether path names a directory, following a symlink at its end.
+ * value = 1 when it does, 0 when no file is there (LC_ERR_NOENT or
+ * LC_ERR_NOTDIR from the lookup) or the file is no directory, with error 0;
+ * any other failure of the lookup is the error, with value 0, as is
+ * LC_ERR_NODATA when the filesystem does not report the file's type, which
+ * statx allows. The section above says the rest. */
+[[nodiscard]] lc_result lc_file_is_directory(const char *path);
+
+/*
+ * Tell whether the directory at path holds no entry but "." and "..".
+ * value = 1 when it is empty, 0 when it holds an entry, a dot-file such as
+ * ".keep" too, with error 0.
+ *
+ * It opens path as lc_directory_open does, with O_DIRECTORY, following a
+ * symlink at its end, and reads entries until the first that is not "."
+ * or "..". So it needs read permission on the directory, as a listing
+ * does, and a file of any other type, such as a FIFO or a device, gives
+ * LC_ERR_NOTDIR without being opened. Each error means that it could not
+ * tell, with value 0: the open's, such as LC_ERR_NOENT, LC_ERR_NOTDIR,
+ * LC_ERR_ACCES or LC_ERR_MFILE, or that of the read, as lc_directory_next
+ * gives it, such as LC_ERR_IO. The answer is that of the moment of the
+ * read, as the section above says.
+ */
+[[nodiscard]] lc_result lc_directory_is_empty(const char *path);
+
+/*
+ * Make the directory at path, with each directory above it that is
+ * missing, as mkdir -p does. value = the number of directories the call
+ * made, on an error too: 0 when path is a directory already, which is no
+ * error.
+ *
+ * Each directory it makes gets mode, from 0 to 07777, less the umask, as
+ * mkdir(2) gives it, so 0755 makes 0755 under a umask of 022; a mode
+ * outside 07777 gives LC_ERR_INVAL before any system call. A mode without
+ * the owner's write and search bits, 0300, makes a directory that the call
+ * cannot make the next one in, so it then fails with LC_ERR_ACCES, unless
+ * the caller may write any directory, as root may.
+ *
+ * It makes one mkdirat of the whole path first, which is all it takes when
+ * the directory is there or only the last component is missing. When a
+ * directory above it is missing, it walks path from its first component to
+ * its last, in a loop, with one mkdirat of each:
+ *   - A component that is there, a directory or a symlink to one, is gone
+ *     through: mkdirat's EEXIST is no error. So a component that another
+ *     process or thread makes meanwhile is taken as made, and calls that
+ *     make one path at once all succeed, each counting in value only the
+ *     directories it made itself.
+ *   - Where a file that is no directory stands in the path, as its last
+ *     component or before it, the call fails with LC_ERR_NOTDIR and leaves
+ *     the file as it is. As the last component, the kernel's error is
+ *     EEXIST, which the call turns into LC_ERR_NOTDIR after a statx of path
+ *     finds no directory there; before it, the next mkdirat gives ENOTDIR.
+ *   - A symlink in the path is followed, as the last component too, so one
+ *     to a directory counts as that directory. A dangling one gives
+ *     LC_ERR_NOENT, as the call makes no symlink's target; so does a
+ *     directory of the path that another process removes while the call
+ *     goes through it.
+ * Repeated slashes are one, and slashes at the end are dropped: "a//b/"
+ * makes "a" and "a/b". "/", "." and ".." are directories already, so they
+ * give value 0. An empty path gives LC_ERR_NOENT, as mkdir(2) does, and one
+ * of 4096 bytes or more LC_ERR_NAMETOOLONG. The other errors are those of
+ * mkdirat, such as LC_ERR_ACCES, LC_ERR_ROFS, LC_ERR_NOSPC, LC_ERR_DQUOT or
+ * LC_ERR_NAMETOOLONG for a component of more than 255 bytes, and of the
+ * statx. The directories it made before an error stay.
+ */
+[[nodiscard]] lc_result lc_directory_create_all(const char *path, int32_t mode);
+
+/*
+ * Remove the file at path, then fsync the directory that holds it with
+ * lc_file_sync_parent, so that the removal outlasts a power cut.
+ *
+ * path is unlinked as unlink(2) does it: a symlink at its end is removed,
+ * not the file it points to, and a directory is not removed, with
+ * LC_ERR_ISDIR. When no file is at path there is nothing to remove, which
+ * is no error: the directory is still synced, so that a call made again
+ * after one whose sync failed finishes the work, as does one after another
+ * process removed the file without an fsync. value = 1 when this call
+ * removed the file, 0 when none was there, with error 0.
+ *
+ * When the unlink fails, as with LC_ERR_ACCES, LC_ERR_PERM, LC_ERR_ISDIR,
+ * LC_ERR_NOTDIR, LC_ERR_BUSY or LC_ERR_ROFS, the file stays, nothing is
+ * synced, and value is 0. When the unlink works and the sync fails, the
+ * call returns the sync's error, as lc_file_sync_parent gives it, such as
+ * LC_ERR_IO, or LC_ERR_ACCES for a directory the caller may not read, with
+ * value 1: the file is gone, for every process from then on, but a power
+ * cut can bring it back. Calling again retries the sync. A directory that
+ * is not there gives LC_ERR_NOENT, from the sync, with value 0.
+ */
+[[nodiscard]] lc_result lc_file_remove_durable(const char *path);
+
 #endif /* LIGHTC_IO_H */

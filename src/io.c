@@ -736,3 +736,137 @@ lc_result lc_file_stat_fd(int32_t fd, lc_file_info *info) {
      * for it too, but "" works on every kernel. */
     return file_stat(fd, "", AT_EMPTY_PATH, info);
 }
+
+/* ========================================================================
+ * File Helpers
+ * ======================================================================== */
+
+/*
+ * The type of the file at path, a symlink at its end followed, with one
+ * statx that asks for the type alone and mounts no automount point: 0
+ * with *type its LC_DT_*, -LC_ERR_NODATA when the filesystem did not
+ * report the type, or statx's -errno.
+ */
+static lc_sysret path_type(const char *path, uint8_t *type) {
+    struct statx stx;
+    lc_sysret ret = lc_syscall5(SYS_statx, AT_FDCWD, (int64_t)path, AT_NO_AUTOMOUNT,
+                                LC_STATX_TYPE, (int64_t)&stx);
+    if (ret < 0) return ret;
+    if (!(stx.stx_mask & LC_STATX_TYPE)) return -LC_ERR_NODATA;
+    *type = (uint8_t)(stx.stx_mode >> 12);
+    return 0;
+}
+
+/* Whether a lookup's error proves that nothing is at the path: no such
+ * file, or a file that is no directory where the path needs one. */
+static bool lookup_says_none(lc_sysret ret) {
+    return ret == -LC_ERR_NOENT || ret == -LC_ERR_NOTDIR;
+}
+
+lc_result lc_file_exists(const char *path) {
+    uint8_t type;
+    lc_sysret ret = path_type(path, &type);
+    /* A file whose type the filesystem keeps to itself is still there. */
+    if (ret == 0 || ret == -LC_ERR_NODATA) return lc_ok(1);
+    if (lookup_says_none(ret)) return lc_ok(0);
+    return lc_err((int32_t)(-ret));
+}
+
+lc_result lc_file_is_directory(const char *path) {
+    uint8_t type;
+    lc_sysret ret = path_type(path, &type);
+    if (ret == 0) return lc_ok(type == LC_DT_DIR);
+    if (lookup_says_none(ret)) return lc_ok(0);
+    return lc_err((int32_t)(-ret));
+}
+
+/* Whether a directory entry's name is "." or "..". */
+static bool is_dot_entry(const char *name) {
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+lc_result lc_directory_is_empty(const char *path) {
+    lc_directory dir;
+    lc_result opened = lc_directory_open(&dir, path);
+    if (lc_is_err(opened)) return lc_err(opened.error);
+    /* The first entry but "." and ".." answers: no need to read on. */
+    lc_directory_entry entry;
+    bool empty = true;
+    while (empty && lc_directory_next(&dir, &entry))
+        if (!is_dot_entry(entry.name)) empty = false;
+    int32_t error = empty ? dir.error : 0;
+    lc_directory_close(&dir);
+    if (error) return lc_err(error);
+    return lc_ok(empty);
+}
+
+/* What lc_directory_create_all returns: the directories it made, on an
+ * error too. */
+static lc_result create_result(int64_t made, int32_t error) {
+    return (lc_result){ .value = made, .error = error };
+}
+
+/* Why mkdirat gave EEXIST for path, the last component of a
+ * lc_directory_create_all: 0 when a directory is there, or a symlink to
+ * one, LC_ERR_NOTDIR when a file of another type is, or statx's error, as
+ * LC_ERR_NOENT for a dangling symlink. */
+static int32_t directory_is_there(const char *path) {
+    uint8_t type;
+    lc_sysret ret = path_type(path, &type);
+    if (ret < 0) return (int32_t)(-ret);
+    return type == LC_DT_DIR ? 0 : LC_ERR_NOTDIR;
+}
+
+lc_result lc_directory_create_all(const char *path, int32_t mode) {
+    if (mode & ~07777) return lc_err(LC_ERR_INVAL);
+    size_t length = lc_string_length(path);
+    if (length == 0) return lc_err(LC_ERR_NOENT);
+    if (length >= FILE_DIR_MAX) return lc_err(LC_ERR_NAMETOOLONG);
+
+    /* The whole path at once: the directory is there, or its parent is. */
+    lc_sysret ret = lc_kernel_mkdirat(AT_FDCWD, path, mode);
+    if (ret == 0) return lc_ok(1);
+    if (ret == -LC_ERR_EXIST) return create_result(0, directory_is_there(path));
+    if (ret != -LC_ERR_NOENT) return lc_err((int32_t)(-ret));
+
+    /* A directory above it is missing: make each component in turn, from
+     * the first, in a copy of path cut after each in turn. The slashes at
+     * the end go, but the first: a path of slashes alone is "/", which the
+     * whole path's mkdirat finds, and which has no component to make. */
+    char prefix[FILE_DIR_MAX];
+    size_t end = length;
+    while (end > 1 && path[end - 1] == '/') end--;
+    lc_bytes_copy(prefix, path, end);
+    prefix[end] = '\0';
+    int64_t made = 0;
+    for (size_t at = 1; at <= end; at++) {
+        /* A component ends at a slash after something that is not one,
+         * or at the end: "a//b" has two, "/a" one. */
+        if (at < end && prefix[at] != '/') continue;
+        if (prefix[at - 1] == '/') continue;
+        char kept = prefix[at];
+        prefix[at] = '\0';
+        ret = lc_kernel_mkdirat(AT_FDCWD, prefix, mode);
+        prefix[at] = kept;
+        if (ret == 0) {
+            made++;
+        } else if (ret == -LC_ERR_EXIST) {
+            /* There already, or made by another meanwhile. Before the last
+             * component, the next mkdirat finds what it is: ENOTDIR for a
+             * file, ENOENT for a dangling symlink. */
+            if (at == end) return create_result(made, directory_is_there(prefix));
+        } else {
+            return create_result(made, (int32_t)(-ret));
+        }
+    }
+    return create_result(made, 0);
+}
+
+lc_result lc_file_remove_durable(const char *path) {
+    lc_sysret ret = lc_kernel_unlinkat(AT_FDCWD, path, 0);
+    if (ret < 0 && ret != -LC_ERR_NOENT) return lc_err((int32_t)(-ret));
+    /* Removed now, or by someone before: sync either way, so the removal
+     * is on the disk when the call succeeds. */
+    lc_result synced = lc_file_sync_parent(path);
+    return (lc_result){ .value = ret == 0, .error = synced.error };
+}

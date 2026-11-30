@@ -132,8 +132,18 @@ A writer's buffer is the program's memory: a fork copies it, so flush a writer b
 | `LC_FILE_WRITE_NOFOLLOW` gives `LC_ERR_LOOP` for a symlink at the end of the path, and writes nothing. Without it a plain write follows the symlink, and an atomic one replaces it, never writing through it. | `test_io`: `test_file_write_flags_nofollow` |
 | `LC_FILE_WRITE_EXISTING` opens without `O_CREAT`: a missing path, such as the file of a cgroup controller that is not enabled, gives `LC_ERR_NOENT` and makes no plain file in its place. | `test_io`: `test_file_write_flags_existing` |
 | A file the call makes has the caller's mode less the umask, as `open(2)` gives it, so 0600 is 0600 under any umask that leaves the owner's bits. | `test_io`: `test_file_write_flags_mode` |
+| `lc_file_remove_durable` unlinks a file, then fsyncs its directory with `lc_file_sync_parent`, so the removal outlasts a power cut. A path with no file is no error, and its directory is synced all the same: a sync that fails after the unlink gives its error with value 1, the file gone, and a call made again finishes the work. | `test_io`: `test_file_remove_durable`, and in the faultinject build `test_file_helpers_fault_steps` |
+| `lc_directory_create_all` takes a directory of the path that another process or thread makes meanwhile as made, so calls that make one path at once all succeed, and each directory is made once. A file that stands in the path, as its last component too, gives `LC_ERR_NOTDIR`. | `test_io`: `test_directory_create_all_race`, `test_directory_create_all_not_a_directory` |
 
 `<lightc/io.h>` gives the steps of an atomic write, its temporary file's name, and the error of each step.
+
+## Questions about files {#questions}
+
+| Default | Enforced by |
+|---|---|
+| `lc_file_exists` and `lc_file_is_directory` answer no, value 0 with error 0, only where the kernel's lookup shows that no file is there: `LC_ERR_NOENT`, or `LC_ERR_NOTDIR` for a file that is no directory where the path needs one. Any other failure, such as `LC_ERR_ACCES` for a directory the caller may not search, or `LC_ERR_LOOP`, is the call's error: it could not tell, which is never a no. `lc_directory_is_empty` answers only for a directory it has opened and read; a failure of either is its error. | `test_io`: `test_file_exists_and_is_directory`, `test_directory_is_empty`, and in the faultinject build `test_file_helpers_fault_steps` |
+
+An answer is that of the moment of the call, and another process can change it right after. A program that goes on to use the file does so and checks what that returns, as an open with `O_CREAT | O_EXCL` fails when a file is there, rather than acting on an answer it got before. `<lightc/io.h>`'s File Helpers section gives the rest.
 
 ## Logging {#logging}
 

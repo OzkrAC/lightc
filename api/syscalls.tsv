@@ -73,6 +73,11 @@ lc_coroutine_yield	arch_prctl	x86_64
 lc_coroutine_yield	gettid	x86_64 aarch64
 lc_coroutine_yield	mmap	x86_64 aarch64
 lc_directory_close	close	x86_64 aarch64
+lc_directory_create_all	mkdirat	x86_64 aarch64
+lc_directory_create_all	statx	x86_64 aarch64
+lc_directory_is_empty	close	x86_64 aarch64
+lc_directory_is_empty	getdents64	x86_64 aarch64
+lc_directory_is_empty	openat	x86_64 aarch64
 lc_directory_next	getdents64	x86_64 aarch64
 lc_directory_open	openat	x86_64 aarch64
 lc_event_fd_create	eventfd2	x86_64 aarch64
@@ -84,7 +89,9 @@ lc_exit	gettid	x86_64 aarch64
 lc_exit	nanosleep	x86_64 aarch64
 lc_exit	rt_sigprocmask	x86_64 aarch64
 lc_exit	sched_yield	x86_64 aarch64
+lc_file_exists	statx	x86_64 aarch64
 lc_file_get_size	statx	x86_64 aarch64
+lc_file_is_directory	statx	x86_64 aarch64
 lc_file_read_all	arch_prctl	x86_64
 lc_file_read_all	close	x86_64 aarch64
 lc_file_read_all	exit_group	x86_64 aarch64
@@ -96,6 +103,10 @@ lc_file_read_all	munmap	x86_64 aarch64
 lc_file_read_all	openat	x86_64 aarch64
 lc_file_read_all	read	x86_64 aarch64
 lc_file_read_all	write	x86_64 aarch64
+lc_file_remove_durable	close	x86_64 aarch64
+lc_file_remove_durable	fsync	x86_64 aarch64
+lc_file_remove_durable	openat	x86_64 aarch64
+lc_file_remove_durable	unlinkat	x86_64 aarch64
 lc_file_stat	statx	x86_64 aarch64
 lc_file_stat_at	statx	x86_64 aarch64
 lc_file_stat_fd	statx	x86_64 aarch64

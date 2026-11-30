@@ -62,6 +62,8 @@ T lc_coroutine_switch
 T lc_coroutine_yield
 T lc_cosf
 T lc_directory_close
+T lc_directory_create_all
+T lc_directory_is_empty
 T lc_directory_next
 T lc_directory_open
 T lc_env_get
@@ -73,8 +75,11 @@ T lc_exit
 T lc_exp2f
 T lc_expf
 T lc_expm1f
+T lc_file_exists
 T lc_file_get_size
+T lc_file_is_directory
 T lc_file_read_all
+T lc_file_remove_durable
 T lc_file_stat
 T lc_file_stat_at
 T lc_file_stat_fd

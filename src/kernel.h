@@ -465,4 +465,10 @@ typedef struct {
 #define ELF64_R_SYM(i)   ((i) >> 32)
 #define ELF64_R_TYPE(i)  ((i) & 0xffffffff)
 
+/* --- statx, for io.c's lc_file_exists and its kin --- */
+
+/* statx flag: mount no automount point at the end of the path, as stat(2)
+ * and access(2) mount none (<linux/fcntl.h>) */
+#define AT_NO_AUTOMOUNT  0x800
+
 #endif /* LIGHTC_SRC_KERNEL_H */

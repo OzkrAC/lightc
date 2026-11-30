@@ -131,6 +131,8 @@
     X(STB_WEAK) X(STT_FUNC) X(STT_OBJECT) X(SHN_UNDEF)                      \
     X(PT_TLS) X(PT_GNU_RELRO) X(DT_PLTRELSZ) X(DT_PLTREL) X(DT_JMPREL)      \
     X(AT_EMPTY_PATH)                                                        \
+    /* src/kernel.h: statx's AT_NO_AUTOMOUNT, for io.c */                   \
+    X(AT_NO_AUTOMOUNT)                                                      \
     /* src/kernel.h: SA_SIGINFO and siginfo_t's codes, for signal.c */      \
     X(SA_SIGINFO) X(SIGPOLL) X(SI_USER) X(SI_KERNEL) X(SI_TIMER)            \
     X(SI_SIGIO) X(NSIGILL) X(NSIGFPE) X(NSIGSEGV) X(NSIGBUS) X(NSIGTRAP)    \
@@ -538,6 +540,7 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef CLD_STOPPED
 #undef CLD_CONTINUED
 #undef SI_QUEUE
+#undef AT_NO_AUTOMOUNT
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp

@@ -1691,6 +1691,405 @@ static void test_file_sync_parent(void) {
     write_dir_remove();
 }
 
+/* ===== File helpers ===== */
+
+/*
+ * Each test of these makes HELPER_DIR, empty, at its start, and removes it
+ * with what it holds, up to HELPER_DEPTH levels down, at its end. A test
+ * that takes a permission bit away puts it back before its end.
+ */
+#define HELPER_DIR    "build/test_io_helpers.dir"
+#define HELPER_DEPTH  8
+
+/* Make HELPER_DIR, empty: true when it is there. */
+static bool helper_dir_make(void) {
+    (void)dir_empty_out(HELPER_DIR, HELPER_DEPTH);
+    (void)lc_kernel_unlinkat(AT_FDCWD, HELPER_DIR, AT_REMOVEDIR);
+    return lc_kernel_mkdirat(AT_FDCWD, HELPER_DIR, 0700) == 0;
+}
+
+/* Remove HELPER_DIR and what it holds. */
+static void helper_dir_remove(void) {
+    TEST_ASSERT(dir_empty_out(HELPER_DIR, HELPER_DEPTH));
+    TEST_ASSERT_EQ(lc_kernel_unlinkat(AT_FDCWD, HELPER_DIR, AT_REMOVEDIR), 0);
+}
+
+/* Make a FIFO at path, of mode 0600 less the umask. */
+static bool make_fifo(const char *path) {
+    return lc_kernel_mknodat(AT_FDCWD, path, S_IFIFO | 0600, 0) == 0;
+}
+
+/* A relative path of length bytes, of components of 100 'a's, into out,
+ * which has room for length + 1. */
+static void long_path(char *out, size_t length) {
+    for (size_t i = 0; i < length; i++) out[i] = (i % 101 == 100) ? '/' : 'a';
+    out[length] = '\0';
+}
+
+/* Check that call answers answer, with error 0. */
+#define ASSERT_ANSWER(call, answer) do {          \
+        lc_result answer_ = (call);                \
+        TEST_ASSERT_EQ(answer_.error, 0);          \
+        TEST_ASSERT_EQ(answer_.value, (answer));   \
+    } while (0)
+
+/* Check that call fails with the error code, with the value done. */
+#define ASSERT_ERROR(call, code, done) do {       \
+        lc_result failed_ = (call);                \
+        TEST_ASSERT_EQ(failed_.error, (code));     \
+        TEST_ASSERT_EQ(failed_.value, (done));     \
+    } while (0)
+
+/* lc_file_exists and lc_file_is_directory: yes and no for each type of
+ * file, a symlink followed at the end, a dangling one and "file/x" a no
+ * with error 0, and a loop, a name too long and a directory the caller may
+ * not search each an error, which is no "no". */
+static void test_file_exists_and_is_directory(void) {
+    TEST_REQUIRE(helper_dir_make());
+    TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/file", "x", 1));
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, HELPER_DIR "/dir", 0700), 0);
+    TEST_REQUIRE(make_fifo(HELPER_DIR "/fifo"));
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("file", AT_FDCWD, HELPER_DIR "/to-file"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("dir", AT_FDCWD, HELPER_DIR "/to-dir"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("missing", AT_FDCWD, HELPER_DIR "/dangling"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("loop", AT_FDCWD, HELPER_DIR "/loop"), 0);
+
+    static const struct { const char *path; int64_t exists, is_directory; } answers[] = {
+        { HELPER_DIR "/file",        1, 0 },
+        { HELPER_DIR "/dir",         1, 1 },
+        { HELPER_DIR "/dir/",        1, 1 },
+        { HELPER_DIR "/fifo",        1, 0 },   /* statx opens nothing: no block */
+        { HELPER_DIR "/to-file",     1, 0 },
+        { HELPER_DIR "/to-dir",      1, 1 },
+        { HELPER_DIR "/to-dir/",     1, 1 },
+        { HELPER_DIR "/dangling",    0, 0 },   /* LC_ERR_NOENT at its target */
+        { HELPER_DIR "/missing",     0, 0 },
+        { HELPER_DIR "/missing/x",   0, 0 },
+        { HELPER_DIR "/file/x",      0, 0 },   /* LC_ERR_NOTDIR */
+        { HELPER_DIR "/file/",       0, 0 },   /* LC_ERR_NOTDIR */
+        { HELPER_DIR "/to-file/x",   0, 0 },   /* LC_ERR_NOTDIR */
+        { "",                        0, 0 },
+        { "/",                       1, 1 },
+        { ".",                       1, 1 },
+        { "/proc/self",              1, 1 },
+        { "/dev/null",               1, 0 },
+    };
+    for (size_t i = 0; i < sizeof answers / sizeof answers[0]; i++) {
+        ASSERT_ANSWER(lc_file_exists(answers[i].path), answers[i].exists);
+        ASSERT_ANSWER(lc_file_is_directory(answers[i].path), answers[i].is_directory);
+    }
+
+    ASSERT_ERROR(lc_file_exists(HELPER_DIR "/loop"), LC_ERR_LOOP, 0);
+    ASSERT_ERROR(lc_file_is_directory(HELPER_DIR "/loop"), LC_ERR_LOOP, 0);
+    static char name[300], too_long[4200];
+    lc_bytes_fill(name, 'n', sizeof name - 1);
+    name[sizeof name - 1] = '\0';
+    ASSERT_ERROR(lc_file_exists(name), LC_ERR_NAMETOOLONG, 0);
+    ASSERT_ERROR(lc_file_is_directory(name), LC_ERR_NAMETOOLONG, 0);
+    long_path(too_long, 4096);
+    ASSERT_ERROR(lc_file_exists(too_long), LC_ERR_NAMETOOLONG, 0);
+    ASSERT_ERROR(lc_file_is_directory(too_long), LC_ERR_NAMETOOLONG, 0);
+
+    /* A directory the caller may search but not read is still one, and
+     * one it may not search hides what it holds: LC_ERR_ACCES, not a no.
+     * Root may search any, so there is nothing to see as root. */
+    TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/dir", 0100, 0), 0);
+    ASSERT_ANSWER(lc_file_is_directory(HELPER_DIR "/dir"), 1);
+    if (lc_kernel_getuid() != 0) {
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/dir", 0600, 0), 0);
+        ASSERT_ANSWER(lc_file_is_directory(HELPER_DIR "/dir"), 1);
+        ASSERT_ERROR(lc_file_exists(HELPER_DIR "/dir/x"), LC_ERR_ACCES, 0);
+        ASSERT_ERROR(lc_file_is_directory(HELPER_DIR "/dir/x"), LC_ERR_ACCES, 0);
+        ASSERT_ERROR(lc_file_exists(HELPER_DIR "/to-dir/x"), LC_ERR_ACCES, 0);
+    }
+    TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/dir", 0700, 0), 0);
+    helper_dir_remove();
+}
+
+/* lc_directory_is_empty tells an empty directory from one that holds a
+ * dot-file, or any other entry, follows a symlink at the end, and gives an
+ * error, no answer, for what is no directory, without opening a FIFO, and
+ * for a directory it may not read. */
+static void test_directory_is_empty(void) {
+    TEST_REQUIRE(helper_dir_make());
+    const char *empty = HELPER_DIR "/empty";
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, empty, 0700), 0);
+    ASSERT_ANSWER(lc_directory_is_empty(empty), 1);
+    ASSERT_ANSWER(lc_directory_is_empty(HELPER_DIR "/empty/"), 1);
+
+    TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/empty/.keep", "", 0));
+    ASSERT_ANSWER(lc_directory_is_empty(empty), 0);
+    TEST_REQUIRE_EQ(lc_kernel_unlinkat(AT_FDCWD, HELPER_DIR "/empty/.keep", 0), 0);
+    ASSERT_ANSWER(lc_directory_is_empty(empty), 1);
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, HELPER_DIR "/empty/..x", 0700), 0);
+    ASSERT_ANSWER(lc_directory_is_empty(empty), 0);
+    TEST_REQUIRE_EQ(lc_kernel_unlinkat(AT_FDCWD, HELPER_DIR "/empty/..x", AT_REMOVEDIR), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("nowhere", AT_FDCWD, HELPER_DIR "/empty/link"), 0);
+    ASSERT_ANSWER(lc_directory_is_empty(empty), 0);
+    TEST_REQUIRE_EQ(lc_kernel_unlinkat(AT_FDCWD, HELPER_DIR "/empty/link", 0), 0);
+    ASSERT_ANSWER(lc_directory_is_empty(empty), 1);
+    ASSERT_ANSWER(lc_directory_is_empty(HELPER_DIR), 0);
+    ASSERT_ANSWER(lc_directory_is_empty("/"), 0);
+
+    /* More entries than one getdents64 reads: the first is enough. */
+    const char *full = HELPER_DIR "/full";
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, full, 0700), 0);
+    for (int i = 0; i < 200; i++) {
+        char path[512];
+        lc_format f = lc_format_start(path, sizeof path);
+        lc_format_add_text(&f, HELPER_DIR "/full/an-entry-with-a-long-name-");
+        lc_format_add_signed(&f, i);
+        lc_format_finish(&f);
+        TEST_REQUIRE_OK(lc_file_write_all(path, "", 0));
+    }
+    ASSERT_ANSWER(lc_directory_is_empty(full), 0);
+
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("empty", AT_FDCWD, HELPER_DIR "/to-empty"), 0);
+    ASSERT_ANSWER(lc_directory_is_empty(HELPER_DIR "/to-empty"), 1);
+    TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/file", "x", 1));
+    TEST_REQUIRE(make_fifo(HELPER_DIR "/fifo"));
+    ASSERT_ERROR(lc_directory_is_empty(HELPER_DIR "/file"), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_is_empty(HELPER_DIR "/fifo"), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_is_empty("/dev/null"), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_is_empty(HELPER_DIR "/missing"), LC_ERR_NOENT, 0);
+    ASSERT_ERROR(lc_directory_is_empty(HELPER_DIR "/file/x"), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_is_empty(""), LC_ERR_NOENT, 0);
+
+    /* Listing needs read permission, which root has on any directory. */
+    if (lc_kernel_getuid() != 0) {
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, empty, 0300, 0), 0);
+        ASSERT_ERROR(lc_directory_is_empty(empty), LC_ERR_ACCES, 0);
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, empty, 0700, 0), 0);
+    }
+    helper_dir_remove();
+}
+
+/* The permission bits of a directory made with mode under the process's
+ * umask. */
+static uint16_t made_mode(int32_t mode) {
+    int32_t mask = process_umask();
+    return (uint16_t)(mode & ~(mask < 0 ? 0 : mask));
+}
+
+/* A three-level path made twice: three directories, of the mode less the
+ * umask, then none. Then a path whose last component alone is missing,
+ * repeated and trailing slashes, "." and ".." in a path, a relative path,
+ * and paths that are directories already. */
+static void test_directory_create_all_twice(void) {
+    TEST_REQUIRE(helper_dir_make());
+    const char *three = HELPER_DIR "/one/two/three";
+    lc_result r = lc_directory_create_all(three, 0750);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 3);
+    static const char *const levels[] = { HELPER_DIR "/one", HELPER_DIR "/one/two", HELPER_DIR "/one/two/three" };
+    for (size_t i = 0; i < 3; i++) {
+        lc_file_info info = info_of(levels[i]);
+        TEST_ASSERT_EQ(info.type, LC_DT_DIR);
+        TEST_ASSERT_EQ(info.mode, made_mode(0750));
+    }
+    r = lc_directory_create_all(three, 0750);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 0);
+    ASSERT_ANSWER(lc_directory_is_empty(three), 1);
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 1);
+
+    ASSERT_ANSWER(lc_directory_create_all(HELPER_DIR "/one/two/four", 0700), 1);
+    ASSERT_ANSWER(lc_directory_create_all(HELPER_DIR "//five///six//", 0700), 2);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/five/six").type, LC_DT_DIR);
+    ASSERT_ANSWER(lc_directory_create_all(HELPER_DIR "/five/six/", 0700), 0);
+    ASSERT_ANSWER(lc_directory_create_all(HELPER_DIR "/seven/./eight/../nine", 0700), 3);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/seven/nine").type, LC_DT_DIR);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/seven/eight").type, LC_DT_DIR);
+    ASSERT_ANSWER(lc_directory_create_all(HELPER_DIR "/seven/..", 0700), 0);
+
+    TEST_REQUIRE_EQ(lc_kernel_chdir(HELPER_DIR), 0);
+    ASSERT_ANSWER(lc_directory_create_all("ten/eleven", 0700), 2);
+    ASSERT_ANSWER(lc_directory_create_all("ten", 0700), 0);
+    ASSERT_ANSWER(lc_directory_create_all("twelve", 0700), 1);
+    TEST_REQUIRE_EQ(lc_kernel_chdir("../.."), 0);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/ten/eleven").type, LC_DT_DIR);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/twelve").type, LC_DT_DIR);
+
+    static const char *const there[] = { "/", "//", ".", "..", "./", "build", "/proc/self" };
+    for (size_t i = 0; i < sizeof there / sizeof there[0]; i++)
+        ASSERT_ANSWER(lc_directory_create_all(there[i], 0700), 0);
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 5);
+    helper_dir_remove();
+}
+
+/* Where a file stands in the path, before its last component or as it,
+ * LC_ERR_NOTDIR, with the directories made before it counted, and the file
+ * as it was. A symlink is followed: one to a directory is that directory,
+ * one to a file is the file, and a dangling one gives LC_ERR_NOENT, its
+ * target not made. */
+static void test_directory_create_all_not_a_directory(void) {
+    TEST_REQUIRE(helper_dir_make());
+    TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/file", "x", 1));
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/file", 0700), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/file/", 0700), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/file/a", 0700), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/file/a/b/c", 0700), LC_ERR_NOTDIR, 0);
+    /* The walk: "new" is missing, so the whole path's mkdirat gives ENOENT;
+     * the walk makes "new", then finds the file through "new/..". */
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/new/../file", 0700), LC_ERR_NOTDIR, 1);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/newer/../file/a/b", 0700), LC_ERR_NOTDIR, 1);
+    TEST_ASSERT(file_is(HELPER_DIR "/file", "x"));
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 3);
+
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, HELPER_DIR "/dir", 0700), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("dir", AT_FDCWD, HELPER_DIR "/to-dir"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("file", AT_FDCWD, HELPER_DIR "/to-file"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("target", AT_FDCWD, HELPER_DIR "/dangling"), 0);
+    ASSERT_ANSWER(lc_directory_create_all(HELPER_DIR "/to-dir", 0700), 0);
+    ASSERT_ANSWER(lc_directory_create_all(HELPER_DIR "/to-dir/a/b", 0700), 2);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/dir/a/b").type, LC_DT_DIR);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/to-file", 0700), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/to-file/a", 0700), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/dangling", 0700), LC_ERR_NOENT, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/dangling/a/b", 0700), LC_ERR_NOENT, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/newest/../dangling", 0700), LC_ERR_NOENT, 1);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/target").type, LC_DT_UNKNOWN);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/to-file").type, LC_DT_LNK);
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 8);
+
+    /* A FIFO stands in the way as a file does, and is not opened. */
+    TEST_REQUIRE(make_fifo(HELPER_DIR "/fifo"));
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/fifo", 0700), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_directory_create_all("/dev/null/x", 0700), LC_ERR_NOTDIR, 0);
+    helper_dir_remove();
+}
+
+/* The mode and the path's length are checked before any system call; the
+ * kernel gives the rest. A mode without the owner's write and search bits
+ * makes a directory that the next one cannot be made in, but by root. */
+static void test_directory_create_all_refused(void) {
+    TEST_REQUIRE(helper_dir_make());
+    static char name[300], too_long[4200];
+    lc_bytes_fill(name, 'n', sizeof name - 1);
+    name[sizeof name - 1] = '\0';
+    long_path(too_long, 4096);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/a", 010000), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/a", -1), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all("", 0700), LC_ERR_NOENT, 0);
+    ASSERT_ERROR(lc_directory_create_all(too_long, 0700), LC_ERR_NAMETOOLONG, 0);
+    ASSERT_ERROR(lc_directory_create_all(name, 0700), LC_ERR_NAMETOOLONG, 0);
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 0);
+
+    if (lc_kernel_getuid() != 0) {
+        ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/locked/inner", 0500), LC_ERR_ACCES, 1);
+        TEST_ASSERT_EQ(info_of(HELPER_DIR "/locked").mode, made_mode(0500));
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/locked", 0700, 0), 0);
+        TEST_ASSERT_EQ(dir_count(HELPER_DIR "/locked"), 0);
+    }
+    helper_dir_remove();
+}
+
+/* Threads that make one deep path at once all succeed, and each directory
+ * is made once: by the thread whose mkdirat came first, while the others
+ * take its EEXIST as made. Each round has a path of its own, of
+ * RACE_LEVELS new directories. */
+#define RACE_THREADS  4
+#define RACE_ROUNDS   40
+#define RACE_LEVELS   5
+
+static int32_t race_go;
+static char race_path[RACE_ROUNDS][128];
+static lc_result race_result[RACE_THREADS];
+
+/* Thread round * RACE_THREADS + i: wait for the round to start, then make
+ * its path. */
+static int32_t race_create(void *arg) {
+    uintptr_t who = (uintptr_t)arg;
+    int32_t round = (int32_t)(who / RACE_THREADS);
+    while (__atomic_load_n(&race_go, __ATOMIC_ACQUIRE) <= round) (void)lc_syscall0(SYS_sched_yield);
+    race_result[who % RACE_THREADS] = lc_directory_create_all(race_path[round], 0700);
+    return 0;
+}
+
+static void test_directory_create_all_race(void) {
+    TEST_REQUIRE(helper_dir_make());
+    int32_t shared = 0;
+    for (int32_t round = 0; round < RACE_ROUNDS; round++) {
+        lc_format f = lc_format_start(race_path[round], sizeof race_path[round]);
+        lc_format_add_text(&f, HELPER_DIR "/round-");
+        lc_format_add_signed(&f, round);
+        lc_format_add_text(&f, "/a/b/c/d");
+        lc_format_finish(&f);
+
+        lc_thread threads[RACE_THREADS];
+        for (uintptr_t i = 0; i < RACE_THREADS; i++)
+            TEST_REQUIRE_OK(lc_thread_create(&threads[i], race_create,
+                                             (void *)((uintptr_t)round * RACE_THREADS + i)));
+        __atomic_store_n(&race_go, round + 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < RACE_THREADS; i++) lc_thread_join(&threads[i]);
+
+        int64_t made = 0, makers = 0;
+        for (int i = 0; i < RACE_THREADS; i++) {
+            TEST_ASSERT_OK(race_result[i]);
+            made += race_result[i].value;
+            if (race_result[i].value > 0) makers++;
+        }
+        TEST_ASSERT_EQ(made, RACE_LEVELS);
+        TEST_ASSERT_EQ(info_of(race_path[round]).type, LC_DT_DIR);
+        if (makers > 1) shared++;
+    }
+    /* How often the race was run, rather than won by one thread alone. */
+    _test_print_text("  ");
+    lc_print_signed(TEST_FD, shared);
+    _test_print_text(" of ");
+    lc_print_signed(TEST_FD, RACE_ROUNDS);
+    _test_print_text(" rounds had their directories made by more than one thread\n");
+    helper_dir_remove();
+}
+
+/* lc_file_remove_durable removes a file, then finds none, which is no
+ * error. It removes a symlink, not its target, and no directory. A sync
+ * that fails after the unlink gives its error with value 1. */
+static void test_file_remove_durable(void) {
+    TEST_REQUIRE(helper_dir_make());
+    const char *file = HELPER_DIR "/file";
+    TEST_REQUIRE_OK(lc_file_write_all(file, "x", 1));
+    ASSERT_ANSWER(lc_file_remove_durable(file), 1);
+    ASSERT_ANSWER(lc_file_exists(file), 0);
+    ASSERT_ANSWER(lc_file_remove_durable(file), 0);
+
+    TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/target", "kept", 4));
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("target", AT_FDCWD, HELPER_DIR "/link"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("nowhere", AT_FDCWD, HELPER_DIR "/dangling"), 0);
+    ASSERT_ANSWER(lc_file_remove_durable(HELPER_DIR "/link"), 1);
+    ASSERT_ANSWER(lc_file_remove_durable(HELPER_DIR "/dangling"), 1);
+    TEST_ASSERT(file_is(HELPER_DIR "/target", "kept"));
+    TEST_REQUIRE(make_fifo(HELPER_DIR "/fifo"));
+    ASSERT_ANSWER(lc_file_remove_durable(HELPER_DIR "/fifo"), 1);
+
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, HELPER_DIR "/dir", 0700), 0);
+    ASSERT_ERROR(lc_file_remove_durable(HELPER_DIR "/dir"), LC_ERR_ISDIR, 0);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/dir").type, LC_DT_DIR);
+    ASSERT_ERROR(lc_file_remove_durable(HELPER_DIR "/target/x"), LC_ERR_NOTDIR, 0);
+    ASSERT_ERROR(lc_file_remove_durable(HELPER_DIR "/missing/x"), LC_ERR_NOENT, 0);
+    ASSERT_ERROR(lc_file_remove_durable(""), LC_ERR_NOENT, 0);
+    /* Nothing to remove, in a directory with no fsync: the sync's error. */
+    ASSERT_ERROR(lc_file_remove_durable("/proc/self/lightc-test"), LC_ERR_INVAL, 0);
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 2);
+
+    TEST_REQUIRE_EQ(lc_kernel_chdir(HELPER_DIR), 0);
+    TEST_REQUIRE_OK(lc_file_write_all("here", "x", 1));
+    ASSERT_ANSWER(lc_file_remove_durable("here"), 1);
+    TEST_REQUIRE_EQ(lc_kernel_chdir("../.."), 0);
+
+    /* A directory the caller may write but not read: the unlink works and
+     * the sync cannot open it, so the file is gone, with the sync's error.
+     * Root may read any directory. */
+    if (lc_kernel_getuid() != 0) {
+        TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/dir/inside", "x", 1));
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/dir", 0300, 0), 0);
+        ASSERT_ERROR(lc_file_remove_durable(HELPER_DIR "/dir/inside"), LC_ERR_ACCES, 1);
+        ASSERT_ANSWER(lc_file_exists(HELPER_DIR "/dir/inside"), 0);
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/dir", 0700, 0), 0);
+    }
+    helper_dir_remove();
+}
+
 #ifdef LC_FAULTINJECT
 #include <lightc/fault.h>
 
@@ -1766,6 +2165,96 @@ static void test_file_write_no_sync_makes_no_fsync(void) {
     TEST_ASSERT_EQ(dir_count(WRITE_DIR), 2);
     write_dir_remove();
 }
+
+/* Each file helper with one of its system calls made to fail once: the
+ * call's error is that one, never a "no", value says what it did before,
+ * and that stays done. HELPER_DIR's path has two components, so the walk
+ * of HELPER_DIR "/a/b/c" makes mkdirat 4 and 5 for "a" and "b", after the
+ * whole path's, 1, and the two of HELPER_DIR, 2 and 3. */
+static void test_file_helpers_fault_steps(void) {
+    TEST_REQUIRE(helper_dir_make());
+    const char *three = HELPER_DIR "/a/b/c";
+    static const struct { int64_t nr; uint32_t nth; int32_t error; int64_t made; } creates[] = {
+        { SYS_mkdirat, 1, LC_ERR_IO, 0 },        /* the whole path's */
+        { SYS_mkdirat, 5, LC_ERR_NOSPC, 1 },     /* "b": "a" stays */
+        { SYS_mkdirat, 5, LC_ERR_DQUOT, 0 },     /* "b" again: "a" is there */
+    };
+    for (size_t i = 0; i < sizeof creates / sizeof creates[0]; i++) {
+        lc_fault_reset();
+        int64_t rule = fail_calls(creates[i].nr, creates[i].nth, 1, creates[i].error);
+        TEST_REQUIRE(rule >= 0);
+        ASSERT_ERROR(lc_directory_create_all(three, 0700), creates[i].error, creates[i].made);
+        TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
+    }
+    lc_fault_reset();
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/a").type, LC_DT_DIR);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/a/b").type, LC_DT_UNKNOWN);
+    ASSERT_ANSWER(lc_directory_create_all(three, 0700), 2);
+    /* There already: mkdirat's EEXIST, then the statx that looks. */
+    TEST_REQUIRE(fail_calls(SYS_statx, 1, 1, LC_ERR_IO) >= 0);
+    ASSERT_ERROR(lc_directory_create_all(three, 0700), LC_ERR_IO, 0);
+    lc_fault_reset();
+    /* A mode outside 07777 makes no system call. */
+    int64_t any = fail_calls(SYS_mkdirat, 1, 0, LC_ERR_IO);
+    TEST_REQUIRE(any >= 0);
+    ASSERT_ERROR(lc_directory_create_all(HELPER_DIR "/d", 010000), LC_ERR_INVAL, 0);
+    TEST_ASSERT_EQ(lc_fault_hits(any), 0);
+    lc_fault_reset();
+
+    /* lc_file_exists and lc_file_is_directory: statx's error. */
+    static const int32_t stat_errors[] = { LC_ERR_IO, LC_ERR_ACCES, LC_ERR_NOMEM };
+    for (size_t i = 0; i < sizeof stat_errors / sizeof stat_errors[0]; i++) {
+        TEST_REQUIRE(fail_calls(SYS_statx, 1, 2, stat_errors[i]) >= 0);
+        ASSERT_ERROR(lc_file_exists(three), stat_errors[i], 0);
+        ASSERT_ERROR(lc_file_is_directory(three), stat_errors[i], 0);
+        lc_fault_reset();
+    }
+
+    /* lc_directory_is_empty: the open's error, getdents64's on an empty
+     * directory and on one with an entry, and none from the close, which
+     * comes after the answer. */
+    static const struct { int64_t nr; int32_t error; const char *path; } lists[] = {
+        { SYS_openat, LC_ERR_MFILE, HELPER_DIR "/a/b/c" },
+        { SYS_getdents64, LC_ERR_IO, HELPER_DIR "/a/b/c" },
+        { SYS_getdents64, LC_ERR_IO, HELPER_DIR "/a" },
+    };
+    for (size_t i = 0; i < sizeof lists / sizeof lists[0]; i++) {
+        int64_t rule = fail_calls(lists[i].nr, 1, 1, lists[i].error);
+        TEST_REQUIRE(rule >= 0);
+        ASSERT_ERROR(lc_directory_is_empty(lists[i].path), lists[i].error, 0);
+        TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
+        lc_fault_reset();
+    }
+    TEST_REQUIRE(fail_calls(SYS_close, 1, 1, LC_ERR_IO) >= 0);
+    ASSERT_ANSWER(lc_directory_is_empty(three), 1);
+    lc_fault_reset();
+
+    /* lc_file_remove_durable: an unlink that fails leaves the file and
+     * syncs nothing. A sync that fails after the unlink gives its error
+     * with value 1, the file gone; the next call finds no file and syncs
+     * again. */
+    const char *file = HELPER_DIR "/file";
+    TEST_REQUIRE_OK(lc_file_write_all(file, "x", 1));
+    int64_t unlink_rule = fail_calls(SYS_unlinkat, 1, 1, LC_ERR_BUSY);
+    int64_t fsyncs = fail_calls(SYS_fsync, 1, 0, LC_ERR_IO);
+    TEST_REQUIRE(unlink_rule >= 0 && fsyncs >= 0);
+    ASSERT_ERROR(lc_file_remove_durable(file), LC_ERR_BUSY, 0);
+    TEST_ASSERT_EQ(lc_fault_hits(fsyncs), 0);
+    TEST_ASSERT(file_is(file, "x"));
+    ASSERT_ERROR(lc_file_remove_durable(file), LC_ERR_IO, 1);
+    TEST_ASSERT_EQ(lc_fault_hits(fsyncs), 1);
+    ASSERT_ANSWER(lc_file_exists(file), 0);
+    ASSERT_ERROR(lc_file_remove_durable(file), LC_ERR_IO, 0);
+    TEST_ASSERT_EQ(lc_fault_hits(fsyncs), 2);
+    lc_fault_reset();
+    ASSERT_ANSWER(lc_file_remove_durable(file), 0);
+    TEST_REQUIRE_OK(lc_file_write_all(file, "x", 1));
+    TEST_REQUIRE(fail_calls(SYS_openat, 1, 1, LC_ERR_MFILE) >= 0);
+    ASSERT_ERROR(lc_file_remove_durable(file), LC_ERR_MFILE, 1);
+    lc_fault_reset();
+    ASSERT_ANSWER(lc_file_exists(file), 0);
+    helper_dir_remove();
+}
 #endif
 
 int main(int argc, char **argv, char **envp) {
@@ -1836,6 +2325,18 @@ int main(int argc, char **argv, char **envp) {
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_file_write_atomic_fault_steps);
     TEST_RUN(test_file_write_no_sync_makes_no_fsync);
+#endif
+
+    /* File helpers */
+    TEST_RUN(test_file_exists_and_is_directory);
+    TEST_RUN(test_directory_is_empty);
+    TEST_RUN(test_directory_create_all_twice);
+    TEST_RUN(test_directory_create_all_not_a_directory);
+    TEST_RUN(test_directory_create_all_refused);
+    TEST_RUN(test_directory_create_all_race);
+    TEST_RUN(test_file_remove_durable);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_file_helpers_fault_steps);
 #endif
 
     return test_main();

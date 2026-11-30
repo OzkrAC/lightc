@@ -597,6 +597,17 @@ static void case_lc_directory_next(void) {
     (void)lc_directory_next(&d, &e);
 }
 static void case_lc_directory_close(void) { lc_directory d; (void)lc_directory_open(&d, "/"); enter(); lc_directory_close(&d); }
+/*
+ * The file helpers. "/" is there already, so lc_directory_create_all makes
+ * the mkdirat that finds it and the statx that sees a directory, every
+ * call it can make, and changes nothing. A removal of a file that is not
+ * there still syncs its directory, /dev, as lc_file_sync_parent's case does.
+ */
+static void case_lc_file_exists(void) { enter(); (void)lc_file_exists("/dev/null"); }
+static void case_lc_file_is_directory(void) { enter(); (void)lc_file_is_directory("/dev"); }
+static void case_lc_directory_is_empty(void) { enter(); (void)lc_directory_is_empty("/dev"); }
+static void case_lc_directory_create_all(void) { enter(); (void)lc_directory_create_all("/", 0755); }
+static void case_lc_file_remove_durable(void) { enter(); (void)lc_file_remove_durable("/dev/lightc-test-index-none"); }
 
 /* lightc/socket.h */
 
@@ -848,6 +859,8 @@ static const index_case cases[] = {
     CASE(lc_file_get_size), CASE(lc_directory_open), CASE(lc_directory_next), CASE(lc_directory_close),
     CASE(lc_file_stat), CASE(lc_file_stat_at), CASE(lc_file_stat_fd),
     CASE(lc_file_write_all_flags), CASE(lc_file_sync_parent),
+    CASE(lc_file_exists), CASE(lc_file_is_directory), CASE(lc_directory_is_empty),
+    CASE(lc_directory_create_all), CASE(lc_file_remove_durable),
 
     CASE(lc_host_to_network_16), CASE(lc_host_to_network_32), CASE(lc_network_to_host_16),
     CASE(lc_network_to_host_32), CASE(lc_socket_address_create), CASE(lc_socket_address_any),
