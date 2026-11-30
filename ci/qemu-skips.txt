@@ -20,15 +20,21 @@ test_lightio    13
 test_syscall    2
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
-# function under one, so its ten tests that do skip. The eleventh, that every
-# covered function has a case, needs no filter and runs.
-test_index      10
+# function under one, so its eleven tests that do skip. The twelfth, that
+# every covered function has a case, needs no filter and runs.
+test_index      11
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'
 # answers agree with real uses of the features, whatever qemu-user
 # implements, and threads that probe at once agree.
 test_probe      6
+
+# test_process stands in for a kernel without pidfds, or without waitid,
+# with a seccomp filter, so its three tests that install one skip. The
+# others run: qemu-user has pidfd_open, pidfd_send_signal and
+# waitid(P_PIDFD), and passes them to the host's kernel.
+test_process    3
 
 # qemu-user's clone refuses CLONE_NEWUSER and the other namespace flags, so
 # every test of test_sandbox, each of which runs in a sandbox of

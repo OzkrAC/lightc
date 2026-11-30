@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (587 tests in 35 suites)
+ninja test           # build and run the test suites (608 tests in 36 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork stress test (tests/stress_fork.c)
@@ -89,6 +89,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `log.h` | Leveled logging with plain text and JSON output |
 | `signal.h` | Signal handling (portable across x86_64/aarch64) |
 | `event.h` | Event counters on `eventfd`: a write adds to a 64-bit counter and a read takes it, to wake a thread or an event loop, from a signal handler too; close-on-exec unless asked otherwise, as are `signal.h`'s signalfd and `time.h`'s timerfd |
+| `process.h` | Processes by pidfd: `lc_pidfd_open`, and `lc_pidfd_send_signal`, which never signals a process that took the pid over; waits that reap a child through its pidfd (`lc_process_wait`) or by pid (`lc_process_wait_pid`) and decode how it ended into an `lc_wait_status`, its exit status or the signal that killed it and whether it dumped core, and `lc_wait_status_exit_code`, the exit status a shell gives it |
 | `lifecycle.h` | `atexit` handler chain with SIGTERM integration, and `lc_atfork`'s hooks around each fork |
 | `library.h` | Runtime shared library loading (ELF parser; self-contained libraries without TLS) |
 | `fault.h` | Fault rules that make chosen system calls fail, and chaos points: only in the faultinject build, and empty in the others |

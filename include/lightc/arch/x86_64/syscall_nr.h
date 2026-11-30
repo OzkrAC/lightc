@@ -67,6 +67,7 @@
 #define SYS_clock_nanosleep   230  /* 4 args */
 #define SYS_exit_group        231  /* 1 arg */
 #define SYS_tgkill            234  /* 3 args */
+#define SYS_waitid            247  /* 5 args */
 #define SYS_openat            257  /* 4 args */
 #define SYS_mkdirat           258  /* 3 args */
 #define SYS_mknodat           259  /* 4 args */
@@ -88,6 +89,7 @@
 #define SYS_renameat2         316  /* 5 args */
 #define SYS_seccomp           317  /* 3 args */
 #define SYS_statx             332  /* 5 args */
+#define SYS_pidfd_send_signal 424  /* 4 args */
 #define SYS_io_uring_setup    425  /* 2 args */
 #define SYS_io_uring_enter    426  /* 6 args */
 #define SYS_io_uring_register 427  /* 4 args */

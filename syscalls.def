@@ -175,6 +175,11 @@ syscall close_range        436     436      3    # 5.9
 syscall openat2            437     437      4    # 5.6
 syscall mount_setattr      442     442      5    # 5.12
 
+# process descriptors and waitid (<lightc/process.h>, and their wrappers in
+# <lightc/syscall.h>); pidfd_open is with the probes above
+syscall pidfd_send_signal  424     424      4    # 5.1
+syscall waitid             247     95       5
+
 # fault injection: the chaos points of the faultinject build (src/fault.c)
 syscall sched_yield        24      124      0
 

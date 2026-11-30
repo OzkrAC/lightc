@@ -163,6 +163,8 @@ T lc_mutex_try_lock
 T lc_mutex_unlock
 T lc_on_crash
 T lc_on_shutdown
+T lc_pidfd_open
+T lc_pidfd_send_signal
 T lc_powf
 T lc_print_byte_hex
 T lc_print_char
@@ -174,6 +176,8 @@ T lc_print_signed
 T lc_print_string
 T lc_print_unsigned
 T lc_probe_kernel
+T lc_process_wait
+T lc_process_wait_pid
 T lc_reader_create
 T lc_reader_destroy
 T lc_reader_is_end
@@ -298,6 +302,7 @@ T lc_tls_get
 T lc_tls_key_create
 T lc_tls_key_create_with_destructor
 T lc_tls_set
+T lc_wait_status_exit_code
 T lc_writer_create
 T lc_writer_destroy
 T lc_writer_flush

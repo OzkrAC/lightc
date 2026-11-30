@@ -210,6 +210,17 @@ lightc/probe.h: typedef enum { LC_KFEAT_MOUNT_SETATTR = 8, ... } lc_kernel_featu
 lightc/probe.h: typedef enum { LC_KFEAT_OPENAT2 = 3, ... } lc_kernel_feature;
 lightc/probe.h: typedef enum { LC_KFEAT_PIDFD = 6, ... } lc_kernel_feature;
 lightc/probe.h: [[nodiscard]] lc_result lc_probe_kernel(lc_kernel_feature feature);
+lightc/process.h: typedef enum { LC_CHILD_CONTINUED = 4, ... } lc_child_state;
+lightc/process.h: typedef enum { LC_CHILD_EXITED = 1, ... } lc_child_state;
+lightc/process.h: typedef enum { LC_CHILD_KILLED = 2, ... } lc_child_state;
+lightc/process.h: typedef enum { LC_CHILD_RUNNING = 0, ... } lc_child_state;
+lightc/process.h: typedef enum { LC_CHILD_STOPPED = 3, ... } lc_child_state;
+lightc/process.h: [[nodiscard]] lc_result lc_pidfd_open(int32_t pid, uint32_t flags);
+lightc/process.h: [[nodiscard]] lc_result lc_pidfd_send_signal(int32_t pidfd, int32_t signal);
+lightc/process.h: [[nodiscard]] lc_result lc_process_wait(int32_t pidfd, uint32_t flags, lc_wait_status *status);
+lightc/process.h: [[nodiscard]] lc_result lc_process_wait_pid(int32_t pid, uint32_t flags, lc_wait_status *status);
+lightc/process.h: typedef struct { ... } lc_wait_status;
+lightc/process.h: [[nodiscard]] int32_t lc_wait_status_exit_code(const lc_wait_status *status);
 lightc/result.h: enum { LC_ERR_2BIG = 7, ... };
 lightc/result.h: enum { LC_ERR_ACCES = 13, ... };
 lightc/result.h: enum { LC_ERR_ADDRINUSE = 98, ... };
@@ -435,6 +446,7 @@ lightc/string.h: [[gnu::pure, gnu::nonnull(1)]] int64_t lc_string_find_byte(cons
 lightc/string.h: [[gnu::pure, gnu::nonnull(1, 3)]] int64_t lc_string_find_substring(const char *haystack, size_t haystack_length, const char *needle, size_t needle_length);
 lightc/string.h: [[gnu::pure, gnu::nonnull(1)]] size_t lc_string_length(const char *str);
 lightc/string.h: [[gnu::pure, gnu::nonnull(1, 3)]] bool lc_string_starts_with(const char *str, size_t str_length, const char *prefix, size_t prefix_length);
+lightc/syscall.h: typedef struct { ... } lc_child_info;
 lightc/syscall.h: static inline lc_sysret lc_kernel_advise_memory(void *addr, size_t len, int32_t advice);
 lightc/syscall.h: static inline lc_sysret lc_kernel_chdir(const char *path);
 lightc/syscall.h: static inline lc_sysret lc_kernel_clock_sleep(int32_t clock_id, int32_t flags, const lc_timespec *request, lc_timespec *remaining);
@@ -468,6 +480,8 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_mknodat(int32_t dirfd, const
 lightc/syscall.h: static inline lc_sysret lc_kernel_mount(const char *source, const char *target, const char *fstype, uint64_t flags, const void *data);
 lightc/syscall.h: static inline lc_sysret lc_kernel_open_file(const char *path, int32_t flags, int32_t mode);
 lightc/syscall.h: static inline lc_sysret lc_kernel_open_file_at(int32_t dirfd, const char *path, int32_t flags, int32_t mode);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_pidfd_open(int32_t pid, uint32_t flags);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_pidfd_send_signal(int32_t pidfd, int32_t signal, const lc_queued_signal *info, uint32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_pivot_root(const char *new_root, const char *put_old);
 lightc/syscall.h: static inline lc_sysret lc_kernel_prctl(int32_t option, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5);
 lightc/syscall.h: static inline lc_sysret lc_kernel_protect_memory(void *addr, size_t len, int32_t prot);
@@ -502,8 +516,11 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_unlinkat(int32_t dirfd, cons
 lightc/syscall.h: static inline lc_sysret lc_kernel_unmap_memory(void *addr, size_t len);
 lightc/syscall.h: static inline lc_sysret lc_kernel_unshare(int32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_wait_for_child(int32_t pid, int32_t *status, int32_t options);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_waitid(int32_t idtype, int32_t id, lc_child_info *info, int32_t options, lc_resource_usage *usage);
 lightc/syscall.h: static inline lc_sysret lc_kernel_write_all(int32_t fd, const void *buf, size_t count);
 lightc/syscall.h: static inline lc_sysret lc_kernel_write_bytes(int32_t fd, const void *buf, size_t count);
+lightc/syscall.h: typedef struct { ... } lc_queued_signal;
+lightc/syscall.h: typedef struct { ... } lc_resource_usage;
 lightc/syscall.h: typedef struct lc_signal_info { ... } lc_signal_info;
 lightc/syscall.h: typedef struct { ... } lc_signal_stack;
 lightc/syscall.h: lc_sysret lc_syscall0(int64_t nr);

@@ -246,6 +246,170 @@ static inline lc_sysret lc_kernel_create_session(void) {
     return lc_syscall0(SYS_setsid);
 }
 
+/* --- Process descriptors and waitid --- */
+
+/*
+ * A pidfd is a file descriptor for one process, whatever later becomes of
+ * its pid: a signal sent through it never reaches a process that took the
+ * pid over, and a wait through it reaps that one child. It reads as ready
+ * once the process has ended, and every pidfd is close-on-exec.
+ * pidfd_send_signal is from Linux 5.1, pidfd_open from 5.3, waitid's
+ * P_PIDFD from 5.4 and PIDFD_NONBLOCK from 5.10, so every kernel lightc
+ * runs on has them, but a seccomp filter can take them away:
+ * lc_probe_kernel(LC_KFEAT_PIDFD) tests pidfd_open. <lightc/process.h>
+ * has the module's forms, which decode how a child ended.
+ */
+
+/* pidfd_open's flag, O_NONBLOCK's value: a waitid(P_PIDFD) of a child that
+ * has not changed state gives -EAGAIN instead of waiting */
+#define PIDFD_NONBLOCK  04000
+
+/* waitid's idtype: what its id names */
+#define P_ALL    0   /* any child; id is not read */
+#define P_PID    1   /* the child whose pid is id */
+#define P_PGID   2   /* any child in the process group id, or the caller's for 0 */
+#define P_PIDFD  3   /* the child that the pidfd id refers to */
+
+/* waitid's options: which changes of state to report, at least one of the
+ * first three, with WNOHANG, as for wait4, and WNOWAIT */
+#define WSTOPPED    0x00000002   /* stopped by a signal */
+#define WEXITED     0x00000004   /* ended */
+#define WCONTINUED  0x00000008   /* continued by SIGCONT */
+#define WNOWAIT     0x01000000   /* left waitable: the next wait reports it again */
+
+/* The si_code of a child's siginfo: how it changed state */
+#define CLD_EXITED     1   /* it exited, and status is its exit status */
+#define CLD_KILLED     2   /* the signal in status killed it */
+#define CLD_DUMPED     3   /* the signal in status killed it, and it dumped core */
+#define CLD_TRAPPED    4   /* it is traced, and stopped for its tracer */
+#define CLD_STOPPED    5   /* the signal in status stopped it */
+#define CLD_CONTINUED  6   /* SIGCONT, in status, continued it */
+
+/* The si_code of a queued signal, which sigqueue sends: a siginfo that
+ * pidfd_send_signal passes to another process needs a code below 0 */
+#define SI_QUEUE  (-1)
+
+/*
+ * The kernel's siginfo_t, 128 bytes on both arches, as waitid fills it for
+ * a child: it writes signal, error, code, pid, uid and status, and nothing
+ * else. signal is SIGCHLD, or 0 when WNOHANG found no child to report, and
+ * the other five are then 0 too. code is a CLD_* value, pid is the child's
+ * in the caller's pid namespace and uid its real uid. status is the exit
+ * status, 0 to 255, for CLD_EXITED, and the signal for the other codes,
+ * which for a tracer's CLD_TRAPPED can have ptrace's bits above it.
+ */
+typedef struct {
+    int32_t  signal;
+    int32_t  error;
+    int32_t  code;
+    int32_t  _pad0;
+    int32_t  pid;
+    uint32_t uid;
+    int32_t  status;
+    uint8_t  _pad[100];
+} lc_child_info;
+
+_Static_assert(sizeof(lc_child_info) == 128, "lc_child_info must be 128 bytes");
+
+/*
+ * The kernel's siginfo_t, 128 bytes on both arches, as a queued signal
+ * carries it, for pidfd_send_signal. signal must be the signal the call
+ * sends, or it gives -EINVAL. For a process other than the caller, code
+ * must be below 0, as SI_QUEUE is, or it gives -EPERM: the codes from 0 up
+ * are the kernel's own. pid and uid are the sender's, as the receiver sees
+ * them, which the kernel does not check. value is the signal's sigval: the
+ * receiver reads all of it as si_ptr and its low 32 bits as si_int, as
+ * both arches are little-endian.
+ */
+typedef struct {
+    int32_t  signal;
+    int32_t  error;
+    int32_t  code;
+    int32_t  _pad0;
+    int32_t  pid;
+    uint32_t uid;
+    uint64_t value;
+    uint8_t  _pad[96];
+} lc_queued_signal;
+
+_Static_assert(sizeof(lc_queued_signal) == 128, "lc_queued_signal must be 128 bytes");
+
+/*
+ * The kernel's struct rusage, 144 bytes on both arches: the resources a
+ * process used. The times are seconds and microseconds of CPU time, in
+ * user mode and in the kernel, and max_resident_kib the largest resident
+ * set, in KiB, which since Linux 6.2 the kernel sums only roughly from
+ * counters per CPU, so a small process can show 0. Linux keeps shared_kib,
+ * data_kib, stack_kib, swaps, messages_sent, messages_received and signals
+ * at 0.
+ */
+typedef struct {
+    int64_t user_seconds;
+    int64_t user_microseconds;
+    int64_t system_seconds;
+    int64_t system_microseconds;
+    int64_t max_resident_kib;
+    int64_t shared_kib;
+    int64_t data_kib;
+    int64_t stack_kib;
+    int64_t minor_faults;
+    int64_t major_faults;
+    int64_t swaps;
+    int64_t blocks_in;
+    int64_t blocks_out;
+    int64_t messages_sent;
+    int64_t messages_received;
+    int64_t signals;
+    int64_t voluntary_switches;
+    int64_t involuntary_switches;
+} lc_resource_usage;
+
+_Static_assert(sizeof(lc_resource_usage) == 144, "lc_resource_usage must be 144 bytes");
+
+/*
+ * Open a pidfd for the process pid, as pidfd_open does. Returns the fd,
+ * which is close-on-exec. flags is 0 or PIDFD_NONBLOCK; Linux 6.9 adds
+ * PIDFD_THREAD, which lightc does not name. A process that has ended keeps
+ * its pid until it is reaped, so a parent can open one for its child until
+ * it waits for it. -ESRCH when no process has pid, and -EINVAL for a pid
+ * of 0 or less, or, before 6.9, a thread that is not its process's first.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_pidfd_open(int32_t pid, uint32_t flags) {
+    return lc_syscall2(SYS_pidfd_open, pid, flags);
+}
+
+/*
+ * Send signal to the process that pidfd refers to, as pidfd_send_signal
+ * does. With info NULL the receiver sees a kill from the caller; else
+ * *info is the siginfo it sees, as lc_queued_signal says. flags is 0;
+ * Linux 6.9 adds flags that choose a thread or a process group, which
+ * lightc does not name. Signal 0 sends none and only checks that the
+ * process is there: -ESRCH once it has been reaped. pidfd may also be a
+ * /proc/<pid> directory; another fd gives -EBADF.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_pidfd_send_signal(int32_t pidfd, int32_t signal,
+                                                                 const lc_queued_signal *info,
+                                                                 uint32_t flags) {
+    return lc_syscall4(SYS_pidfd_send_signal, pidfd, signal, (int64_t)info, flags);
+}
+
+/*
+ * Wait for a child of the caller to change state, as waitid does. idtype
+ * and id say which: P_PID and its pid, P_PIDFD and a pidfd of it, P_PGID
+ * and a process group, or P_ALL. options has WEXITED, WSTOPPED or
+ * WCONTINUED, at least one, for the changes to report, and WNOHANG and
+ * WNOWAIT as needed. Returns 0, with *info filled unless info is NULL, and
+ * *usage, unless NULL, with what the child used, its own and that of the
+ * children it reaped; WNOHANG with no child to report sets info->signal
+ * to 0 and leaves *usage alone. A child reported as ended is reaped,
+ * unless options has WNOWAIT. -ECHILD when there is no such child to wait
+ * for, -EAGAIN for a pidfd opened with PIDFD_NONBLOCK without WNOHANG.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_waitid(int32_t idtype, int32_t id, lc_child_info *info,
+                                                      int32_t options, lc_resource_usage *usage) {
+    return lc_syscall5(SYS_waitid, idtype, id, (int64_t)info, options, (int64_t)usage);
+}
+
 /* --- File I/O --- */
 
 /* Open `path`, relative to the current directory. Returns the fd. */

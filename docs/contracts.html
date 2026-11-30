@@ -81,6 +81,7 @@ A signal handler may call a clone-safe function when the objects it passes are n
 | `lc_print_*`, `lc_file_read_all`, `lc_file_write_all` | go on, as they read and write with the three above | `test_syscall`: `test_read_write_retry_eintr` |
 | `lc_socket_*` | returns `LC_ERR_INTR` | `test_signal`: `test_signal_handle_no_restart` |
 | `lc_event_fd_read`, `lc_event_fd_write`, `lc_signal_fd_read`, `lc_timer_fd_read` | return `LC_ERR_INTR`: the caller decides | `test_fd`: `test_waits_end_with_intr` |
+| `lc_process_wait`, `lc_process_wait_pid` | return `LC_ERR_INTR` and reap nothing: the caller decides whether to wait again | `test_process`: `test_waits_end_with_intr` |
 | `lc_reader` | its refill reads again: a signal is not the end of the stream | `test_io`: `test_io_reader_eintr` |
 | `lc_writer` | its flush goes on | `test_io`: `test_writer_flush_retries_eintr` |
 | `lc_log` | writes the rest of the line | `test_log`: `test_log_short_write_finishes_line` |
@@ -109,6 +110,7 @@ A `write(2)` to a pipe, or to a socket, whose reading end has closed still raise
 | Plugins: the fd `lc_library_open` holds while it reads the file. | `regress/LIB-cloexec` |
 | Rings: the fd of `lc_async_ring_create`, as the kernel makes every io_uring fd. | `test_async`: `test_async_ring_fd_close_on_exec` |
 | Event counters, signals and timers: the fds of `lc_event_fd_create`, `lc_signal_fd_create` and `lc_timer_fd_create`. `LC_EVENT_FD_INHERIT`, `LC_SIGNAL_FD_INHERIT` and `LC_TIMER_FD_INHERIT` opt one out, as `LC_SOCK_INHERIT` does a socket. Each is blocking unless its `LC_*_FD_NONBLOCK` flag is given. | `test_fd`: `test_fds_close_on_exec_unless_inherit` |
+| Pidfds: the fd of `lc_pidfd_open`, as the kernel makes every pidfd. It is blocking unless `LC_PIDFD_NONBLOCK` is given. | `test_process`: `test_pidfd_open_flags` |
 | Loops: a lightio loop's ring, and the eventfd by which `lio_loop_stop` wakes it, each worker's of `lio_loop_run_threaded` too. The call closes its workers' as it returns, and `lio_loop_destroy` the loop's. | `test_lightio`: `test_lightio_loop_fds` |
 
 The `lc_kernel_*` wrappers pass the flags the caller gives, as the system call does: `lc_kernel_open_file(path, O_RDONLY, 0)` is not close-on-exec.
@@ -201,6 +203,7 @@ lightc 0.2.0 needs Linux 5.10 or later, on x86_64 or aarch64. 5.10 is the oldest
 | `IORING_FEAT_NODROP` | 5.5 | `lc_async_ring_create` fails with `LC_ERR_OPNOTSUPP` without it, as a full completion queue would drop completions |
 | `IORING_OP_READ`, `IORING_OP_WRITE`, `IORING_OP_SEND`, `IORING_OP_RECV` | 5.6 | the ring's reads, writes, sends and receives, and lightio |
 | `faccessat2` | 5.8 | `lc_kernel_faccessat2` |
+| `waitid` with `P_PIDFD`, and `pidfd_open`'s `PIDFD_NONBLOCK` | 5.4 and 5.10 | `lc_process_wait`, and `lc_pidfd_open` with `LC_PIDFD_NONBLOCK` |
 
 Two system calls lightc can make are newer than 5.10: `fchmodat2`, from 6.6, and `mount_setattr`, from 5.12. And a call the kernel has can still be taken away: a seccomp filter can answer it with `ENOSYS`, as container runtimes do for `clone3`, or with `EPERM`, and the sysctl `kernel.io_uring_disabled`, from 6.6, can forbid io_uring.
 
@@ -215,7 +218,7 @@ Two system calls lightc can make are newer than 5.10: `fchmodat2`, from 6.6, and
 | `openat2` | `OPENAT2` | 5.6 | nothing in lightc uses it | `test_probe`: `test_each_probe_is_absent_under_enosys` |
 | `close_range` | `CLOSE_RANGE` | 5.9 | nothing in lightc uses it | as above |
 | `clone3` | `CLONE3` | 5.3 | nothing in lightc uses it | as above |
-| `pidfd_open` | `PIDFD` | 5.3 | nothing in lightc uses it | as above |
+| `pidfd_open` | `PIDFD` | 5.3 | `lc_pidfd_open` fails with `LC_ERR_NOSYS` or `LC_ERR_PERM`, as does `lc_pidfd_send_signal` where `pidfd_send_signal`, from 5.1, is taken too, which this probe does not test: neither falls back to a pid, which another process could take over. `lc_process_wait_pid` waits by pid, with no pidfd | `test_process`: `test_without_pidfds_under_enosys`, `test_without_pidfds_under_eperm` |
 | The mount API: `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount` and `fspick` | `MOUNT_API` | 5.2 | nothing in lightc uses it; absent when any one of the six is | as above |
 | `mount_setattr` | `MOUNT_SETATTR` | 5.12 | nothing in lightc uses it. It is a feature of its own, as 5.10 and 5.11 have the rest of the mount API without it | as above |
 | io_uring: `io_uring_setup`, and that `kernel.io_uring_disabled` lets this process create rings | `IO_URING` | 5.1; the ring needs 5.6, as above | `lc_async_ring_create` fails with the errno of `io_uring_setup`, such as `LC_ERR_NOSYS` or `LC_ERR_PERM`, and `lio_loop_create` returns `NULL`: lightc has no other way to do their I/O | `test_probe`: `test_rings_without_io_uring` |

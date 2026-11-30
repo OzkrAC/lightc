@@ -25,6 +25,15 @@ lc_barrier size 12 align 4
 lc_barrier.count offset 0 size 4: _Atomic(uint32_t)
 lc_barrier.phase offset 4 size 4: _Atomic(uint32_t)
 lc_barrier.threshold offset 8 size 4: uint32_t
+lc_child_info size 128 align 4
+lc_child_info.signal offset 0 size 4: int32_t
+lc_child_info.error offset 4 size 4: int32_t
+lc_child_info.code offset 8 size 4: int32_t
+lc_child_info._pad0 offset 12 size 4: int32_t
+lc_child_info.pid offset 16 size 4: int32_t
+lc_child_info.uid offset 20 size 4: uint32_t
+lc_child_info.status offset 24 size 4: int32_t
+lc_child_info._pad offset 28 size 100: uint8_t[100]
 lc_condvar size 4 align 4
 lc_condvar.seq offset 0 size 4: _Atomic(uint32_t)
 lc_coroutine size 216 align 8
@@ -150,6 +159,15 @@ lc_mutex size 4 align 4
 lc_mutex.state offset 0 size 4: _Atomic(uint32_t)
 lc_once size 4 align 4
 lc_once.state offset 0 size 4: _Atomic(uint32_t)
+lc_queued_signal size 128 align 8
+lc_queued_signal.signal offset 0 size 4: int32_t
+lc_queued_signal.error offset 4 size 4: int32_t
+lc_queued_signal.code offset 8 size 4: int32_t
+lc_queued_signal._pad0 offset 12 size 4: int32_t
+lc_queued_signal.pid offset 16 size 4: int32_t
+lc_queued_signal.uid offset 20 size 4: uint32_t
+lc_queued_signal.value offset 24 size 8: uint64_t
+lc_queued_signal._pad offset 32 size 96: uint8_t[96]
 lc_reader size 48 align 8
 lc_reader.fd offset 0 size 4: int32_t
 lc_reader.buffer offset 8 size 8: uint8_t *
@@ -158,6 +176,25 @@ lc_reader.filled offset 24 size 8: size_t
 lc_reader.position offset 32 size 8: size_t
 lc_reader.end_of_file offset 40 size 1: bool
 lc_reader.error offset 44 size 4: int32_t
+lc_resource_usage size 144 align 8
+lc_resource_usage.user_seconds offset 0 size 8: int64_t
+lc_resource_usage.user_microseconds offset 8 size 8: int64_t
+lc_resource_usage.system_seconds offset 16 size 8: int64_t
+lc_resource_usage.system_microseconds offset 24 size 8: int64_t
+lc_resource_usage.max_resident_kib offset 32 size 8: int64_t
+lc_resource_usage.shared_kib offset 40 size 8: int64_t
+lc_resource_usage.data_kib offset 48 size 8: int64_t
+lc_resource_usage.stack_kib offset 56 size 8: int64_t
+lc_resource_usage.minor_faults offset 64 size 8: int64_t
+lc_resource_usage.major_faults offset 72 size 8: int64_t
+lc_resource_usage.swaps offset 80 size 8: int64_t
+lc_resource_usage.blocks_in offset 88 size 8: int64_t
+lc_resource_usage.blocks_out offset 96 size 8: int64_t
+lc_resource_usage.messages_sent offset 104 size 8: int64_t
+lc_resource_usage.messages_received offset 112 size 8: int64_t
+lc_resource_usage.signals offset 120 size 8: int64_t
+lc_resource_usage.voluntary_switches offset 128 size 8: int64_t
+lc_resource_usage.involuntary_switches offset 136 size 8: int64_t
 lc_result size 16 align 8
 lc_result.value offset 0 size 8: int64_t
 lc_result.error offset 8 size 4: int32_t
@@ -233,6 +270,11 @@ lc_timer_spec.value offset 16 size 16: lc_timespec
 lc_timespec size 16 align 8
 lc_timespec.seconds offset 0 size 8: int64_t
 lc_timespec.nanoseconds offset 8 size 8: int64_t
+lc_wait_status size 16 align 4
+lc_wait_status.state offset 0 size 4: lc_child_state
+lc_wait_status.code offset 4 size 4: int32_t
+lc_wait_status.signal offset 8 size 4: int32_t
+lc_wait_status.core_dumped offset 12 size 1: bool
 lc_writer size 32 align 8
 lc_writer.fd offset 0 size 4: int32_t
 lc_writer.error offset 4 size 4: int32_t

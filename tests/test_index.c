@@ -38,6 +38,7 @@
 #include <lightc/memory.h>
 #include <lightc/print.h>
 #include <lightc/probe.h>
+#include <lightc/process.h>
 #include <lightc/signal.h>
 #include <lightc/socket.h>
 #include <lightc/string.h>
@@ -507,6 +508,14 @@ static void case_lc_kernel_set_signal_stack(void) { lc_signal_stack old; enter()
 static void case_lc_kernel_create_event_fd(void) { enter(); (void)lc_kernel_create_event_fd(0, EFD_CLOEXEC); }
 static void case_lc_kernel_sync_file(void) { enter(); (void)lc_kernel_sync_file(-1); }
 static void case_lc_kernel_renameat2(void) { enter(); (void)lc_kernel_renameat2(-1, "x", -1, "y", 0); }
+static void case_lc_kernel_pidfd_open(void) { enter(); (void)lc_kernel_pidfd_open(-1, 0); }
+static void case_lc_kernel_pidfd_send_signal(void) { enter(); (void)lc_kernel_pidfd_send_signal(-1, 0, NULL, 0); }
+static void case_lc_kernel_waitid(void) {
+    lc_child_info info;
+    lc_resource_usage usage;
+    enter();
+    (void)lc_kernel_waitid(P_ALL, 0, &info, WEXITED | WNOHANG, &usage);
+}
 
 /* lightc/io.h */
 
@@ -735,6 +744,19 @@ static int32_t event_fd(uint32_t initial) { return (int32_t)lc_event_fd_create(i
 static void case_lc_event_fd_create(void) { enter(); (void)lc_event_fd_create(0, 0); }
 static void case_lc_event_fd_write(void) { int32_t fd = event_fd(0); enter(); (void)lc_event_fd_write(fd, 1); }
 static void case_lc_event_fd_read(void) { int32_t fd = event_fd(1); uint64_t n; enter(); (void)lc_event_fd_read(fd, &n); }
+/* lightc/process.h: the case's child has no child of its own, so each
+ * wait gives LC_ERR_CHILD at once, and fd -1 is no pidfd. */
+
+static void case_lc_pidfd_open(void) { enter(); (void)lc_pidfd_open(-1, 0); }
+static void case_lc_pidfd_send_signal(void) { enter(); (void)lc_pidfd_send_signal(-1, 0); }
+static void case_lc_process_wait(void) { lc_wait_status s; enter(); (void)lc_process_wait(-1, LC_WAIT_NOHANG, &s); }
+static void case_lc_process_wait_pid(void) { lc_wait_status s; enter(); (void)lc_process_wait_pid(-1, LC_WAIT_NOHANG, &s); }
+static void case_lc_wait_status_exit_code(void) {
+    lc_wait_status s = { LC_CHILD_KILLED, 0, LC_SIGTERM, false };
+    enter();
+    (void)lc_wait_status_exit_code(&s);
+}
+
 /* lightc/memory.h: the startup data is the child's copy of the suite's,
  * which _start initialized. Each case of an arena function makes its own
  * arena first. lc_runtime_init gets a stack of its own, which it keeps a
@@ -816,6 +838,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_create_timer_fd), CASE(lc_kernel_set_timer_fd), CASE(lc_kernel_send_thread_signal),
     CASE(lc_kernel_set_signal_stack), CASE(lc_kernel_create_event_fd),
     CASE(lc_kernel_sync_file), CASE(lc_kernel_renameat2),
+    CASE(lc_kernel_pidfd_open), CASE(lc_kernel_pidfd_send_signal), CASE(lc_kernel_waitid),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -861,6 +884,8 @@ static const index_case cases[] = {
     CASE(lc_probe_kernel),
 
     CASE(lc_event_fd_create), CASE(lc_event_fd_write), CASE(lc_event_fd_read),
+    CASE(lc_pidfd_open), CASE(lc_pidfd_send_signal), CASE(lc_process_wait), CASE(lc_process_wait_pid),
+    CASE(lc_wait_status_exit_code),
     CASE(lc_runtime_page_size), CASE(lc_runtime_init), CASE(lc_runtime_argc), CASE(lc_runtime_argv),
     CASE(lc_runtime_envp), CASE(lc_auxv_get), CASE(lc_env_get), CASE(lc_allocate_pages),
     CASE(lc_free_pages), CASE(lc_arena_create), CASE(lc_arena_destroy), CASE(lc_arena_allocate),
@@ -877,6 +902,7 @@ static const char *const covered[] = {
     "lightc/probe.h",
     "lightc/event.h",
     "lightc/memory.h",
+    "lightc/process.h",
 };
 
 /* --- Running a case --- */
@@ -1044,6 +1070,7 @@ static void test_log_h(void)      { check_header("lightc/log.h"); }
 static void test_probe_h(void)    { check_header("lightc/probe.h"); }
 static void test_event_h(void)    { check_header("lightc/event.h"); }
 static void test_memory_h(void)   { check_header("lightc/memory.h"); }
+static void test_process_h(void)  { check_header("lightc/process.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1101,5 +1128,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_probe_h);
     TEST_RUN(test_event_h);
     TEST_RUN(test_memory_h);
+    TEST_RUN(test_process_h);
     return test_main();
 }

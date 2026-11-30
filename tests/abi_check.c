@@ -64,6 +64,8 @@
 #include <linux/io_uring.h>  /* struct io_uring_sqe, IORING_* */
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
 #include <linux/mount.h>     /* MS_* */
+#include <linux/pidfd.h>     /* PIDFD_NONBLOCK */
+#include <linux/resource.h>  /* struct rusage */
 #include <linux/sched.h>     /* CLONE_* */
 #include <linux/signal.h>    /* SS_ONSTACK, SS_DISABLE */
 #include <linux/signalfd.h>  /* SFD_*, struct signalfd_siginfo */
@@ -103,6 +105,13 @@
     X(EFD_SEMAPHORE) X(EFD_CLOEXEC) X(EFD_NONBLOCK) X(TFD_CLOEXEC)          \
     X(TFD_NONBLOCK) X(TFD_TIMER_ABSTIME) X(TFD_TIMER_CANCEL_ON_SET)         \
     X(SS_ONSTACK) X(SS_DISABLE)                                             \
+    /* <lightc/syscall.h>: pidfd_open's flag, waitid's idtypes and          \
+     * options (<linux/pidfd.h>, <linux/wait.h>), and the si_codes of a     \
+     * child's siginfo and of a queued signal (<asm/siginfo.h>) */          \
+    X(PIDFD_NONBLOCK) X(P_ALL) X(P_PID) X(P_PGID) X(P_PIDFD) X(WSTOPPED)    \
+    X(WEXITED) X(WCONTINUED) X(WNOWAIT) X(CLD_EXITED) X(CLD_KILLED)         \
+    X(CLD_DUMPED) X(CLD_TRAPPED) X(CLD_STOPPED) X(CLD_CONTINUED)            \
+    X(SI_QUEUE)                                                             \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -163,6 +172,10 @@
     X(LC_TIMER_FD_ABSOLUTE, TFD_TIMER_ABSTIME)                              \
     X(LC_EVENT_FD_NONBLOCK, EFD_NONBLOCK)                                   \
     X(LC_EVENT_FD_SEMAPHORE, EFD_SEMAPHORE)                                 \
+    /* <lightc/process.h>: lc_pidfd_open's flag and the wait flags */       \
+    X(LC_PIDFD_NONBLOCK, PIDFD_NONBLOCK) X(LC_WAIT_NOHANG, WNOHANG)         \
+    X(LC_WAIT_STOPPED, WSTOPPED) X(LC_WAIT_CONTINUED, WCONTINUED)           \
+    X(LC_WAIT_NOWAIT, WNOWAIT)                                              \
     /* <lightc/socket.h> */                                                 \
     X(LC_IPPROTO_TCP, IPPROTO_TCP) X(LC_IPPROTO_UDP, IPPROTO_UDP)           \
     X(LC_SOL_SOCKET, SOL_SOCKET) X(LC_SO_REUSEADDR, SO_REUSEADDR)           \
@@ -509,6 +522,22 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef ELF64_ST_TYPE
 #undef ELF64_R_SYM
 #undef ELF64_R_TYPE
+#undef PIDFD_NONBLOCK
+#undef P_ALL
+#undef P_PID
+#undef P_PGID
+#undef P_PIDFD
+#undef WSTOPPED
+#undef WEXITED
+#undef WCONTINUED
+#undef WNOWAIT
+#undef CLD_EXITED
+#undef CLD_KILLED
+#undef CLD_DUMPED
+#undef CLD_TRAPPED
+#undef CLD_STOPPED
+#undef CLD_CONTINUED
+#undef SI_QUEUE
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp
@@ -551,6 +580,7 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #include <lightc/event.h>
 #include <lightc/io.h>
 #include <lightc/memory.h>
+#include <lightc/process.h>
 #include <lightc/signal.h>
 #include <lightc/socket.h>
 #include <lightc/syscall.h>
@@ -598,7 +628,7 @@ UAPI_FUNCTIONS(CHECK_FUNCTION)
     X(setresgid) X(io_uring_setup) X(io_uring_enter) X(io_uring_register)   \
     X(open_tree) X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick)   \
     X(pidfd_open) X(clone3) X(close_range) X(openat2) X(mount_setattr)      \
-    X(sched_yield)
+    X(pidfd_send_signal) X(waitid) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)
@@ -857,6 +887,48 @@ SAME_FIELD(struct lightc_iovec, iov_len, struct iovec, iov_len)
  * whose bit n - 1 is signal n: lc_signal_set is one. */
 SAME_SIZE(lc_signal_set, sigset_t)
 AT_OFFSET(lc_signal_set, bits, 0, 8)
+
+/*
+ * waitid writes a child's siginfo_t with the UAPI's si_* names, which are
+ * the fields of _sifields._kill and _sifields._sigchld, and its struct
+ * rusage. pidfd_send_signal reads a queued signal's siginfo_t, whose
+ * fields after si_code are those of _sifields._rt.
+ */
+SAME_SIZE(lc_child_info, siginfo_t)
+SAME_FIELD(lc_child_info, signal, siginfo_t, si_signo)
+SAME_FIELD(lc_child_info, error, siginfo_t, si_errno)
+SAME_FIELD(lc_child_info, code, siginfo_t, si_code)
+SAME_FIELD(lc_child_info, pid, siginfo_t, si_pid)
+SAME_FIELD(lc_child_info, uid, siginfo_t, si_uid)
+SAME_FIELD(lc_child_info, status, siginfo_t, si_status)
+
+SAME_SIZE(lc_queued_signal, siginfo_t)
+SAME_FIELD(lc_queued_signal, signal, siginfo_t, si_signo)
+SAME_FIELD(lc_queued_signal, error, siginfo_t, si_errno)
+SAME_FIELD(lc_queued_signal, code, siginfo_t, si_code)
+SAME_FIELD(lc_queued_signal, pid, siginfo_t, _sifields._rt._pid)
+SAME_FIELD(lc_queued_signal, uid, siginfo_t, _sifields._rt._uid)
+SAME_FIELD(lc_queued_signal, value, siginfo_t, si_value)
+
+SAME_SIZE(lc_resource_usage, struct rusage)
+SAME_FIELD(lc_resource_usage, user_seconds, struct rusage, ru_utime.tv_sec)
+SAME_FIELD(lc_resource_usage, user_microseconds, struct rusage, ru_utime.tv_usec)
+SAME_FIELD(lc_resource_usage, system_seconds, struct rusage, ru_stime.tv_sec)
+SAME_FIELD(lc_resource_usage, system_microseconds, struct rusage, ru_stime.tv_usec)
+SAME_FIELD(lc_resource_usage, max_resident_kib, struct rusage, ru_maxrss)
+SAME_FIELD(lc_resource_usage, shared_kib, struct rusage, ru_ixrss)
+SAME_FIELD(lc_resource_usage, data_kib, struct rusage, ru_idrss)
+SAME_FIELD(lc_resource_usage, stack_kib, struct rusage, ru_isrss)
+SAME_FIELD(lc_resource_usage, minor_faults, struct rusage, ru_minflt)
+SAME_FIELD(lc_resource_usage, major_faults, struct rusage, ru_majflt)
+SAME_FIELD(lc_resource_usage, swaps, struct rusage, ru_nswap)
+SAME_FIELD(lc_resource_usage, blocks_in, struct rusage, ru_inblock)
+SAME_FIELD(lc_resource_usage, blocks_out, struct rusage, ru_oublock)
+SAME_FIELD(lc_resource_usage, messages_sent, struct rusage, ru_msgsnd)
+SAME_FIELD(lc_resource_usage, messages_received, struct rusage, ru_msgrcv)
+SAME_FIELD(lc_resource_usage, signals, struct rusage, ru_nsignals)
+SAME_FIELD(lc_resource_usage, voluntary_switches, struct rusage, ru_nvcsw)
+SAME_FIELD(lc_resource_usage, involuntary_switches, struct rusage, ru_nivcsw)
 
 /*
  * src/kernel.h: the siginfo_t the kernel gives a handler of SA_SIGINFO,

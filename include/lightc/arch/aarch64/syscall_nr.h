@@ -40,6 +40,7 @@
 #define SYS_timerfd_settime   86   /* 4 args */
 #define SYS_exit              93   /* 1 arg */
 #define SYS_exit_group        94   /* 1 arg */
+#define SYS_waitid            95   /* 5 args */
 #define SYS_unshare           97   /* 1 arg */
 #define SYS_futex             98   /* 6 args */
 #define SYS_nanosleep         101  /* 2 args */
@@ -87,6 +88,7 @@
 #define SYS_renameat2         276  /* 5 args */
 #define SYS_seccomp           277  /* 3 args */
 #define SYS_statx             291  /* 5 args */
+#define SYS_pidfd_send_signal 424  /* 4 args */
 #define SYS_io_uring_setup    425  /* 2 args */
 #define SYS_io_uring_enter    426  /* 6 args */
 #define SYS_io_uring_register 427  /* 4 args */
