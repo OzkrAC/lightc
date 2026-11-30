@@ -113,6 +113,12 @@ lc_file_info.reserved offset 136 size 32: uint64_t[4]
 lc_file_time size 16 align 8
 lc_file_time.seconds offset 0 size 8: int64_t
 lc_file_time.nanoseconds offset 8 size 8: int64_t
+lc_flock size 32 align 8
+lc_flock.type offset 0 size 2: int16_t
+lc_flock.whence offset 2 size 2: int16_t
+lc_flock.start offset 8 size 8: int64_t
+lc_flock.length offset 16 size 8: int64_t
+lc_flock.pid offset 24 size 4: int32_t
 lc_format size 32 align 8
 lc_format.buffer offset 0 size 8: char *
 lc_format.capacity offset 8 size 8: size_t
@@ -259,6 +265,19 @@ lc_socket_address6.addr offset 8 size 16: uint8_t[16]
 lc_socket_address6.scope_id offset 24 size 4: uint32_t
 lc_spinlock size 4 align 4
 lc_spinlock.state offset 0 size 4: _Atomic(uint32_t)
+lc_statfs size 120 align 8
+lc_statfs.type offset 0 size 8: uint64_t
+lc_statfs.block_size offset 8 size 8: uint64_t
+lc_statfs.blocks offset 16 size 8: uint64_t
+lc_statfs.blocks_free offset 24 size 8: uint64_t
+lc_statfs.blocks_available offset 32 size 8: uint64_t
+lc_statfs.files offset 40 size 8: uint64_t
+lc_statfs.files_free offset 48 size 8: uint64_t
+lc_statfs.fsid offset 56 size 8: int32_t[2]
+lc_statfs.name_max offset 64 size 8: uint64_t
+lc_statfs.fragment_size offset 72 size 8: uint64_t
+lc_statfs.flags offset 80 size 8: uint64_t
+lc_statfs.spare offset 88 size 32: uint64_t[4]
 lc_thread size 32 align 8
 lc_thread.tid offset 0 size 4: int32_t
 lc_thread.stack_base offset 8 size 8: void *

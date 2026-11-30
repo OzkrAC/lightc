@@ -70,6 +70,66 @@ lc_sysret lc_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3
  * The same on both arches. */
 #define O_EXCL      0200
 
+/*
+ * The other open flags, by the kernel's names. O_ACCMODE masks the access
+ * mode, O_RDONLY, O_WRONLY or O_RDWR, out of a set of flags, such as the
+ * ones fcntl's F_GETFL gives. O_PATH opens a descriptor that only holds the
+ * file: it reads and writes nothing, so it needs no permission on the file
+ * itself and wakes no FIFO or device, and holds a symlink itself with
+ * O_NOFOLLOW. lc_kernel_fchdir, lc_kernel_fstatfs, F_GETFD, F_SETFD and
+ * F_GETFL, lc_file_stat_fd and dirfd of the *at calls take one; read,
+ * write and lc_kernel_fchmod give -EBADF. O_TMPFILE, with O_WRONLY or
+ * O_RDWR, opens a directory to make a file there with no name, which
+ * lc_kernel_linkat can give one. O_TMPFILE holds O_DIRECTORY, so it differs
+ * per arch as that does; the others here are the same on both arches.
+ */
+#define O_ACCMODE   03
+#define O_NOCTTY    0400
+#define O_DSYNC     010000
+#define O_NOATIME   01000000
+#define O_PATH      010000000
+#define O_SYNC      04010000
+#define O_TMPFILE   (020000000 | O_DIRECTORY)
+
+/* Differs per arch, as O_DIRECTORY does. The kernel adds it to every open of
+ * a 64-bit process, so F_GETFL gives it whether the open asked for it or not. */
+#if defined(__x86_64__)
+#define O_LARGEFILE 0100000
+#elif defined(__aarch64__)
+#define O_LARGEFILE 0400000
+#endif
+
+/* A mode's file type, as statx gives it and mknodat takes it: mode &
+ * S_IFMT is one of the seven after it. The same on both arches. */
+#define S_IFMT    0170000
+#define S_IFSOCK  0140000
+#define S_IFLNK   0120000
+#define S_IFREG   0100000
+#define S_IFBLK   0060000
+#define S_IFDIR   0040000
+#define S_IFCHR   0020000
+#define S_IFIFO   0010000
+
+/* A mode's permission bits, as an open with O_CREAT, mkdirat and
+ * lc_kernel_fchmod take them: set-user-id, set-group-id and sticky, then
+ * read, write and execute for the owner (U), the group (G) and the others
+ * (O), each three of them together as S_IRWX*. */
+#define S_ISUID   04000
+#define S_ISGID   02000
+#define S_ISVTX   01000
+#define S_IRWXU   0700
+#define S_IRUSR   0400
+#define S_IWUSR   0200
+#define S_IXUSR   0100
+#define S_IRWXG   070
+#define S_IRGRP   040
+#define S_IWGRP   020
+#define S_IXGRP   010
+#define S_IRWXO   07
+#define S_IROTH   04
+#define S_IWOTH   02
+#define S_IXOTH   01
+
 /* mmap prot */
 #define PROT_NONE   0x0
 #define PROT_READ   0x1
@@ -955,8 +1015,8 @@ static inline lc_sysret lc_kernel_fchownat(int32_t dirfd, const char *path,
  * To refuse symlinks before 6.6, do what glibc does: open path with
  * O_PATH | O_NOFOLLOW | O_CLOEXEC, fstat the fd and stop with -EOPNOTSUPP if
  * it is a symlink, otherwise chmod "/proc/self/fd/<fd>" with flags 0 (needs
- * /proc mounted). This header defines neither O_PATH (010000000) nor an fstat
- * wrapper.
+ * /proc mounted). O_PATH is above, and lc_file_stat_fd (<lightc/io.h>) gives
+ * the type of the file an fd holds.
  */
 static inline lc_sysret lc_kernel_fchmodat(int32_t dirfd, const char *path, int32_t mode, int32_t flags) {
     if (flags == 0) return lc_syscall3(SYS_fchmodat, dirfd, (int64_t)path, mode);
@@ -996,6 +1056,364 @@ static inline lc_sysret lc_kernel_faccessat2(int32_t dirfd, const char *path, in
                                                          int32_t new_dirfd, const char *new_path,
                                                          uint32_t flags) {
     return lc_syscall5(SYS_renameat2, old_dirfd, (int64_t)old_path, new_dirfd, (int64_t)new_path, flags);
+}
+
+/* --- Files, paths and descriptors --- */
+
+/*
+ * The other flags of the *at calls. AT_SYMLINK_FOLLOW has linkat follow a
+ * symlink at the end of old_path. AT_NO_AUTOMOUNT keeps statx and open_tree
+ * from mounting what an automount point at the end of path would.
+ * AT_EMPTY_PATH, with path "", makes the call act on the file dirfd is open
+ * on, which may be an O_PATH one: execveat runs it, statx and utimensat
+ * read and set its status. AT_STATX_SYNC_TYPE masks statx's choice of how
+ * to keep in step with a network filesystem's server: as stat does
+ * (AT_STATX_SYNC_AS_STAT, 0), asking it first (AT_STATX_FORCE_SYNC), or
+ * not at all (AT_STATX_DONT_SYNC). AT_RECURSIVE has open_tree and
+ * mount_setattr take the whole tree of mounts at path.
+ */
+#define AT_SYMLINK_FOLLOW      0x400
+#define AT_NO_AUTOMOUNT        0x800
+#define AT_EMPTY_PATH          0x1000
+#define AT_STATX_SYNC_TYPE     0x6000
+#define AT_STATX_SYNC_AS_STAT  0x0000
+#define AT_STATX_FORCE_SYNC    0x2000
+#define AT_STATX_DONT_SYNC     0x4000
+#define AT_RECURSIVE           0x8000
+
+/*
+ * fcntl's commands that take an integer, or nothing, as lc_kernel_fcntl
+ * passes them. F_DUPFD and F_DUPFD_CLOEXEC make a copy of the fd at the
+ * lowest free number from the argument up, the second with FD_CLOEXEC.
+ * F_GETFD and F_SETFD read and set the fd's flags, FD_CLOEXEC. F_GETFL and
+ * F_SETFL read the open's flags, which the copies of an fd share, and set
+ * O_APPEND, O_NONBLOCK, O_DIRECT and O_NOATIME of them, leaving the rest.
+ * F_GETPIPE_SZ and F_SETPIPE_SZ read and set a pipe's capacity in bytes,
+ * which F_SETPIPE_SZ rounds up to a power of two pages, and gives back.
+ * F_ADD_SEALS adds the F_SEAL_* bits of the argument to a memfd's seals,
+ * and F_GET_SEALS reads them.
+ */
+#define F_DUPFD          0
+#define F_GETFD          1
+#define F_SETFD          2
+#define F_GETFL          3
+#define F_SETFL          4
+#define F_DUPFD_CLOEXEC  1030
+#define F_SETPIPE_SZ     1031
+#define F_GETPIPE_SZ     1032
+#define F_ADD_SEALS      1033
+#define F_GET_SEALS      1034
+
+/* F_GETFD's and F_SETFD's flag: the fd is closed at an exec */
+#define FD_CLOEXEC  1
+
+/*
+ * fcntl's commands for record locks, locks of a range of bytes, each of
+ * which takes an lc_flock through lc_kernel_fcntl_pointer. F_SETLK takes a
+ * lock, or drops one with F_UNLCK, and gives -EAGAIN where another holds a
+ * lock in the way; F_SETLKW waits for it instead, and a signal ends the
+ * wait with -EINTR. F_GETLK writes the first lock in the way of the one
+ * described into the lc_flock, or only sets its type to F_UNLCK where none
+ * is. The F_OFD_ forms take locks that belong to the open file, as flock's
+ * do: two opens of one file conflict, in one process too, and the lock goes
+ * with the last fd of its open. The others belong to the process: its own
+ * locks never conflict with each other, and any close of a fd of the file
+ * by the process drops them all. The two kinds conflict with each other,
+ * and not with flock's locks.
+ */
+#define F_GETLK       5
+#define F_SETLK       6
+#define F_SETLKW      7
+#define F_OFD_GETLK   36
+#define F_OFD_SETLK   37
+#define F_OFD_SETLKW  38
+
+/* An lc_flock's type: a read lock, which others' read locks may share; a
+ * write lock, which no other lock may overlap; or no lock */
+#define F_RDLCK  0
+#define F_WRLCK  1
+#define F_UNLCK  2
+
+/*
+ * A memfd's seals, which F_ADD_SEALS adds and F_GET_SEALS reads, and which
+ * stay for the file's life. F_SEAL_SEAL forbids more seals. F_SEAL_SHRINK
+ * and F_SEAL_GROW forbid a change of size. F_SEAL_WRITE forbids every
+ * write, with -EPERM, and an mmap that could write; adding it while a
+ * shared mapping can write the file gives -EBUSY. F_SEAL_FUTURE_WRITE
+ * (Linux 5.1) forbids writes but through shared mappings made before it.
+ * F_SEAL_EXEC (6.3) forbids a change of the execute bits. A seal added
+ * where it is forbidden gives -EPERM.
+ */
+#define F_SEAL_SEAL          0x0001
+#define F_SEAL_SHRINK        0x0002
+#define F_SEAL_GROW          0x0004
+#define F_SEAL_WRITE         0x0008
+#define F_SEAL_FUTURE_WRITE  0x0010
+#define F_SEAL_EXEC          0x0020
+
+/*
+ * A record lock, the kernel's struct flock: 32 bytes on both arches. type
+ * is F_RDLCK, F_WRLCK or F_UNLCK. The lock covers length bytes from start,
+ * counted from whence, which is SEEK_SET, SEEK_CUR or SEEK_END, and a
+ * length of 0 runs to the end of the file, however far it grows. F_GETLK
+ * and F_OFD_GETLK set pid to the process that holds the lock in the way, or
+ * to -1 for one of F_OFD_SETLK; the F_OFD_ commands take only pid 0.
+ */
+typedef struct {
+    int16_t type;
+    int16_t whence;
+    int64_t start;
+    int64_t length;
+    int32_t pid;
+} lc_flock;
+
+/* flock's operations: take a shared lock, take an exclusive one, or drop
+ * the lock; LOCK_NB, or'd into either of the first two, gives -EWOULDBLOCK
+ * (-EAGAIN) at once where the lock has to wait */
+#define LOCK_SH  1
+#define LOCK_EX  2
+#define LOCK_NB  4
+#define LOCK_UN  8
+
+/*
+ * memfd_create's flags. MFD_CLOEXEC sets FD_CLOEXEC on the fd. Without
+ * MFD_ALLOW_SEALING, the file starts with F_SEAL_SEAL, so it takes no seal.
+ * MFD_HUGETLB keeps the file in huge pages. MFD_NOEXEC_SEAL makes the file
+ * not executable, its mode 0666, with F_SEAL_EXEC and without F_SEAL_SEAL,
+ * and MFD_EXEC makes it executable, mode 0777, whatever the sysctl
+ * vm.memfd_noexec says. The last two came in Linux 6.3: an older kernel
+ * gives -EINVAL for either.
+ */
+#define MFD_CLOEXEC        0x0001U
+#define MFD_ALLOW_SEALING  0x0002U
+#define MFD_HUGETLB        0x0004U
+#define MFD_NOEXEC_SEAL    0x0008U
+#define MFD_EXEC           0x0010U
+
+/* utimensat's stand-ins for a time, in the place of its nanoseconds: set
+ * the time to now, or leave it as it is (the kernel's include/linux/stat.h) */
+#define UTIME_NOW   ((1L << 30) - 1)
+#define UTIME_OMIT  ((1L << 30) - 2)
+
+/*
+ * lc_statfs's flags: how the filesystem at the path is mounted (the
+ * kernel's include/linux/statfs.h). ST_VALID is set by every kernel lightc
+ * runs on. ST_RDONLY, ST_NOSUID, ST_NODEV, ST_NOEXEC, ST_SYNCHRONOUS,
+ * ST_MANDLOCK, ST_NOATIME and ST_NODIRATIME have the values of the MS_
+ * flags of mount for the same; ST_RELATIME and ST_NOSYMFOLLOW do not. A
+ * mount has ST_RELATIME unless it was made with MS_NOATIME or
+ * MS_STRICTATIME.
+ */
+#define ST_RDONLY       0x0001
+#define ST_NOSUID       0x0002
+#define ST_NODEV        0x0004
+#define ST_NOEXEC       0x0008
+#define ST_SYNCHRONOUS  0x0010
+#define ST_VALID        0x0020
+#define ST_MANDLOCK     0x0040
+#define ST_NOATIME      0x0400
+#define ST_NODIRATIME   0x0800
+#define ST_RELATIME     0x1000
+#define ST_NOSYMFOLLOW  0x2000
+
+/* mount's flags for access times, which statfs gives back as ST_NOATIME,
+ * ST_NODIRATIME and ST_RELATIME: none; none for directories; only when the
+ * file changed since, or a day has passed, which a mount gets when it
+ * names none of MS_NOATIME and MS_STRICTATIME; and every one */
+#define MS_NOATIME      1024
+#define MS_NODIRATIME   2048
+#define MS_RELATIME     (1 << 21)
+#define MS_STRICTATIME  (1 << 24)
+
+/* lc_statfs's type for the two cgroup filesystems: a hierarchy of cgroup
+ * v1, and cgroup v2 (<linux/magic.h>) */
+#define CGROUP_SUPER_MAGIC   0x27e0eb
+#define CGROUP2_SUPER_MAGIC  0x63677270
+
+/*
+ * A filesystem's statistics, the kernel's struct statfs as statfs and
+ * fstatfs fill it: 120 bytes on both arches. type is the filesystem's
+ * magic number, such as CGROUP2_SUPER_MAGIC. block_size is the size of I/O
+ * it prefers, and fragment_size the unit that blocks, blocks_free and
+ * blocks_available count in, the last only what a process without
+ * privilege may take. files and files_free count inodes. fsid tells
+ * filesystems apart, or is 0. name_max is the longest name, in bytes, a
+ * directory of it takes. flags holds its ST_* bits. A count that the
+ * filesystem does not keep is 0.
+ */
+typedef struct {
+    uint64_t type;
+    uint64_t block_size;
+    uint64_t blocks;
+    uint64_t blocks_free;
+    uint64_t blocks_available;
+    uint64_t files;
+    uint64_t files_free;
+    int32_t  fsid[2];
+    uint64_t name_max;
+    uint64_t fragment_size;
+    uint64_t flags;
+    uint64_t spare[4];
+} lc_statfs;
+
+/* Change the permission bits of the file that fd is open on to mode, as
+ * fchmod does. Only the file's owner, or a process with CAP_FOWNER, may
+ * (-EPERM), and a memfd with F_SEAL_EXEC keeps its execute bits (-EPERM).
+ * fd must be open to read or write: one opened with O_PATH gives -EBADF. */
+[[nodiscard]] static inline lc_sysret lc_kernel_fchmod(int32_t fd, int32_t mode) {
+    return lc_syscall2(SYS_fchmod, fd, mode);
+}
+
+/* Make the directory that fd is open on the current directory, as fchdir
+ * does. fd may be opened with O_PATH, and needs search permission. Any
+ * other file gives -ENOTDIR. The threads that lc_thread_create starts share
+ * the current directory, so it changes theirs too. */
+[[nodiscard]] static inline lc_sysret lc_kernel_fchdir(int32_t fd) {
+    return lc_syscall1(SYS_fchdir, fd);
+}
+
+/*
+ * Make the directory at path the process's root, as chroot does. The root
+ * is where "/" and every absolute path resolve from, and what ".." does
+ * not leave. It needs CAP_SYS_CHROOT in the caller's user namespace, so the
+ * first process of a new user namespace may, and others get -EPERM. The
+ * current directory stays where it was, outside the new root too, so a
+ * container's setup does as lightbox does: lc_kernel_fchdir to the new
+ * root, lc_kernel_chroot("."), then lc_kernel_chdir("/"). The threads that
+ * lc_thread_create starts share the root, so it changes theirs too.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_chroot(const char *path) {
+    return lc_syscall1(SYS_chroot, (int64_t)path);
+}
+
+/*
+ * Give the file at old_path, relative to old_dirfd, a second name, new_path,
+ * relative to new_dirfd, as linkat does. A symlink at the end of old_path
+ * gets the name itself, unless flags has AT_SYMLINK_FOLLOW, which links its
+ * target. A file opened with O_TMPFILE, whose fd is N, gets its first name
+ * from old_path "/proc/self/fd/N" with AT_SYMLINK_FOLLOW. AT_EMPTY_PATH,
+ * with old_path "", links the file old_dirfd is open on; before Linux 6.10
+ * only with CAP_DAC_READ_SEARCH, and from 6.10 also where the caller's
+ * credentials opened old_dirfd, or it gives -ENOENT. new_path must not
+ * exist (-EEXIST), and both paths must be on one mount (-EXDEV).
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_linkat(int32_t old_dirfd, const char *old_path,
+                                                      int32_t new_dirfd, const char *new_path,
+                                                      int32_t flags) {
+    return lc_syscall5(SYS_linkat, old_dirfd, (int64_t)old_path, new_dirfd, (int64_t)new_path, flags);
+}
+
+/*
+ * Set the access and modification times of the file at path, relative to
+ * dirfd, as utimensat does. times[0] is the access time and times[1] the
+ * modification time, in seconds and nanoseconds from the Unix epoch, as
+ * lc_timespec, the kernel's struct __kernel_timespec, holds them. A time
+ * whose nanoseconds are UTIME_NOW is set to now, and one whose nanoseconds
+ * are UTIME_OMIT is left as it is. times NULL sets both to now. path NULL,
+ * or "" with AT_EMPTY_PATH in flags, sets those of the file dirfd is open
+ * on, and AT_SYMLINK_NOFOLLOW sets a symlink's own. A time other than now
+ * needs the file's owner (-EPERM); now needs write permission or the owner.
+ * Nanoseconds that are none of these and not below 1000000000 give -EINVAL.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_utimensat(int32_t dirfd, const char *path,
+                                                         const lc_timespec times[2], int32_t flags) {
+    return lc_syscall4(SYS_utimensat, dirfd, (int64_t)path, (int64_t)times, flags);
+}
+
+/*
+ * Set the mask of the permission bits that a new file's mode does without
+ * to mask & 0777, as umask does, and return the mask it had. It cannot
+ * fail. An open with O_CREAT, mkdirat, mknodat and the like take its bits
+ * out of the mode they are given, but in a directory with a default ACL,
+ * which takes its place. The threads that lc_thread_create starts
+ * share the mask, so it changes theirs too.
+ */
+static inline lc_sysret lc_kernel_umask(int32_t mask) {
+    return lc_syscall1(SYS_umask, mask);
+}
+
+/*
+ * Take or drop a lock of the whole file that fd is open on, as flock does.
+ * operation is LOCK_SH, LOCK_EX or LOCK_UN, with LOCK_NB or'd into either
+ * of the first two to fail at once rather than wait. A lock belongs to the
+ * open file, not to the fd or the process: the copies of the fd that dup or
+ * fork make hold it too, a second open of the file conflicts with it, in
+ * one process too, and it goes with the last fd of its open. LOCK_SH over
+ * an exclusive lock of the open, or LOCK_EX over a shared one, converts it,
+ * not in one step. A wait gives -EINTR when a signal ends it, and without
+ * LOCK_NB it waits for as long as the lock in the way is held.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_flock(int32_t fd, int32_t operation) {
+    return lc_syscall2(SYS_flock, fd, operation);
+}
+
+/*
+ * Run fcntl's command on fd with an integer argument, or none, as fcntl
+ * does. These are the commands F_DUPFD to F_GET_SEALS above, for which the
+ * kernel reads the argument as its unsigned long, the integer itself, or
+ * reads none. Returns the new fd for F_DUPFD and F_DUPFD_CLOEXEC, the flags
+ * for F_GETFD and F_GETFL, the capacity for F_GETPIPE_SZ and F_SETPIPE_SZ,
+ * the seals for F_GET_SEALS, and 0 for the others. A command fd's file does
+ * not take, such as F_GET_SEALS on a file that is no memfd, gives -EINVAL.
+ * lc_kernel_fcntl_pointer passes a pointer instead.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_fcntl(int32_t fd, int32_t command,
+                                                     uint64_t argument) {
+    return lc_syscall3(SYS_fcntl, fd, command, (int64_t)argument);
+}
+
+/* Run fcntl's command on fd with a pointer argument, as fcntl does. These
+ * are the record locks' F_GETLK, F_SETLK and F_SETLKW and their F_OFD_
+ * forms, each of which takes an lc_flock. The same system call as
+ * lc_kernel_fcntl, but the argument is the pointer's address. */
+[[nodiscard]] static inline lc_sysret lc_kernel_fcntl_pointer(int32_t fd, int32_t command,
+                                                             void *argument) {
+    return lc_syscall3(SYS_fcntl, fd, command, (int64_t)argument);
+}
+
+/* Fill *info with the statistics of the filesystem that holds path, as
+ * statfs does, following a symlink at the end of path. */
+[[nodiscard]] static inline lc_sysret lc_kernel_statfs(const char *path, lc_statfs *info) {
+    return lc_syscall2(SYS_statfs, (int64_t)path, (int64_t)info);
+}
+
+/* Fill *info with the statistics of the filesystem that holds the file fd
+ * is open on, as fstatfs does. fd may be opened with O_PATH, or be a tree of
+ * mounts that open_tree made. */
+[[nodiscard]] static inline lc_sysret lc_kernel_fstatfs(int32_t fd, lc_statfs *info) {
+    return lc_syscall2(SYS_fstatfs, fd, (int64_t)info);
+}
+
+/*
+ * Create a file in memory, as memfd_create does, and return an fd open on
+ * it to read and write. The file is empty, and lives until its last fd and
+ * mapping are gone. name, at most 249 bytes, only shows in the fd's link
+ * in /proc/self/fd, as "memfd:name": two files of one name are two files.
+ * flags are MFD_*. With neither MFD_EXEC nor MFD_NOEXEC_SEAL, a kernel from
+ * 6.3 on makes the file as the sysctl vm.memfd_noexec says: executable at
+ * 0, the default, and as with MFD_NOEXEC_SEAL at 1 and 2; at 2, MFD_EXEC
+ * gives -EACCES. A copy of a program for lc_kernel_execveat takes MFD_EXEC,
+ * and on -EINVAL, from a kernel before 6.3, is made again without it.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_memfd_create(const char *name, uint32_t flags) {
+    return lc_syscall2(SYS_memfd_create, (int64_t)name, flags);
+}
+
+/*
+ * Replace the process image with the program at path, relative to dirfd,
+ * as execveat does. Returns only on an error. argv and envp are as
+ * lc_kernel_execute takes them. With AT_EMPTY_PATH and path "", it runs
+ * the file dirfd is open on, such as a memfd that a copy of a program was
+ * written into and sealed, so that nothing can change it. With
+ * AT_SYMLINK_NOFOLLOW a symlink at the end of path gives -ELOOP. A program
+ * the kernel hands to an interpreter, a script or, through binfmt_misc, a
+ * binary of another arch for qemu-user, gives -ENOENT when it is named by
+ * an fd with FD_CLOEXEC, as the interpreter could not open it after the
+ * exec: such an fd must stay open across the exec.
+ */
+static inline lc_sysret lc_kernel_execveat(int32_t dirfd, const char *path, char *const argv[],
+                                           char *const envp[], int32_t flags) {
+    return lc_syscall5(SYS_execveat, dirfd, (int64_t)path, (int64_t)argv, (int64_t)envp, flags);
 }
 
 /* --- Namespaces / Containers --- */

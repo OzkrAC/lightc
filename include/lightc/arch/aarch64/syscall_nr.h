@@ -14,14 +14,21 @@
 #define SYS_dup3              24   /* 3 args */
 #define SYS_fcntl             25   /* 3 args */
 #define SYS_ioctl             29   /* 3 args */
+#define SYS_flock             32   /* 2 args */
 #define SYS_mknodat           33   /* 4 args */
 #define SYS_mkdirat           34   /* 3 args */
 #define SYS_unlinkat          35   /* 3 args */
 #define SYS_symlinkat         36   /* 3 args */
+#define SYS_linkat            37   /* 5 args */
 #define SYS_umount2           39   /* 2 args */
 #define SYS_mount             40   /* 5 args */
 #define SYS_pivot_root        41   /* 2 args */
+#define SYS_statfs            43   /* 2 args */
+#define SYS_fstatfs           44   /* 2 args */
 #define SYS_chdir             49   /* 1 arg */
+#define SYS_fchdir            50   /* 1 arg */
+#define SYS_chroot            51   /* 1 arg */
+#define SYS_fchmod            52   /* 2 args */
 #define SYS_fchmodat          53   /* 3 args */
 #define SYS_fchownat          54   /* 5 args */
 #define SYS_openat            56   /* 4 args */
@@ -38,6 +45,7 @@
 #define SYS_fsync             82   /* 1 arg */
 #define SYS_timerfd_create    85   /* 2 args */
 #define SYS_timerfd_settime   86   /* 4 args */
+#define SYS_utimensat         88   /* 4 args */
 #define SYS_exit              93   /* 1 arg */
 #define SYS_exit_group        94   /* 1 arg */
 #define SYS_waitid            95   /* 5 args */
@@ -60,6 +68,7 @@
 #define SYS_setsid            157  /* 0 args */
 #define SYS_setgroups         159  /* 2 args */
 #define SYS_sethostname       161  /* 2 args */
+#define SYS_umask             166  /* 1 arg */
 #define SYS_prctl             167  /* 5 args */
 #define SYS_getpid            172  /* 0 args */
 #define SYS_getuid            174  /* 0 args */
@@ -87,6 +96,8 @@
 #define SYS_setns             268  /* 2 args */
 #define SYS_renameat2         276  /* 5 args */
 #define SYS_seccomp           277  /* 3 args */
+#define SYS_memfd_create      279  /* 2 args */
+#define SYS_execveat          281  /* 5 args */
 #define SYS_statx             291  /* 5 args */
 #define SYS_pidfd_send_signal 424  /* 4 args */
 #define SYS_io_uring_setup    425  /* 2 args */

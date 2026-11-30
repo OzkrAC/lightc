@@ -516,6 +516,27 @@ static void case_lc_kernel_waitid(void) {
     enter();
     (void)lc_kernel_waitid(P_ALL, 0, &info, WEXITED | WNOHANG, &usage);
 }
+static void case_lc_kernel_fchmod(void) { enter(); (void)lc_kernel_fchmod(-1, 0600); }
+static void case_lc_kernel_fchdir(void) { enter(); (void)lc_kernel_fchdir(-1); }
+static void case_lc_kernel_chroot(void) { enter(); (void)lc_kernel_chroot("/nonexistent-lightc"); }
+static void case_lc_kernel_linkat(void) { enter(); (void)lc_kernel_linkat(-1, "x", -1, "y", 0); }
+static void case_lc_kernel_utimensat(void) { enter(); (void)lc_kernel_utimensat(-1, "x", NULL, 0); }
+static void case_lc_kernel_umask(void) { enter(); (void)lc_kernel_umask(022); }
+static void case_lc_kernel_flock(void) { enter(); (void)lc_kernel_flock(-1, LOCK_SH | LOCK_NB); }
+static void case_lc_kernel_fcntl(void) { enter(); (void)lc_kernel_fcntl(-1, F_GETFD, 0); }
+static void case_lc_kernel_fcntl_pointer(void) {
+    lc_flock lock = { .type = F_RDLCK, .whence = SEEK_SET };
+    enter();
+    (void)lc_kernel_fcntl_pointer(-1, F_OFD_GETLK, &lock);
+}
+static void case_lc_kernel_statfs(void) { lc_statfs info; enter(); (void)lc_kernel_statfs("/nonexistent-lightc", &info); }
+static void case_lc_kernel_fstatfs(void) { lc_statfs info; enter(); (void)lc_kernel_fstatfs(-1, &info); }
+static void case_lc_kernel_memfd_create(void) { enter(); (void)lc_kernel_memfd_create("x", 0xffffffffu); }
+static void case_lc_kernel_execveat(void) {
+    char *none[] = { NULL };
+    enter();
+    (void)lc_kernel_execveat(-1, "", none, none, AT_EMPTY_PATH);
+}
 
 /* lightc/io.h */
 
@@ -850,6 +871,10 @@ static const index_case cases[] = {
     CASE(lc_kernel_set_signal_stack), CASE(lc_kernel_create_event_fd),
     CASE(lc_kernel_sync_file), CASE(lc_kernel_renameat2),
     CASE(lc_kernel_pidfd_open), CASE(lc_kernel_pidfd_send_signal), CASE(lc_kernel_waitid),
+    CASE(lc_kernel_fchmod), CASE(lc_kernel_fchdir), CASE(lc_kernel_chroot), CASE(lc_kernel_linkat),
+    CASE(lc_kernel_utimensat), CASE(lc_kernel_umask), CASE(lc_kernel_flock), CASE(lc_kernel_fcntl),
+    CASE(lc_kernel_fcntl_pointer), CASE(lc_kernel_statfs), CASE(lc_kernel_fstatfs),
+    CASE(lc_kernel_memfd_create), CASE(lc_kernel_execveat),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),

@@ -52,6 +52,7 @@
 #include <asm/signal.h>      /* SIG*, SA_RESTORER, struct sigaction */
 #include <asm/siginfo.h>     /* siginfo_t, SI_*, NSIG*, BUS_MCEERR_* */
 #include <asm/socket.h>      /* SOL_SOCKET, SO_* */
+#include <asm/statfs.h>      /* struct statfs */
 #include <asm/unistd.h>      /* __NR_* */
 #include <linux/auxvec.h>    /* AT_NULL, AT_PAGESZ */
 #include <linux/elf.h>       /* Elf64_*, ELFMAG*, PT_*, DT_*, ... */
@@ -62,6 +63,8 @@
 #include <linux/in.h>        /* IPPROTO_*, INADDR_*, struct sockaddr_in */
 #include <linux/in6.h>       /* struct sockaddr_in6 */
 #include <linux/io_uring.h>  /* struct io_uring_sqe, IORING_* */
+#include <linux/magic.h>     /* CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC */
+#include <linux/memfd.h>     /* MFD_* */
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
 #include <linux/mount.h>     /* MS_* */
 #include <linux/pidfd.h>     /* PIDFD_NONBLOCK */
@@ -100,6 +103,31 @@
     /* <lightc/syscall.h>: O_EXCL, and renameat2's flags, which             \
      * <linux/fs.h> gives */                                                \
     X(O_EXCL) X(RENAME_NOREPLACE) X(RENAME_EXCHANGE) X(RENAME_WHITEOUT)     \
+    /* <lightc/syscall.h>: the other open flags, O_LARGEFILE and O_TMPFILE  \
+     * per arch, the modes, the other *at flags, fcntl's commands, record   \
+     * locks and seals, flock's operations, memfd_create's flags, mount's   \
+     * access-time flags and the cgroup filesystems' magic numbers          \
+     * (<asm/fcntl.h>, <linux/fcntl.h>, <linux/stat.h>, <linux/memfd.h>,    \
+     * <linux/mount.h>, <linux/magic.h>) */                                 \
+    X(O_ACCMODE) X(O_NOCTTY) X(O_DSYNC) X(O_NOATIME) X(O_PATH) X(O_SYNC)    \
+    X(O_TMPFILE) X(O_LARGEFILE)                                             \
+    X(S_IFMT) X(S_IFSOCK) X(S_IFLNK) X(S_IFREG) X(S_IFBLK) X(S_IFDIR)       \
+    X(S_IFCHR) X(S_IFIFO) X(S_ISUID) X(S_ISGID) X(S_ISVTX) X(S_IRWXU)       \
+    X(S_IRUSR) X(S_IWUSR) X(S_IXUSR) X(S_IRWXG) X(S_IRGRP) X(S_IWGRP)       \
+    X(S_IXGRP) X(S_IRWXO) X(S_IROTH) X(S_IWOTH) X(S_IXOTH)                  \
+    X(AT_SYMLINK_FOLLOW) X(AT_NO_AUTOMOUNT) X(AT_EMPTY_PATH)                \
+    X(AT_STATX_SYNC_TYPE) X(AT_STATX_SYNC_AS_STAT) X(AT_STATX_FORCE_SYNC)   \
+    X(AT_STATX_DONT_SYNC) X(AT_RECURSIVE)                                   \
+    X(F_DUPFD) X(F_GETFD) X(F_SETFD) X(F_GETFL) X(F_SETFL)                  \
+    X(F_DUPFD_CLOEXEC) X(F_SETPIPE_SZ) X(F_GETPIPE_SZ) X(F_ADD_SEALS)       \
+    X(F_GET_SEALS) X(FD_CLOEXEC) X(F_GETLK) X(F_SETLK) X(F_SETLKW)          \
+    X(F_OFD_GETLK) X(F_OFD_SETLK) X(F_OFD_SETLKW) X(F_RDLCK) X(F_WRLCK)     \
+    X(F_UNLCK) X(F_SEAL_SEAL) X(F_SEAL_SHRINK) X(F_SEAL_GROW)               \
+    X(F_SEAL_WRITE) X(F_SEAL_FUTURE_WRITE) X(F_SEAL_EXEC)                   \
+    X(LOCK_SH) X(LOCK_EX) X(LOCK_NB) X(LOCK_UN)                             \
+    X(MFD_CLOEXEC) X(MFD_ALLOW_SEALING) X(MFD_HUGETLB) X(MFD_NOEXEC_SEAL)   \
+    X(MFD_EXEC) X(MS_NOATIME) X(MS_NODIRATIME) X(MS_RELATIME)               \
+    X(MS_STRICTATIME) X(CGROUP_SUPER_MAGIC) X(CGROUP2_SUPER_MAGIC)          \
     /* <lightc/syscall.h>: the flags of eventfd2, timerfd_create,           \
      * timerfd_settime and sigaltstack */                                   \
     X(EFD_SEMAPHORE) X(EFD_CLOEXEC) X(EFD_NONBLOCK) X(TFD_CLOEXEC)          \
@@ -130,9 +158,6 @@
     X(DT_SYMENT) X(DT_INIT) X(DT_FINI) X(DT_RELACOUNT) X(STB_GLOBAL)        \
     X(STB_WEAK) X(STT_FUNC) X(STT_OBJECT) X(SHN_UNDEF)                      \
     X(PT_TLS) X(PT_GNU_RELRO) X(DT_PLTRELSZ) X(DT_PLTREL) X(DT_JMPREL)      \
-    X(AT_EMPTY_PATH)                                                        \
-    /* src/kernel.h: statx's AT_NO_AUTOMOUNT, for io.c */                   \
-    X(AT_NO_AUTOMOUNT)                                                      \
     /* src/kernel.h: SA_SIGINFO and siginfo_t's codes, for signal.c */      \
     X(SA_SIGINFO) X(SIGPOLL) X(SI_USER) X(SI_KERNEL) X(SI_TIMER)            \
     X(SI_SIGIO) X(NSIGILL) X(NSIGFPE) X(NSIGSEGV) X(NSIGBUS) X(NSIGTRAP)    \
@@ -251,6 +276,14 @@
  *                          UAPI.
  *   F_OK, R_OK, W_OK, X_OK faccessat2's modes, which only libc's <unistd.h>
  *                          names.
+ *   UTIME_NOW, UTIME_OMIT  in the kernel's include/linux/stat.h, which is
+ *                          not UAPI. test_syscall's test_utimensat checks
+ *                          that the kernel takes each as it should.
+ *   ST_*                   lc_statfs's flags, in the kernel's
+ *                          include/linux/statfs.h, which is not UAPI.
+ *                          test_syscall's test_statfs_flags_of_mounts
+ *                          checks the bits of mounts made with each MS_
+ *                          flag that sets one.
  *   LC_AF_*, LC_SOCK_*, LC_SHUT_*, MSG_NOSIGNAL
  *                          in the kernel's include/linux/socket.h and
  *                          include/linux/net.h, which are not UAPI.
@@ -271,6 +304,9 @@
     /* <lightc/syscall.h> */                                                \
     X(STDIN) X(STDOUT) X(STDERR) X(MAP_FAILED) X(SIG_DFL) X(SIG_IGN)        \
     X(MNT_DETACH) X(F_OK) X(R_OK) X(W_OK) X(X_OK)                           \
+    X(UTIME_NOW) X(UTIME_OMIT) X(ST_RDONLY) X(ST_NOSUID) X(ST_NODEV)        \
+    X(ST_NOEXEC) X(ST_SYNCHRONOUS) X(ST_VALID) X(ST_MANDLOCK) X(ST_NOATIME) \
+    X(ST_NODIRATIME) X(ST_RELATIME) X(ST_NOSYMFOLLOW)                       \
     /* <lightc/socket.h> */                                                 \
     X(LC_AF_INET) X(LC_AF_INET6) X(LC_SOCK_STREAM) X(LC_SOCK_DGRAM)         \
     X(LC_AF_UNIX) X(LC_AF_NETLINK) X(LC_SOCK_RAW)                           \
@@ -435,6 +471,85 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef RENAME_NOREPLACE
 #undef RENAME_EXCHANGE
 #undef RENAME_WHITEOUT
+#undef O_ACCMODE
+#undef O_NOCTTY
+#undef O_DSYNC
+#undef O_NOATIME
+#undef O_PATH
+#undef O_SYNC
+#undef O_TMPFILE
+#undef O_LARGEFILE
+#undef S_IFMT
+#undef S_IFSOCK
+#undef S_IFLNK
+#undef S_IFREG
+#undef S_IFBLK
+#undef S_IFDIR
+#undef S_IFCHR
+#undef S_IFIFO
+#undef S_ISUID
+#undef S_ISGID
+#undef S_ISVTX
+#undef S_IRWXU
+#undef S_IRUSR
+#undef S_IWUSR
+#undef S_IXUSR
+#undef S_IRWXG
+#undef S_IRGRP
+#undef S_IWGRP
+#undef S_IXGRP
+#undef S_IRWXO
+#undef S_IROTH
+#undef S_IWOTH
+#undef S_IXOTH
+#undef AT_SYMLINK_FOLLOW
+#undef AT_NO_AUTOMOUNT
+#undef AT_STATX_SYNC_TYPE
+#undef AT_STATX_SYNC_AS_STAT
+#undef AT_STATX_FORCE_SYNC
+#undef AT_STATX_DONT_SYNC
+#undef AT_RECURSIVE
+#undef F_DUPFD
+#undef F_GETFD
+#undef F_SETFD
+#undef F_GETFL
+#undef F_SETFL
+#undef F_DUPFD_CLOEXEC
+#undef F_SETPIPE_SZ
+#undef F_GETPIPE_SZ
+#undef F_ADD_SEALS
+#undef F_GET_SEALS
+#undef FD_CLOEXEC
+#undef F_GETLK
+#undef F_SETLK
+#undef F_SETLKW
+#undef F_OFD_GETLK
+#undef F_OFD_SETLK
+#undef F_OFD_SETLKW
+#undef F_RDLCK
+#undef F_WRLCK
+#undef F_UNLCK
+#undef F_SEAL_SEAL
+#undef F_SEAL_SHRINK
+#undef F_SEAL_GROW
+#undef F_SEAL_WRITE
+#undef F_SEAL_FUTURE_WRITE
+#undef F_SEAL_EXEC
+#undef LOCK_SH
+#undef LOCK_EX
+#undef LOCK_NB
+#undef LOCK_UN
+#undef MFD_CLOEXEC
+#undef MFD_ALLOW_SEALING
+#undef MFD_HUGETLB
+#undef MFD_NOEXEC_SEAL
+#undef MFD_EXEC
+#undef MS_NOATIME
+#undef MS_NODIRATIME
+#undef MS_RELATIME
+#undef MS_STRICTATIME
+#undef CGROUP_SUPER_MAGIC
+#undef CGROUP2_SUPER_MAGIC
 #undef IORING_OFF_SQ_RING
 #undef IORING_OFF_CQ_RING
 #undef IORING_OFF_SQES
@@ -540,7 +655,6 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef CLD_STOPPED
 #undef CLD_CONTINUED
 #undef SI_QUEUE
-#undef AT_NO_AUTOMOUNT
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp
@@ -626,11 +740,13 @@ UAPI_FUNCTIONS(CHECK_FUNCTION)
     X(tgkill) X(sigaltstack) X(mount) X(umount2) X(pivot_root) X(chdir)     \
     X(fstat) X(statx) X(mknodat) X(mkdirat) X(symlinkat) X(unlinkat)        \
     X(readlinkat) X(fchownat) X(fchmodat) X(fchmodat2) X(faccessat2)        \
-    X(fsync) X(renameat2) X(unshare) X(setns) X(sethostname) X(prctl)       \
-    X(seccomp) X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid)      \
-    X(setresgid) X(io_uring_setup) X(io_uring_enter) X(io_uring_register)   \
-    X(open_tree) X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick)   \
-    X(pidfd_open) X(clone3) X(close_range) X(openat2) X(mount_setattr)      \
+    X(fsync) X(renameat2) X(fchmod) X(fchdir) X(chroot) X(linkat)           \
+    X(utimensat) X(umask) X(flock) X(statfs) X(fstatfs) X(memfd_create)     \
+    X(execveat) X(unshare) X(setns) X(sethostname) X(prctl) X(seccomp)      \
+    X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid) X(setresgid)    \
+    X(io_uring_setup) X(io_uring_enter) X(io_uring_register) X(open_tree)   \
+    X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open)  \
+    X(clone3) X(close_range) X(openat2) X(mount_setattr)                    \
     X(pidfd_send_signal) X(waitid) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
@@ -764,6 +880,31 @@ SAME_FIELD(lc_socket_address6, port, struct sockaddr_in6, sin6_port)
 SAME_FIELD(lc_socket_address6, flowinfo, struct sockaddr_in6, sin6_flowinfo)
 SAME_FIELD(lc_socket_address6, addr, struct sockaddr_in6, sin6_addr)
 SAME_FIELD(lc_socket_address6, scope_id, struct sockaddr_in6, sin6_scope_id)
+
+/* statfs and fstatfs fill a struct statfs, whose fields are all of the
+ * kernel's long on both arches, but f_fsid, a __kernel_fsid_t of two ints. */
+SAME_SIZE(lc_statfs, struct statfs)
+SAME_FIELD(lc_statfs, type, struct statfs, f_type)
+SAME_FIELD(lc_statfs, block_size, struct statfs, f_bsize)
+SAME_FIELD(lc_statfs, blocks, struct statfs, f_blocks)
+SAME_FIELD(lc_statfs, blocks_free, struct statfs, f_bfree)
+SAME_FIELD(lc_statfs, blocks_available, struct statfs, f_bavail)
+SAME_FIELD(lc_statfs, files, struct statfs, f_files)
+SAME_FIELD(lc_statfs, files_free, struct statfs, f_ffree)
+SAME_FIELD(lc_statfs, fsid, struct statfs, f_fsid)
+SAME_FIELD(lc_statfs, name_max, struct statfs, f_namelen)
+SAME_FIELD(lc_statfs, fragment_size, struct statfs, f_frsize)
+SAME_FIELD(lc_statfs, flags, struct statfs, f_flags)
+SAME_FIELD(lc_statfs, spare, struct statfs, f_spare)
+
+/* fcntl's record locks read and write a struct flock (<asm-generic/fcntl.h>,
+ * which neither arch replaces). */
+SAME_SIZE(lc_flock, struct flock)
+SAME_FIELD(lc_flock, type, struct flock, l_type)
+SAME_FIELD(lc_flock, whence, struct flock, l_whence)
+SAME_FIELD(lc_flock, start, struct flock, l_start)
+SAME_FIELD(lc_flock, length, struct flock, l_len)
+SAME_FIELD(lc_flock, pid, struct flock, l_pid)
 
 /*
  * src/kernel.h: io_uring. The kernel's sqe ends in a union whose first

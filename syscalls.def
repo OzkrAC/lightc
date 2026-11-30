@@ -99,7 +99,7 @@ syscall execve             59      221      3
 syscall wait4              61      260      4
 syscall pipe2              293     59       2
 syscall dup3               292     24       3
-syscall fcntl              72      25       3    # only tests/regress uses it
+syscall fcntl              72      25       3    # lc_kernel_fcntl, with the file calls below
 syscall setsid             112     157      0
 syscall prlimit64          302     261      4    # only tests/regress uses it
 
@@ -140,6 +140,21 @@ syscall faccessat2         439     439      4
 # renameat2 is the one that every arch has, and with flags 0 it is renameat.
 syscall fsync              74      82       1
 syscall renameat2          316     276      5
+
+# files, paths and descriptors: the lc_kernel_* wrappers of the calls that
+# lightbox made itself (<lightc/syscall.h>); fcntl is above, with the
+# processes. memfd_create came in Linux 3.17 and execveat in 3.19.
+syscall fchmod             91      52       2
+syscall fchdir             81      50       1
+syscall chroot             161     51       1
+syscall linkat             265     37       5
+syscall utimensat          280     88       4
+syscall umask              95      166      1
+syscall flock              73      32       2
+syscall statfs             137     43       2
+syscall fstatfs            138     44       2
+syscall memfd_create       319     279      2
+syscall execveat           322     281      5
 
 # namespaces and containers
 syscall unshare            272     97       1

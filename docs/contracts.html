@@ -251,7 +251,7 @@ On 5.10 and later only `fchmodat2` and `mount_setattr` can be missing from the k
 
 Before 6.6 no system call changes the mode at a path without following a symlink there. `fchmodat` takes no flags, so no `AT_EMPTY_PATH` either. `fchmod` needs a descriptor opened to read or write: it fails with `EBADF` on an `O_PATH` one, and such an open needs permission to read or write the file and wakes a FIFO or a device. Where `lc_probe_kernel(LC_KFEAT_FCHMODAT2)` fails, a caller can do what glibc does, as `test_fchmodat_without_fchmodat2` does under a filter:
 
-1. Open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`. The descriptor holds the file without opening it, so it reads nothing and wakes no FIFO or device, and for a symlink it holds the symlink, not its target. `<lightc/syscall.h>` does not define `O_PATH`: it is `010000000` on both arches.
+1. Open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`. The descriptor holds the file without opening it, so it reads nothing and wakes no FIFO or device, and for a symlink it holds the symlink, not its target. `<lightc/syscall.h>` defines `O_PATH`, `010000000` on both arches.
 2. `fstat` the descriptor, or `statx` it with `AT_EMPTY_PATH` (`0x1000`), and stop with `EOPNOTSUPP` if it is a symlink.
 3. Otherwise call `lc_kernel_fchmodat(AT_FDCWD, "/proc/self/fd/<fd>", mode, 0)`, which follows the `/proc` link to the file the descriptor holds: the one step 2 looked at, even if `path` has been renamed or replaced since. It needs `/proc` mounted, and fails with `ENOENT` without it.
 4. Close the descriptor.

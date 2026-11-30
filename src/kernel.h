@@ -161,10 +161,6 @@ struct statx {
 };
 _Static_assert(sizeof(struct statx) == 256, "struct statx must be 256 bytes");
 
-/* statx flag: with an empty path, the file that the dirfd argument is open
- * on, for lc_file_stat_fd (<linux/fcntl.h>) */
-#define AT_EMPTY_PATH  0x1000
-
 /* --- writev (<linux/uio.h>), for log.c --- */
 
 /* One buffer of a writev. The kernel's iov_base is a void *; writev only
@@ -464,11 +460,5 @@ typedef struct {
 /* Relocation info extraction */
 #define ELF64_R_SYM(i)   ((i) >> 32)
 #define ELF64_R_TYPE(i)  ((i) & 0xffffffff)
-
-/* --- statx, for io.c's lc_file_exists and its kin --- */
-
-/* statx flag: mount no automount point at the end of the path, as stat(2)
- * and access(2) mount none (<linux/fcntl.h>) */
-#define AT_NO_AUTOMOUNT  0x800
 
 #endif /* LIGHTC_SRC_KERNEL_H */

@@ -173,10 +173,30 @@ lc_sysret lc_kernel_fchmodat(int32_t dirfd, const char *path, int32_t mode, int3
 ```
 Change the mode of `path`, relative to `dirfd` (`AT_FDCWD` for the working directory). With `flags` 0 this is `fchmodat`, which follows a symlink to its target. The kernel's `fchmodat` takes no flags, so non-zero `flags` such as `AT_SYMLINK_NOFOLLOW` go to `fchmodat2`, which needs **Linux 6.6**. Older kernels report `-ENOSYS` for it, returned as `-EOPNOTSUPP` (`-LC_ERR_OPNOTSUPP`). The call never falls back to `fchmodat`, which would drop the flags and change the mode of the link's target. Linux has no symlink modes, so `AT_SYMLINK_NOFOLLOW` on a symlink returns `-EOPNOTSUPP` on every kernel.
 
-To refuse symlinks on kernels before 6.6, use glibc's `O_PATH` fallback: open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, `fstat` the descriptor and stop with `-EOPNOTSUPP` if it is a symlink, otherwise call `lc_kernel_fchmodat(AT_FDCWD, "/proc/self/fd/<fd>", mode, 0)` and close it. This needs `/proc` mounted. `syscall.h` defines neither `O_PATH` (`010000000`) nor an `fstat` wrapper.
+To refuse symlinks on kernels before 6.6, use glibc's `O_PATH` fallback: open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, `fstat` the descriptor and stop with `-EOPNOTSUPP` if it is a symlink, otherwise call `lc_kernel_fchmodat(AT_FDCWD, "/proc/self/fd/<fd>", mode, 0)` and close it. This needs `/proc` mounted. `syscall.h` defines `O_PATH` (`010000000` on both arches), and `lc_file_stat_fd` (`io.h`) gives the type of the file a descriptor holds.
+:::
+
+**Files, paths and descriptors.** `lc_kernel_fchmod`, `lc_kernel_fchdir`, `lc_kernel_chroot`, `lc_kernel_linkat`, `lc_kernel_utimensat`, `lc_kernel_umask`, `lc_kernel_flock`, `lc_kernel_statfs`, `lc_kernel_fstatfs`, `lc_kernel_memfd_create` and `lc_kernel_execveat` wrap the system calls of their names, each with every argument the kernel takes; all but `lc_kernel_umask`, which cannot fail, and `lc_kernel_execveat`, which returns only on an error, are `[[nodiscard]]`. `lc_kernel_utimensat` takes its two times as `lc_timespec`, the kernel's `struct __kernel_timespec`, with `UTIME_NOW` and `UTIME_OMIT`; the statfs pair fill an `lc_statfs`, whose `flags` hold the `ST_*` bits and whose `type` is the filesystem's magic number, such as `CGROUP2_SUPER_MAGIC`. The comment above each in `syscall.h` says what it does, and `test_syscall` runs each.
+
+:::member{#lc_kernel_fcntl}
+```c
+lc_sysret lc_kernel_fcntl(int32_t fd, int32_t command, uint64_t argument);
+lc_sysret lc_kernel_fcntl_pointer(int32_t fd, int32_t command, void *argument);
+```
+`fcntl`, one system call in two forms, as its third argument is an integer for some commands and a pointer for others. The first takes the commands that read an integer, or nothing: `F_DUPFD` and `F_DUPFD_CLOEXEC`, `F_GETFD` and `F_SETFD` with `FD_CLOEXEC`, `F_GETFL` and `F_SETFL`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ`, and a memfd's `F_ADD_SEALS` and `F_GET_SEALS` with the `F_SEAL_*` bits. The second takes the record locks, `F_GETLK`, `F_SETLK` and `F_SETLKW` and their `F_OFD_` forms, each with an `lc_flock`, the kernel's `struct flock`. The `F_OFD_` locks belong to the open file, as `flock`'s do, so two opens of one file conflict in one process too; the others belong to the process.
+:::
+
+:::member{#lc_kernel_execveat}
+```c
+lc_sysret lc_kernel_execveat(int32_t dirfd, const char *path, char *const argv[],
+                             char *const envp[], int32_t flags);
+```
+Run the program at `path`, relative to `dirfd`, or with `AT_EMPTY_PATH` and `path` `""` the file `dirfd` is open on, such as a copy of a program in a memfd of `lc_kernel_memfd_create` sealed with `F_SEAL_WRITE`. A program that the kernel hands to an interpreter, a script, or through `binfmt_misc` a binary of another arch for qemu-user, gives `-ENOENT` when it is named by a descriptor with `FD_CLOEXEC`: the interpreter could not open it after the exec. Such a descriptor must stay open across the exec.
 :::
 
 **Constants.** `syscall.h` also defines the flags and file descriptors the wrappers take: `STDIN` (0), `STDOUT` (1), `STDERR` (2); open flags `O_RDONLY`, `O_WRONLY`, `O_CREAT`, `O_TRUNC`; protection `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`; mapping `MAP_PRIVATE`, `MAP_SHARED`, `MAP_ANONYMOUS`, `MAP_FIXED`.
+
+The constants of the file calls keep the kernel's names, with no `LC_` prefix: the whole `O_*` set, among them `O_PATH` and `O_TMPFILE`, the `S_IF*` file types and `S_I*` permission bits, the `AT_*` flags, the `F_*` commands of `fcntl`, `FD_CLOEXEC`, `F_RDLCK`, `F_WRLCK`, `F_UNLCK` and the `F_SEAL_*` seals, `LOCK_*`, `MFD_*`, `UTIME_NOW` and `UTIME_OMIT`, `ST_*`, and `MS_NOATIME`, `MS_NODIRATIME`, `MS_RELATIME` and `MS_STRICTATIME` beside the other `MS_*`. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE`, and so `O_TMPFILE`, have other values on aarch64 than on x86_64, and the header gives each arch's. `tests/abi_check.c` checks each against the kernel's headers for both arches, or says why none can.
 
 :::member{#lc_runtime_page_size}
 ```c

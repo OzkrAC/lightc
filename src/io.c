@@ -2,7 +2,7 @@
 #include <lightc/syscall.h>
 #include <lightc/string.h>
 #include <lightc/heap.h>
-#include "kernel.h"          /* struct linux_dirent64, struct statx, AT_EMPTY_PATH */
+#include "kernel.h"          /* struct linux_dirent64, struct statx */
 
 /* ========================================================================
  * Buffered Writer
