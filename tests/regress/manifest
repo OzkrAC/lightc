@@ -94,3 +94,6 @@ lio-1                   gating
 lio-5                   gating
 lio-2                   gating
 THR-min-stack-sigframe  pending
+RT-atexit-publish       gating
+RT-exit-cross-thread    gating
+RT-atexit-late          gating

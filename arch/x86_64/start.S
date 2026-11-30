@@ -16,7 +16,8 @@
  *   auxv[]          (ELF auxiliary vector)
  *
  * We extract argc, argv, envp and call main(argc, argv, envp).
- * Then we call exit_group(retval), which ends every thread in the process.
+ * Then we run the lc_atexit handlers, if the program links lifecycle.o,
+ * and call exit_group(retval), which ends every thread in the process.
  */
 
 .section .text
@@ -54,15 +55,32 @@ _start:
 
     call    main
 
-    /* exit_group(retval) — retval is in %eax. Not SYS_exit: that ends only
-     * this thread, so a process with other threads would keep running.
-     * exit_group does not return; hlt faults if it ever did. */
-    movl    %eax, %edi
+    /* Returning from main is lc_exit(retval). retval, in %eax, is kept in
+     * %ebx, which a call preserves. lc_lifecycle_on_main_return runs the
+     * lc_atexit handlers and makes the exit_group itself. It is a weak
+     * reference, which links no lifecycle.o: in a program that has none,
+     * as it never calls lc_atexit or lc_exit, its GOT entry is 0 and we go
+     * straight to the exit_group. %rsp is 16-byte aligned again after
+     * main's return, as the call needs. */
+    movl    %eax, %ebx
+    movq    lc_lifecycle_on_main_return@GOTPCREL(%rip), %rax
+    testq   %rax, %rax
+    jz      1f
+    movl    %ebx, %edi
+    call    *%rax
+
+    /* exit_group(retval). Not SYS_exit: that ends only this thread, so a
+     * process with other threads would keep running. exit_group does not
+     * return; hlt faults if it ever did. */
+1:  movl    %ebx, %edi
     movl    $231, %eax      /* SYS_exit_group */
     syscall
     hlt
 
 .size _start, . - _start
+
+/* In lifecycle.o, when the program links it. */
+.weak lc_lifecycle_on_main_return
 
 /* No executable stack: without this note, ld assumes this object needs one. */
 .section .note.GNU-stack,"",@progbits

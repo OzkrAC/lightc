@@ -81,7 +81,7 @@ The kernel loads the static ELF and enters `_start` (hand-written assembly, `arc
 2. on x86_64, points the thread pointer at a heap TLS sentinel so the first `%fs:0` read in the allocator cannot fault;
 3. calls `lc_runtime_init(stack_top)`, which keeps pointers to `argc`, `argv`, `envp` and the auxiliary vector, for [the startup data functions](#startup-data), and records the kernel's real page size from `AT_PAGESZ`;
 4. reads `argc`, `argv`, `envp` and calls `main(argc, argv, envp)`;
-5. passes `main`'s return value to the `exit_group` syscall.
+5. passes `main`'s return value to `lc_exit`, which runs the [exit handlers](#exit) and then the `exit_group` syscall; a program that never calls `lc_atexit` or `lc_exit` goes straight to `exit_group`.
 
 There is no C runtime, so nothing runs the program's own constructors or destructors and there is no static TLS (a library loaded with `lc_library_open` does get its `DT_INIT` and `.init_array` run, and `lc_library_close` runs its `.fini_array` and `DT_FINI`, but one with thread-local storage fails to load, with `LC_ERR_UNSUPPORTED`, as does one linked with its own `liblightc.a`). A program that uses `thread_local`, or defines a function with `__attribute__((constructor))` or `__attribute__((destructor))`, fails to link with a `lightc:` message from the linker script (`lightc.ld` or `lightc-tiny.ld`; the pkg-config flags pass `lightc.ld`). Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. `main`'s signature is `int main(int argc, char **argv, char **envp)` because there is no global `environ`.
 
@@ -114,20 +114,22 @@ Find the auxiliary vector's entry of type `type`, an `LC_AT_*` constant of `memo
 
 ### Exit {#exit}
 
-Returning from `main` calls `exit_group` directly — no handlers run. To run cleanup, use `lifecycle.h`.
+Returning from `main` is `lc_exit` with `main`'s value: it runs the handlers that `lc_atexit` registered, then calls `exit_group`, which ends every thread of the process. `_start` reaches it through a weak reference, so a program that never calls `lc_atexit` or `lc_exit` links no `lifecycle.o` for it, and goes straight to `exit_group`.
+
+One thread owns an exit: the first to call `lc_exit`, or to return from `main`. It runs the handlers, the last registered first, popping each before it runs it, until none is left, so a handler that a handler registers runs next. An `lc_exit` on another thread meanwhile ends only that thread, with every signal blocked, and the process ends with the owner's code once the handlers are done; an `lc_atexit` on another thread returns `LC_ERR_BUSY`. An `lc_exit` on the owner's thread, as from a handler, goes on with the handlers that are left, so none runs twice, and the process ends with its code.
 
 :::member{#lc_atexit}
 ```c
 [[nodiscard]] lc_result lc_atexit(lc_atexit_func func);
 ```
-Register `func` (a `void (*)(void)`) to run at `lc_exit`. Up to `LC_MAX_ATEXIT_HANDLERS` (32) may be registered. Returns `LC_ERR_FULL` when the table is full.
+Register `func` (a `void (*)(void)`) to run at `lc_exit`, or when `main` returns, before the handlers registered before it. Up to `LC_MAX_ATEXIT_HANDLERS` (32) may be registered at a time. Returns `LC_ERR_FULL` when the table is full, `LC_ERR_INVAL` for `NULL`, and `LC_ERR_BUSY` once an exit has begun on another thread, registering nothing. A handler may register another while the handlers run: it takes the slot that the running handler freed, and runs next. It blocks every signal of the calling thread while it takes the slot and stores `func`, so that a shutdown signal's handler cannot run `lc_exit` with the slot taken and empty.
 :::
 
 :::member{#lc_exit}
 ```c
 void lc_exit(int code) __attribute__((noreturn));
 ```
-Run the registered handlers in last-in-first-out order, then `exit_group(code)`. The handler chain runs **exactly once**: re-entry — a signal arriving mid-shutdown, or a handler that itself calls `lc_exit` — is guarded and does not re-run it. A plain `return` from `main` does **not** run atexit handlers.
+Run the registered handlers in last-in-first-out order, then `exit_group(code)`. Each handler runs **exactly once**. The calling thread becomes the exit's owner, unless another thread already is: then it blocks every signal and ends itself alone, with `SYS_exit`, and the owner finishes the handlers and ends the process with its own code. Re-entry on the owner's thread, from a handler or a signal handler, goes on with the handlers that are left, and ends the process with the new code: a handler that a signal handler interrupted so does not resume; the [shutdown signals](contracts.html#exit) are ignored once an exit has begun. A `return` from `main` does the same as `lc_exit` with its value.
 :::
 
 ## The syscall layer {#syscalls}

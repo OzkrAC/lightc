@@ -33,14 +33,31 @@ _start:
 
     bl      main
 
-    /* exit_group(retval) — retval is in w0. Not SYS_exit: that ends only
-     * this thread, so a process with other threads would keep running.
-     * exit_group does not return; brk traps if it ever did. */
+    /* Returning from main is lc_exit(retval). retval, in w0, is kept in
+     * w19, which a call preserves. lc_lifecycle_on_main_return runs the
+     * lc_atexit handlers and makes the exit_group itself. It is a weak
+     * reference, which links no lifecycle.o: in a program that has none,
+     * as it never calls lc_atexit or lc_exit, its GOT entry is 0 and we go
+     * straight to the exit_group. sp is still 16-byte aligned, as the
+     * kernel gave it. */
+    mov     w19, w0
+    adrp    x1, :got:lc_lifecycle_on_main_return
+    ldr     x1, [x1, :got_lo12:lc_lifecycle_on_main_return]
+    cbz     x1, 1f
+    blr     x1
+
+    /* exit_group(retval). Not SYS_exit: that ends only this thread, so a
+     * process with other threads would keep running. exit_group does not
+     * return; brk traps if it ever did. */
+1:  mov     w0, w19
     mov     x8, #94        /* SYS_exit_group */
     svc     #0
     brk     #0
 
 .size _start, . - _start
+
+/* In lifecycle.o, when the program links it. */
+.weak lc_lifecycle_on_main_return
 
 /* No executable stack: without this note, ld assumes this object needs one. */
 .section .note.GNU-stack,"",%progbits

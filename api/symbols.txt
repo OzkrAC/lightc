@@ -132,6 +132,7 @@ T lc_library_close
 T lc_library_find_symbol
 T lc_library_open
 T lc_lifecycle_enable_shutdown_signals
+T lc_lifecycle_on_main_return
 T lc_list_back
 T lc_list_count
 T lc_list_front

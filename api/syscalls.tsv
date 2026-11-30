@@ -52,6 +52,8 @@ lc_async_ring_destroy	munmap	x86_64 aarch64
 lc_async_ring_destroy	write	x86_64 aarch64
 lc_async_wait	io_uring_enter	x86_64 aarch64
 lc_async_wait_ex	io_uring_enter	x86_64 aarch64
+lc_atexit	gettid	x86_64 aarch64
+lc_atexit	rt_sigprocmask	x86_64 aarch64
 lc_barrier_wait	futex	x86_64 aarch64
 lc_call_once	futex	x86_64 aarch64
 lc_condvar_broadcast	futex	x86_64 aarch64
@@ -71,7 +73,12 @@ lc_directory_open	openat	x86_64 aarch64
 lc_event_fd_create	eventfd2	x86_64 aarch64
 lc_event_fd_read	read	x86_64 aarch64
 lc_event_fd_write	write	x86_64 aarch64
+lc_exit	exit	x86_64 aarch64
 lc_exit	exit_group	x86_64 aarch64
+lc_exit	gettid	x86_64 aarch64
+lc_exit	nanosleep	x86_64 aarch64
+lc_exit	rt_sigprocmask	x86_64 aarch64
+lc_exit	sched_yield	x86_64 aarch64
 lc_file_get_size	statx	x86_64 aarch64
 lc_file_read_all	arch_prctl	x86_64
 lc_file_read_all	close	x86_64 aarch64
@@ -252,8 +259,13 @@ lc_library_open	munmap	x86_64 aarch64
 lc_library_open	openat	x86_64 aarch64
 lc_library_open	read	x86_64 aarch64
 lc_library_open	write	x86_64 aarch64
+lc_lifecycle_enable_shutdown_signals	exit	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	exit_group	x86_64 aarch64
+lc_lifecycle_enable_shutdown_signals	gettid	x86_64 aarch64
+lc_lifecycle_enable_shutdown_signals	nanosleep	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	rt_sigaction	x86_64 aarch64
+lc_lifecycle_enable_shutdown_signals	rt_sigprocmask	x86_64 aarch64
+lc_lifecycle_enable_shutdown_signals	sched_yield	x86_64 aarch64
 lc_log	clock_gettime	x86_64 aarch64
 lc_log	gettid	x86_64 aarch64
 lc_log	write	x86_64 aarch64
