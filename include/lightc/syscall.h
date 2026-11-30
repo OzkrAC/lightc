@@ -397,6 +397,7 @@ static inline lc_sysret lc_kernel_set_heap_end(void *addr) {
 
 /* madvise advice flags */
 #define MADV_DONTNEED  4
+#define MADV_DONTFORK  10   /* a child of fork gets no copy of the range */
 
 /* Advise the kernel about the `len` bytes at `addr`, as madvise does. */
 static inline lc_sysret lc_kernel_advise_memory(void *addr, size_t len, int32_t advice) {

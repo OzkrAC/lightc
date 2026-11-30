@@ -519,6 +519,140 @@ static void test_async_ring_fd_close_on_exec(void) {
     lc_async_ring_destroy(rp.value);
 }
 
+/* ===== A child of fork has no mapping of the ring =====
+ *
+ * lc_async_ring_create marks the ring's SQ, CQ and SQE mappings
+ * MADV_DONTFORK, so a child of fork has none of them: /proc/self/maps lists
+ * the parent's, each of the [io_uring] inode, and none in the child. The
+ * child's lc_async_ring_destroy unmaps nothing: a page the child maps at the
+ * address of the parent's first mapping, which MAP_FIXED_NOREPLACE gets
+ * only where nothing is mapped, is still there after it. A child that uses
+ * the ring, as lc_async_get_free_slots reads it, dies of SIGSEGV, where it
+ * shared the parent's ring before, and is made not dumpable first, so that
+ * no core is dumped. The parent's ring works on through both.
+ */
+
+#define DF_MAP_FIXED_NOREPLACE 0x100000   /* <linux/mman.h>, Linux 4.17 */
+#define DF_PR_SET_DUMPABLE     4          /* <linux/prctl.h> */
+
+/* The mappings of an io_uring in /proc/self/maps, and in *first the start
+ * of the first, or -1 when it cannot be read. */
+static int32_t ring_mappings(uintptr_t *first) {
+    static char maps[1 << 16];
+    lc_sysret fd = lc_kernel_open_file("/proc/self/maps", O_RDONLY, 0);
+    if (fd < 0) return -1;
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, maps, sizeof maps);
+    lc_kernel_close_file((int32_t)fd);
+    if (n <= 0 || n == (lc_sysret)sizeof maps) return -1;
+    int32_t count = 0;
+    for (int64_t line = 0; line < n; ) {
+        int64_t end = line;
+        while (end < n && maps[end] != '\n') end++;
+        bool ring = false;
+        for (int64_t i = line; i + 10 <= end && !ring; i++)
+            ring = lc_string_equal(maps + i, 10, "[io_uring]", 10);
+        if (ring) {
+            if (count == 0 && first) {
+                uintptr_t start = 0;
+                for (int64_t i = line; i < end && maps[i] != '-'; i++) {
+                    char c = maps[i];
+                    start = start * 16 + (uintptr_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+                }
+                *first = start;
+            }
+            count++;
+        }
+        line = end + 1;
+    }
+    return count;
+}
+
+static lc_async_ring *forked_ring;
+static uintptr_t forked_ring_first;
+
+/* In the child: no mapping, and a destroy that unmaps nothing. */
+static int32_t child_without_the_ring(void) {
+    if (ring_mappings(NULL) != 0) return 10;
+    size_t page = lc_runtime_page_size();
+    void *at = (void *)forked_ring_first;
+    void *mine = lc_kernel_map_memory(at, page, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS | DF_MAP_FIXED_NOREPLACE, -1, 0);
+    if (mine != at) return 11;   /* the parent's mapping is there */
+    *(volatile uint32_t *)mine = 0x5a5a5a5a;
+    lc_async_ring_destroy(forked_ring);
+    return *(volatile uint32_t *)mine == 0x5a5a5a5a ? 0 : 12;   /* or SIGSEGV */
+}
+
+/* In the child: the ring's memory is not there to read. */
+static int32_t child_that_uses_the_ring(void) {
+    (void)lc_kernel_prctl(DF_PR_SET_DUMPABLE, 0, 0, 0, 0);
+    (void)lc_async_get_free_slots(forked_ring);
+    return 20;
+}
+
+/* The wait status of body run in a child of fork. */
+static int32_t forked_status(int32_t (*body)(void)) {
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(body());
+    int32_t status = -1;
+    if (pid > 0) (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    return status;
+}
+
+static void test_async_ring_not_in_a_forked_child(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    TEST_REQUIRE_EQ(ring_mappings(NULL), 0);
+    lc_result_ptr rp = lc_async_ring_create(4);
+    TEST_REQUIRE(lc_ptr_is_ok(rp));
+    forked_ring = rp.value;
+    int32_t mapped = ring_mappings(&forked_ring_first);
+    TEST_ASSERT(mapped == 2 || mapped == 3);   /* SQ and CQ, one with IORING_FEAT_SINGLE_MMAP, and SQEs */
+
+    TEST_ASSERT_EQ(forked_status(child_without_the_ring), 0);   /* 10 to 12 name the check */
+    int32_t used = forked_status(child_that_uses_the_ring);
+    TEST_ASSERT_EQ(used & 0x7f, LC_SIGSEGV);
+
+    TEST_ASSERT_EQ(ring_mappings(NULL), mapped);
+    TEST_REQUIRE(queue_nop(forked_ring, 7));
+    lc_async_result r[4];
+    lc_result w = lc_async_wait_ex(forked_ring, r, 4);
+    TEST_ASSERT_EQ(w.error, 0);
+    TEST_ASSERT_EQ(w.value, (int64_t)1);
+    if (w.value == 1) TEST_ASSERT_EQ(r[0].tag, (uint64_t)7);
+    lc_async_ring_destroy(forked_ring);
+    TEST_ASSERT_EQ(ring_mappings(NULL), 0);
+}
+
+#ifdef LC_FAULTINJECT
+#include <lightc/fault.h>
+
+/* A ring whose mappings cannot all be marked MADV_DONTFORK is not made: a
+ * fault rule fails the first madvise, the SQ ring's, and then the second,
+ * the SQEs' or the CQ ring's, and lc_async_ring_create returns its errno,
+ * with no mapping and no fd of the ring left. */
+static void test_async_ring_not_made_unless_kept_from_children(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    for (uint32_t nth = 1; nth <= 2; nth++) {
+        lc_sysret probe = lc_kernel_open_file("/dev/null", O_RDONLY, 0);
+        TEST_REQUIRE(probe >= 0);
+        lc_kernel_close_file((int32_t)probe);
+        lc_fault_rule rule = { .nr = SYS_madvise, .nth = nth, .count = 1, .error = LC_ERR_PERM };
+        lc_result armed = lc_fault_arm(&rule);
+        TEST_REQUIRE_OK(armed);
+        lc_result_ptr rp = lc_async_ring_create(4);
+        uint64_t hits = lc_fault_hits(armed.value);
+        lc_fault_disarm(armed.value);
+        TEST_ASSERT_EQ(rp.error, LC_ERR_PERM);
+        TEST_ASSERT_EQ(hits, (uint64_t)1);
+        if (lc_ptr_is_ok(rp)) lc_async_ring_destroy(rp.value);
+        TEST_ASSERT_EQ(ring_mappings(NULL), 0);
+        lc_sysret next = lc_kernel_open_file("/dev/null", O_RDONLY, 0);
+        TEST_ASSERT_EQ(next, probe);   /* the ring's fd was closed */
+        if (next >= 0) lc_kernel_close_file((int32_t)next);
+    }
+}
+#endif /* LC_FAULTINJECT */
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -558,6 +692,10 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_async_wait_ex_returns_on_a_signal);
     TEST_RUN(test_async_wait_retries_a_signal);
     TEST_RUN(test_async_ring_fd_close_on_exec);
+    TEST_RUN(test_async_ring_not_in_a_forked_child);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_async_ring_not_made_unless_kept_from_children);
+#endif
 
     return test_main();
 }

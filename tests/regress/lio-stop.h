@@ -16,9 +16,12 @@
  *           unshare(CLONE_NEWUSER | CLONE_NEWNET) as an unprivileged user
  *           can, as `unshare -rn` does, where the loopback is down. A test
  *           of one skips, saying why, where no such namespace can be made
- *           (stop_netns_why). Each try takes the next port: a worker's
- *           accept, still in flight when its ring is destroyed, keeps the
- *           closed listener's port until the kernel has cancelled it.
+ *           (stop_netns_why). Each try takes the next port, which it had
+ *           to while a worker's accept, left in flight as its ring was
+ *           destroyed, kept the closed listener's port until the kernel
+ *           had cancelled it; the loop's teardown now cancels and reaps
+ *           it first, and test_lightio checks that a port binds again at
+ *           once.
  *
  * In both places the wake-up lio_loop_run_threaded used to make, a connect
  * to 127.0.0.1 at the port it was given, fails, and the child checks that

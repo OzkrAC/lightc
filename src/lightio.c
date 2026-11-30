@@ -8,6 +8,7 @@
 #include <lightc/heap.h>
 #include <lightc/print.h>
 #include <lightc/thread.h>
+#include <lightc/time.h>
 #include <stdatomic.h>
 #include "kernel.h"          /* IORING_OP_TIMEOUT, IORING_OP_ACCEPT, SOCK_CLOEXEC, lio_kernel_timespec */
 #include "internal.h"        /* LC_SLOT_LIO_LOOP, guarded_stack_map */
@@ -27,6 +28,19 @@
 #define LIO_TAG_WAKE      0xFFFFFFFEULL   /* the read of the loop's eventfd */
 #define LIO_TAG_BACKOFF   0xFFFFFFFDULL   /* the timeout before the accept's next try */
 #define LIO_TAG_CANCEL    0xFFFFFFFCULL   /* a cancel of one of the loop's own operations */
+#define LIO_TAG_TEARDOWN  0xFFFFFFFBULL   /* the timeout that bounds the teardown's wait */
+
+/* A cancel of a connection's request, which only the teardown makes, is
+ * tagged LIO_TAG_SLOT_CANCEL plus the slot's index: below the loop's own
+ * tags and above every slot's, so that the cancel's completion says whose
+ * request it was for. */
+#define LIO_TAG_SLOT_CANCEL 0xFFFF0000ULL
+
+/* The longest the teardown waits for what it cancelled to complete. A
+ * cancel completes at once, and so does what it cancels, unless the kernel
+ * is in the middle of running it; this bounds a request that ignores both
+ * its cancel and a shutdown(2) of its socket. */
+#define LIO_TEARDOWN_MS   1000
 
 /* The backoff of an accept that failed for want of an fd or of memory:
  * 10 ms after the first such failure, twice as long after each next one,
@@ -51,6 +65,7 @@ typedef enum {
 #define SLOT_RUNNING  2
 #define SLOT_WAITING  3
 #define SLOT_FINISHED 4
+#define SLOT_CANCELLING 5   /* WAITING, with a cancel of its request staged: in the teardown only */
 
 /* ========================================================================
  * Structures
@@ -120,6 +135,19 @@ struct lio_loop {
 
     /* The errno of the io_uring failure that stopped the loop, or 0 */
     int32_t              error;
+
+    /* The teardown, lio_loop_teardown. pid is the process that made the
+     * loop, as getpid gives it: only there are the ring's requests the
+     * loop's to cancel, as a child of fork shares the ring with its
+     * parent. torn_down says that the teardown has run, and keep_memory
+     * that it left the eventfd's read in flight, which the kernel may yet
+     * complete into wake_count, so that the loop's memory must not be
+     * freed. teardown_spec is the time of the timeout that bounds its wait,
+     * as the kernel takes it. */
+    int32_t              pid;
+    bool                 torn_down;
+    bool                 keep_memory;
+    lio_kernel_timespec  teardown_spec;
 };
 
 /* ========================================================================
@@ -212,6 +240,16 @@ static lio_accept_state lio_accept_failed(int32_t error) {
     default:
         return LIO_ACCEPT_BACKOFF_DUE;
     }
+}
+
+/* Whether an accept's `error` says that the listener's fd number is no
+ * longer the listener's: EBADF, as the program closed it, or ENOTSOCK, as
+ * it is another file now. The loop then drops the number, so that neither
+ * lio_loop_destroy nor a new lio_tcp_serve closes it, nor a worker accepts
+ * on it, when it may by then be a file of the program's. EINVAL leaves the
+ * listener the loop's, shut down, so the loop keeps it, to close. */
+static bool lio_listener_lost(int32_t error) {
+    return error == LC_ERR_BADF || error == LC_ERR_NOTSOCK;
 }
 
 /* Arm what accepting needs next, before the loop waits: the accept, or the
@@ -351,6 +389,11 @@ lc_result_ptr lio_loop_create_ex(void) {
     loop->backoff_ms   = LIO_BACKOFF_FIRST_MS;
     loop->cancels      = 0;
 
+    /* The teardown has not run; its ring's requests are this process's */
+    loop->pid         = lc_kernel_get_process_id();
+    loop->torn_down   = false;
+    loop->keep_memory = false;
+
     return lc_ok_ptr(loop);
 }
 
@@ -359,27 +402,19 @@ lio_loop *lio_loop_create(void) {
     return lc_ptr_is_ok(created) ? created.value : NULL;
 }
 
+static bool lio_loop_teardown(lio_loop *loop);
+
+/* The teardown first, which leaves nothing in flight on the ring, then the
+ * listener, which no accept holds any more, so that its port is free once
+ * this returns, then the eventfd. The loop's memory stays when the
+ * teardown left a read of the eventfd in flight, which can complete into
+ * it. */
 void lio_loop_destroy(lio_loop *loop) {
     if (!loop) return;
-
-    /* Close server socket */
-    if (loop->server_fd >= 0) {
-        lc_kernel_close_file(loop->server_fd);
-    }
-
-    /* Free all active slot stacks */
-    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
-        if (loop->slots[i].state != SLOT_FREE && loop->slots[i].stack_base) {
-            lc_kernel_unmap_memory(loop->slots[i].stack_base, loop->slots[i].stack_size);
-        }
-    }
-
-    /* The eventfd before the ring. lio_loop_run returns with no read of it
-     * in flight, unless the ring failed; with no fd of it left, such a read
-     * cannot complete into the loop while the ring's teardown cancels it. */
+    bool may_free = lio_loop_teardown(loop);
+    if (loop->server_fd >= 0) lc_kernel_close_file(loop->server_fd);
     lc_kernel_close_file(loop->wake_fd);
-    lc_async_ring_destroy(loop->ring);
-    lc_heap_free(loop);
+    if (may_free) lc_heap_free(loop);
 }
 
 /* lio_loop_stop runs in signal handlers, which may interrupt anything, so
@@ -467,7 +502,10 @@ static int32_t lio_take_completions(lio_loop *loop, const lc_async_result *resul
                 }
             } else {
                 loop->accept_state = lio_accept_failed(-got);
-                if (loop->accept_state == LIO_ACCEPT_STOPPED) loop->accept_error = -got;
+                if (loop->accept_state == LIO_ACCEPT_STOPPED) {
+                    loop->accept_error = -got;
+                    if (lio_listener_lost(-got)) loop->server_fd = -1;
+                }
             }
         } else if (results[i].tag == LIO_TAG_BACKOFF) {
             /* -ETIME when the backoff ran out, -ECANCELED when
@@ -626,17 +664,244 @@ void lio_loop_run(lio_loop *loop) {
 }
 
 /* ========================================================================
+ * Teardown
+ *
+ * lio_loop_destroy and each worker of lio_loop_run_threaded, as its run
+ * returns, end a loop with lio_loop_teardown. What a loop can have in
+ * flight on its ring then: the accept, which a run leaves armed for the
+ * next; and, after a run that io_uring failed, the eventfd's read, the
+ * backoff's timeout and cancels; and each WAITING slot's request, a
+ * receive, a send or lio_sleep's timeout, into or out of a buffer that is
+ * often on the slot's coroutine stack. Unmapped with such a request in
+ * flight, the stack's pages could be mapped again, by anything, and the
+ * kernel would then write what the socket receives into that memory: a
+ * child of fork that holds the ring's fd keeps the ring and its requests
+ * alive past the ring's destroy, and closing a socket does not end a
+ * request on it, which holds the socket.
+ *
+ * So the teardown cancels every operation in flight, by its tag, with
+ * IORING_OP_ASYNC_CANCEL, and reaps until each has completed: a cancelled
+ * request completes with -ECANCELED, or with what it did if it completed
+ * first. A cancel that finds a connection's request running in the kernel
+ * (-EALREADY), as an io_uring worker thread runs one that blocks, gets
+ * shutdown(2) on the slot's socket, which ends a receive or a send there.
+ * A connection that an accept took meanwhile is closed, unserved. No
+ * coroutine is resumed: a handler suspended in lio_read, lio_write or
+ * lio_sleep never returns from it. Then each slot that is not FREE has its
+ * socket closed and its stack unmapped, and the ring is destroyed.
+ *
+ * The wait is bounded: a timeout of LIO_TEARDOWN_MS, tagged
+ * LIO_TAG_TEARDOWN and itself cancelled and reaped once nothing else is in
+ * flight, ends a wait that nothing else would, and the monotonic clock
+ * bounds a run of waits that io_uring answers at once with EAGAIN or EBUSY.
+ * At the bound, or when io_uring fails with an error it cannot wait out,
+ * the teardown gives up on what is still in flight: each such slot's
+ * socket gets shutdown(2), which is not waited for, and its stack stays
+ * mapped, as does the loop's memory while the eventfd's read is among
+ * them, so that a late completion writes into memory that nothing else
+ * uses. Its sockets are still closed and the ring destroyed. A cancel that
+ * cannot be staged, the queue being full, is staged again after the next
+ * wait has made room.
+ * ======================================================================== */
+
+/* Whether a slot's request is in flight */
+static bool lio_slot_in_flight(const lio_slot *s) {
+    return s->state == SLOT_WAITING || s->state == SLOT_CANCELLING;
+}
+
+/* Whether the teardown still waits for an operation of the loop's own or
+ * a slot's request. Cancels and the bound's timeout are counted apart. */
+static bool lio_teardown_pending(const lio_loop *loop) {
+    if (loop->wake_armed) return true;
+    if (loop->accept_state == LIO_ACCEPT_ARMED || loop->accept_state == LIO_ACCEPT_BACKING_OFF)
+        return true;
+    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++)
+        if (lio_slot_in_flight(&loop->slots[i])) return true;
+    return false;
+}
+
+/* Cancel slot's request, as lio_cancel does the loop's own operations, with
+ * a cancel tagged LIO_TAG_SLOT_CANCEL plus the slot. */
+static bool lio_cancel_slot(lio_loop *loop, int32_t slot) {
+    if (!lio_stage(loop, IORING_OP_ASYNC_CANCEL, -1, (uint64_t)slot, 0, 0,
+                   LIO_TAG_SLOT_CANCEL + (uint64_t)slot))
+        return false;
+    loop->cancels++;
+    return true;
+}
+
+/* shutdown(2) on the socket of each slot whose request is still in
+ * flight: the teardown's last resort, which ends a receive or send the
+ * kernel is in, without waiting for it. */
+static void lio_shut_down_in_flight(lio_loop *loop) {
+    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
+        lio_slot *s = &loop->slots[i];
+        if (lio_slot_in_flight(s) && s->fd >= 0) (void)lc_socket_shutdown(s->fd, LC_SHUT_BOTH);
+    }
+}
+
+/* The teardown's own state: whether the timeout that bounds its wait is in
+ * flight, and whether it ran out. */
+typedef struct {
+    bool deadline;
+    bool ran_out;
+} lio_teardown_state;
+
+/* Take the completions the teardown reaps. Each says only that its
+ * operation is no longer in flight: nothing is served, resumed or armed
+ * again. A connection an accept took is closed. A slot's cancel that found
+ * the request running (-EALREADY) shuts its socket down, to end it. */
+static void lio_teardown_take(lio_loop *loop, lio_teardown_state *t,
+                              const lc_async_result *results, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t tag = results[i].tag;
+        int32_t got = results[i].result;
+        if (tag == LIO_TAG_WAKE) {
+            loop->wake_armed = false;
+        } else if (tag == LIO_TAG_ACCEPT) {
+            if (got >= 0) lc_kernel_close_file(got);
+            loop->accept_state = LIO_ACCEPT_IDLE;
+        } else if (tag == LIO_TAG_BACKOFF) {
+            loop->accept_state = LIO_ACCEPT_IDLE;
+        } else if (tag == LIO_TAG_TEARDOWN) {
+            t->deadline = false;
+            if (got == -LC_ERR_TIME) t->ran_out = true;
+        } else if (tag == LIO_TAG_CANCEL) {
+            if (loop->cancels > 0) loop->cancels--;
+        } else if (tag >= LIO_TAG_SLOT_CANCEL && tag < LIO_TAG_SLOT_CANCEL + LIO_MAX_SLOTS) {
+            if (loop->cancels > 0) loop->cancels--;
+            lio_slot *s = &loop->slots[tag - LIO_TAG_SLOT_CANCEL];
+            if (got == -LC_ERR_ALREADY && lio_slot_in_flight(s) && s->fd >= 0)
+                (void)lc_socket_shutdown(s->fd, LC_SHUT_BOTH);
+        } else if (tag < LIO_MAX_SLOTS) {
+            lio_slot *s = &loop->slots[tag];
+            if (lio_slot_in_flight(s)) {
+                s->pending_result = got;
+                s->state = SLOT_READY;
+            }
+        }
+    }
+}
+
+/* Cancel what is in flight and reap until nothing is, within the bound:
+ * the teardown's first half, in the process that made the loop. */
+static void lio_teardown_drain(lio_loop *loop) {
+    const int64_t bound_ns = (int64_t)LIO_TEARDOWN_MS * 1000000;
+    int64_t start = lc_time_now_monotonic();
+    lio_teardown_state t = { false, false };
+    bool accept_cancelled = false, backoff_cancelled = false, wake_cancelled = false;
+    bool deadline_cancelled = false, gave_up = false;
+
+    for (;;) {
+        int64_t elapsed = lc_time_now_monotonic() - start;
+        bool waiting = !gave_up && lio_teardown_pending(loop);
+        if (waiting && (t.ran_out || elapsed >= bound_ns)) {
+            lio_shut_down_in_flight(loop);
+            gave_up = true;
+            waiting = false;
+        }
+        if (!waiting && loop->cancels == 0) {
+            /* Nothing of the loop's is left: the bound's timeout goes too */
+            if (!t.deadline) break;
+            if (!deadline_cancelled) deadline_cancelled = lio_cancel(loop, LIO_TAG_TEARDOWN);
+        }
+        if (elapsed >= 2 * bound_ns) break;   /* cancels never take this: a stop for a spin */
+
+        /* The bound, before every wait for something else */
+        if (!t.deadline && !deadline_cancelled) {
+            loop->teardown_spec.tv_sec  = LIO_TEARDOWN_MS / 1000;
+            loop->teardown_spec.tv_nsec = (int64_t)(LIO_TEARDOWN_MS % 1000) * 1000000;
+            t.deadline = lio_stage(loop, IORING_OP_TIMEOUT, -1,
+                                   (uint64_t)(uintptr_t)&loop->teardown_spec, 1, 0,
+                                   LIO_TAG_TEARDOWN);
+        }
+        /* A cancel of each operation in flight that has none yet */
+        if (waiting) {
+            if (loop->accept_state == LIO_ACCEPT_ARMED && !accept_cancelled)
+                accept_cancelled = lio_cancel(loop, LIO_TAG_ACCEPT);
+            if (loop->accept_state == LIO_ACCEPT_BACKING_OFF && !backoff_cancelled)
+                backoff_cancelled = lio_cancel(loop, LIO_TAG_BACKOFF);
+            if (loop->wake_armed && !wake_cancelled)
+                wake_cancelled = lio_cancel(loop, LIO_TAG_WAKE);
+            for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
+                if (loop->slots[i].state != SLOT_WAITING) continue;
+                if (!lio_cancel_slot(loop, i)) break;   /* the queue is full: after the wait */
+                loop->slots[i].state = SLOT_CANCELLING;
+            }
+        }
+        lc_async_result results[64];
+        lc_result waited = lc_async_wait_ex(loop->ring, results, 64);
+        lio_teardown_take(loop, &t, results, (uint32_t)waited.value);
+        if (!lio_can_retry(waited.error)) {
+            if (!gave_up) lio_shut_down_in_flight(loop);
+            break;
+        }
+    }
+}
+
+/* Close slot's socket and free its stack. A request still in flight, as
+ * after a teardown that gave up, keeps the stack mapped: the kernel may yet
+ * write into it what the socket receives, or send from it. */
+static void lio_slot_release(lio_loop *loop, lio_slot *s) {
+    if (s->fd >= 0) lc_kernel_close_file(s->fd);
+    if (s->stack_base && !lio_slot_in_flight(s))
+        lc_kernel_unmap_memory(s->stack_base, s->stack_size);
+    s->fd = -1;
+    s->stack_base = NULL;
+    s->state = SLOT_FREE;
+    loop->active_count--;
+}
+
+/* End the loop's ring and connections, as the comment above says, once:
+ * a second call does nothing. In a child of fork, whose copy of the loop
+ * shares its ring with the parent, the requests in flight are the
+ * parent's, into the parent's memory: the child cancels and reaps none of
+ * them, and only closes its copies of the sockets, unmaps its copies of
+ * the stacks and destroys its copy of the ring. The listener and the
+ * eventfd are the caller's to close. Returns whether the loop's memory may
+ * be freed: false when the eventfd's read may still complete into it. */
+static bool lio_loop_teardown(lio_loop *loop) {
+    if (loop->torn_down) return !loop->keep_memory;
+    loop->torn_down = true;
+    bool own = lc_kernel_get_process_id() == loop->pid;
+    if (own) lio_teardown_drain(loop);
+    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
+        lio_slot *s = &loop->slots[i];
+        if (s->state == SLOT_FREE) continue;
+        if (!own) s->state = SLOT_READY;   /* nothing of the child's is in flight */
+        lio_slot_release(loop, s);
+    }
+    loop->keep_memory = own && loop->wake_armed;
+    lc_async_ring_destroy(loop->ring);
+    loop->ring = NULL;
+    return !loop->keep_memory;
+}
+
+/* ========================================================================
  * Public API: TCP Server
  * ======================================================================== */
 
 lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler) {
+    /* One listener a loop. While it has one that accepts, its accept may be
+     * in flight, as a run leaves it for the next, so a second is refused
+     * rather than swapped in under it. One whose error stopped the
+     * accepting has nothing in flight, and is replaced below. */
+    if (loop->server_fd >= 0 && loop->accept_state != LIO_ACCEPT_STOPPED)
+        return lc_err(LC_ERR_BUSY);
+
     /* Create server socket */
     lc_result r = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM, 0);
     if (lc_is_err(r)) return r;
     int32_t fd = (int32_t)r.value;
 
-    /* Set reuse address */
-    lc_socket_set_reuse_address(fd);
+    /* SO_REUSEADDR, so that the port binds again at once after the loop:
+     * its own connections, closed first by it, wait in TIME_WAIT for a
+     * minute, which blocks a bind to the port without it. */
+    lc_result reuse = lc_socket_set_reuse_address(fd);
+    if (lc_is_err(reuse)) {
+        lc_socket_close(fd);
+        return reuse;
+    }
 
     /* Bind to port */
     lc_socket_address addr = lc_socket_address_any(port);
@@ -652,6 +917,11 @@ lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler) {
         lc_socket_close(fd);
         return listen_r;
     }
+
+    /* The last listener, whose error stopped the accepting, if the loop
+     * still holds it: shut down, as EINVAL says (EBADF and ENOTSOCK made
+     * the loop drop it), or failed by its backoff's timeout. */
+    if (loop->server_fd >= 0) lc_kernel_close_file(loop->server_fd);
 
     loop->server_fd      = fd;
     loop->server_port    = port;
@@ -819,33 +1089,42 @@ void lio_sleep(lio_stream *stream, int64_t milliseconds) {
 #define LIO_MAX_WORKERS 16
 
 /* Free a worker's loop once its thread has been joined, or did not start.
- * The server fd is the caller's, which stays open. */
+ * The worker's thread tore the loop down as its run returned; this tears
+ * down one whose thread did not start, with nothing in flight. The
+ * eventfd is closed only now, after the join, as the caller's
+ * lio_loop_stop may write it until then. The server fd is the caller's,
+ * which stays open. */
 static void lio_worker_loop_free(lio_loop *loop) {
     loop->server_fd = -1;
+    bool may_free = lio_loop_teardown(loop);
     lc_kernel_close_file(loop->wake_fd);
-    lc_async_ring_destroy(loop->ring);
-    loop->ring = NULL;
-    lc_heap_free(loop);
+    if (may_free) lc_heap_free(loop);
 }
 
 /* A worker: its loop, which the caller made, accepts on the shared server
  * fd until the caller stops it, or until its ring fails, or until an error
  * of the listener's has stopped its accepting and its connections have
  * finished, with the errno kept in the loop. Its run arms the accept, and
- * backs it off, as any run does. The loop is the caller's, which frees it
- * after the join. */
+ * backs it off, as any run does. Then it tears its loop down, on this
+ * thread, which submitted what is in flight: the kernel completes a
+ * cancelled request of a thread that has exited in a worker of its own,
+ * later. The loop is the caller's, which frees it after the join. */
 static int32_t lio_worker_thread(void *arg) {
     lio_loop *loop = (lio_loop *)arg;
     lio_loop_run(loop);
+    (void)lio_loop_teardown(loop);
     return 0;
 }
 
 lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count) {
     /* Without a listener a worker would accept on fd -1 and re-arm the
-     * failed accept for ever, at full CPU; lio_loop_run returns at once. */
+     * failed accept for ever, at full CPU; lio_loop_run returns at once.
+     * A loop that dropped its listener's number gives the errno that made
+     * it, as lio_loop_run does. */
     if (loop->server_fd < 0) {
-        loop->error = LC_ERR_BADF;
-        return lc_err(LC_ERR_BADF);
+        int32_t error = loop->accept_error != 0 ? loop->accept_error : LC_ERR_BADF;
+        loop->error = error;
+        return lc_err(error);
     }
 
     if (thread_count == 0) thread_count = 4;  /* default */
@@ -917,11 +1196,20 @@ lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count) {
     }
 
     /* Join only the threads that were actually created. The join orders each
-     * worker's write of its error before the read here. */
+     * worker's write of its error before the read here. Each worker has
+     * torn its loop down by then, its connections closed and nothing in
+     * flight on its ring, so no accept holds the listener any more. A
+     * worker that found the listener's number closed or another file's
+     * dropped it, and so does the loop. */
     int32_t error = wait_error;
     for (uint32_t i = 0; i < created_count; i++) {
         lc_thread_join(&threads[i]);
         if (error == 0) error = workers[i]->error;
+        if (workers[i]->server_fd < 0 && lio_listener_lost(workers[i]->accept_error)) {
+            loop->server_fd    = -1;
+            loop->accept_state = LIO_ACCEPT_STOPPED;
+            loop->accept_error = workers[i]->accept_error;
+        }
         lio_worker_loop_free(workers[i]);
     }
     loop->error = error;

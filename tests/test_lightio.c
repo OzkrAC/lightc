@@ -665,10 +665,15 @@ static int32_t again_client(uint16_t port) {
     return (int32_t)c.value;
 }
 
-/* Whether fd gets the echo of msg back, AGAIN_WAIT_MS at most. */
+/* Whether fd gets the echo of msg back, AGAIN_WAIT_MS at most. The receive
+ * starts again after an EINTR: a thread that used a ring is interrupted
+ * when the kernel tears that ring down, as the loop's teardown does. */
 static bool again_echoed(int32_t fd, const char *msg) {
     char buf[16];
-    lc_result got = lc_socket_receive(fd, buf, sizeof buf);
+    lc_result got;
+    do
+        got = lc_socket_receive(fd, buf, sizeof buf);
+    while (got.error == LC_ERR_INTR);
     return lc_is_ok(got) && lc_string_equal(buf, (size_t)got.value, msg, lc_string_length(msg));
 }
 
@@ -709,6 +714,225 @@ static void test_lightio_accepts_again_after_a_stop(void) {
     expect_returns_in_child(accepts_again_after_a_stop);
 }
 
+/* ===== A loop's port binds again at once =====
+ *
+ * The loop's teardown cancels the accept in flight on its listener, the
+ * loop's own after lio_loop_run and each worker's in
+ * lio_loop_run_threaded, and reaps it, before lio_loop_destroy closes the
+ * listener: nothing holds the listener then, and a new one binds the port
+ * at once. Before, an accept left in flight as its ring was destroyed held
+ * the listener, listening, until the kernel's asynchronous teardown of the
+ * ring had cancelled it, and the bind failed with EADDRINUSE meanwhile.
+ * Each round's connection is closed by the server first, so that it waits
+ * in TIME_WAIT on the port, which a bind gets past only with SO_REUSEADDR:
+ * lio_tcp_serve sets it, which getsockopt checks. The loop's thread runs
+ * it and destroys it, as a program does, and the test binds the port again
+ * as soon as that thread has been joined, REBIND_ROUNDS times, single and
+ * threaded. It runs in a child under a watchdog of 5 s, which exits with
+ * 0, or with the step that failed.
+ */
+
+#define REBIND_ROUNDS    5
+#define REBIND_WORKERS   2
+#define SO_REUSEADDR_OPT 2   /* asm-generic, as on both arches */
+
+static lio_loop *rebind_loop;
+static bool rebind_threaded;
+static _Atomic(int32_t) rebind_stopped;   /* lio_loop_stop has returned */
+
+/* Echoes once, and returns: the loop closes the connection first. */
+static void reply_and_close(lio_stream *stream) {
+    char buf[16];
+    int32_t n = lio_read(stream, buf, sizeof buf);
+    if (n > 0) (void)lio_write(stream, buf, (uint32_t)n);
+}
+
+/* The run, then the destroy, once the stop that ended the run has
+ * returned, as it reads the loop after its flag ends the run. */
+static int32_t run_and_destroy(void *arg) {
+    (void)arg;
+    if (rebind_threaded) (void)lio_loop_run_threaded(rebind_loop, REBIND_WORKERS);
+    else lio_loop_run(rebind_loop);
+    while (!atomic_load(&rebind_stopped)) lc_time_sleep_milliseconds(1);
+    lio_loop_destroy(rebind_loop);
+    return 0;
+}
+
+/* A receive of the client's that a signal does not end: the kernel's
+ * teardown of a ring interrupts each thread that used it, as one that made
+ * it, as a signal would, and a receive with a timeout, SO_RCVTIMEO, then
+ * fails with EINTR, where one without restarts. */
+static lc_result rebind_receive(int32_t fd, void *buf, size_t size) {
+    lc_result got;
+    do got = lc_socket_receive(fd, buf, size);
+    while (got.error == LC_ERR_INTR);
+    return got;
+}
+
+/* A loop listening on `port`, and in *listener its listener's fd. */
+static lio_loop *rebind_listen(uint16_t port, lio_handler handler, int32_t *listener) {
+    lio_loop *loop = lio_loop_create();
+    if (!loop) return NULL;
+    *listener = next_fd();
+    lc_result served = lio_tcp_serve(loop, port, handler);
+    if (lc_is_err(served)) {
+        lio_loop_destroy(loop);
+        return NULL;
+    }
+    return loop;
+}
+
+static int32_t rebind_round(void) {
+    int32_t listener;
+    rebind_loop = rebind_listen(0, reply_and_close, &listener);
+    if (!rebind_loop) return 10;
+    int32_t reuse = 0;
+    uint32_t reuse_size = sizeof reuse;
+    lc_result got = lc_socket_get_option(listener, LC_SOL_SOCKET, SO_REUSEADDR_OPT, &reuse, &reuse_size);
+    if (lc_is_err(got) || reuse != 1) return 11;
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) return 12;
+    uint16_t port = lc_network_to_host_16(bound.port);
+
+    atomic_store(&rebind_stopped, 0);
+    lc_thread server;
+    if (lc_is_err(lc_thread_create(&server, run_and_destroy, NULL))) return 13;
+    int32_t client = again_client(port);
+    if (client < 0 || lc_is_err(lc_socket_send(client, "bye", 3))) return 14;
+    char reply[8];
+    lc_result echoed = rebind_receive(client, reply, sizeof reply);
+    if (lc_is_err(echoed) || !lc_string_equal(reply, (size_t)echoed.value, "bye", 3)) return 15;
+    lc_result end = rebind_receive(client, reply, sizeof reply);
+    if (lc_is_err(end) || end.value != 0) return 16;   /* the loop closed first */
+    lc_socket_close(client);
+    lio_loop_stop(rebind_loop);
+    atomic_store(&rebind_stopped, 1);
+    lc_thread_join(&server);
+
+    lio_loop *again = rebind_listen(port, reply_and_close, &listener);
+    if (!again) return 17;   /* EADDRINUSE */
+    lio_loop_destroy(again);
+    return 0;
+}
+
+static int32_t port_binds_again(void) {
+    for (int32_t round = 0; round < 2 * REBIND_ROUNDS; round++) {
+        rebind_threaded = round >= REBIND_ROUNDS;
+        int32_t failed = rebind_round();
+        if (failed != 0) {
+            lc_print_string(TEST_FD, "  failed in round ", 18);
+            lc_print_signed(TEST_FD, round);
+            lc_print_newline(TEST_FD);
+            return failed + (rebind_threaded ? 20 : 0);
+        }
+    }
+    return 0;
+}
+
+static void test_lightio_port_binds_again_after_the_loop(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(port_binds_again);
+}
+
+/* ===== One listener a loop =====
+ *
+ * A second lio_tcp_serve on a loop whose listener accepts fails with
+ * LC_ERR_BUSY and makes no socket: its accept may be in flight on the
+ * first, as a run leaves it. Once an error of the listener's has stopped
+ * the accepting, a new listener replaces it: one that was shut down, as
+ * EINVAL says, is the loop's still, and is closed then. One whose number
+ * the program closed, as EBADF says, or made another file's, as ENOTSOCK
+ * says, is dropped instead, so that neither lio_tcp_serve nor
+ * lio_loop_destroy closes the program's file at that number, after
+ * lio_loop_run, and after lio_loop_run_threaded, whose workers find it so.
+ * It runs in a child under a watchdog of 5 s, which exits with 0, or with
+ * the step that failed.
+ */
+
+static bool fd_is_open(int32_t fd) {
+    return lc_syscall3(SYS_fcntl, fd, F_GETFD_OP, 0) >= 0;
+}
+
+static int32_t one_listener_a_loop(void) {
+    int32_t first;
+    lio_loop *loop = rebind_listen(0, echo_handler, &first);
+    if (!loop) return 10;
+    int32_t next = next_fd();
+    lc_result second = lio_tcp_serve(loop, 0, echo_handler);
+    if (second.error != LC_ERR_BUSY) return 11;
+    if (next_fd() != next) return 12;   /* it made a socket */
+
+    /* Shut down: EINVAL stops the accepting, and the listener is replaced */
+    if (lc_is_err(lc_socket_shutdown(first, LC_SHUT_READ))) return 13;
+    lio_loop_run(loop);
+    if (lio_loop_error(loop) != LC_ERR_INVAL) return 14;
+    int32_t replacement = next_fd();
+    if (lc_is_err(lio_tcp_serve(loop, 0, echo_handler))) return 15;
+    if (fd_is_open(first) || !fd_is_open(replacement)) return 16;
+    lio_loop_destroy(loop);
+    if (fd_is_open(replacement)) return 17;
+    return 0;
+}
+
+static int32_t run_threaded_closed_loop(void *arg) {
+    (void)arg;
+    (void)lio_loop_run_threaded(closed_loop, REBIND_WORKERS);
+    return 0;
+}
+
+/* The program's file at the number of the listener it closed, or made
+ * /dev/null, before the run: open still after lio_loop_destroy. */
+static int32_t lost_listener(bool closed, bool threaded) {
+    int32_t listener;
+    lio_loop *loop = rebind_listen(0, echo_handler, &listener);
+    if (!loop) return 30;
+    lc_sysret null = lc_kernel_open_file("/dev/null", O_RDONLY, 0);
+    if (null < 0) return 31;
+    if (closed) {
+        lc_kernel_close_file(listener);
+        lc_kernel_close_file((int32_t)null);
+    } else {
+        if (lc_kernel_duplicate_fd((int32_t)null, listener, 0) < 0) return 32;
+        lc_kernel_close_file((int32_t)null);
+    }
+    if (threaded) {
+        closed_loop = loop;
+        lc_thread runner;
+        if (lc_is_err(lc_thread_create(&runner, run_threaded_closed_loop, NULL))) return 33;
+        lc_time_sleep_milliseconds(50);   /* the workers find it so, and end */
+        lio_loop_stop(loop);
+        lc_thread_join(&runner);
+    } else {
+        lio_loop_run(loop);
+    }
+    int32_t expected = closed ? LC_ERR_BADF : LC_ERR_NOTSOCK;
+    if (lio_loop_error(loop) != expected) return 34;
+    if (closed) {
+        /* The program's next file takes the number */
+        lc_sysret file = lc_kernel_open_file("/dev/null", O_RDONLY, 0);
+        if (file != listener) return 35;
+    }
+    lio_loop_destroy(loop);
+    if (!fd_is_open(listener)) return 36;   /* the loop closed the program's file */
+    lc_kernel_close_file(listener);
+    return 0;
+}
+
+static int32_t lost_listeners_stay_the_programs(void) {
+    int32_t failed;
+    if ((failed = lost_listener(true, false)) != 0) return failed;
+    if ((failed = lost_listener(false, false)) != 0) return failed + 10;
+    if ((failed = lost_listener(false, true)) != 0) return failed + 20;
+    return 0;
+}
+
+static void test_lightio_one_listener_a_loop(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(one_listener_a_loop);
+    expect_returns_in_child(lost_listeners_stay_the_programs);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -730,6 +954,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_closed_eventfd_stops_the_loop);
     TEST_RUN(test_lightio_listener_error_kept_until_relisten);
     TEST_RUN(test_lightio_accepts_again_after_a_stop);
+    TEST_RUN(test_lightio_port_binds_again_after_the_loop);
+    TEST_RUN(test_lightio_one_listener_a_loop);
 
     return test_main();
 }

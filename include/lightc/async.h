@@ -35,10 +35,30 @@ typedef struct lc_async_ring lc_async_ring;
 /* Create an async I/O ring with the given queue depth.
  * Caller must destroy with lc_async_ring_destroy. Fails with
  * LC_ERR_OPNOTSUPP on a kernel without IORING_FEAT_NODROP (before 5.5),
- * which drops completions when the completion queue is full. */
+ * which drops completions when the completion queue is full.
+ *
+ * The ring's mappings, of its submission and completion queues and its
+ * entries, are MADV_DONTFORK: a child of fork gets none of them, so it
+ * cannot take the parent's completions or race its submissions, which a
+ * shared copy let it do. Such a child must not use the ring: a call that
+ * reads it there faults, with SIGSEGV. It holds the ring's fd until it
+ * execs, as the fd is close-on-exec, or destroys its copy of the ring. The
+ * call fails with madvise's errno when a mapping cannot be so marked. */
 [[nodiscard]] lc_result_ptr lc_async_ring_create(uint32_t queue_size);
 
-/* Destroy the ring and free all resources. */
+/* Destroy the ring and free all resources.
+ *
+ * It cancels nothing: it closes this process's fd of the ring, which ends
+ * the ring's requests only when no other holds one, as a child of fork
+ * does. So reap each request in flight first, cancelled or not, as
+ * lio_loop_destroy does, or the kernel may yet write into its buffer.
+ *
+ * In a child of fork, which has none of the ring's mappings, it unmaps
+ * nothing, as their addresses may hold what the child mapped since, and
+ * only closes the child's copy of the fd and frees its copy of the ring.
+ * It tells the child by its process id, so a child that has the parent's,
+ * as one in a new pid namespace of a parent that is pid 1 of its own may,
+ * is taken for the parent. */
 void lc_async_ring_destroy(lc_async_ring *ring);
 
 /* Queue a read operation. Does not submit to kernel yet.

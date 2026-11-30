@@ -11,8 +11,8 @@
 # qemu-user has no io_uring, so every test in these suites skips, one SKIP:
 # line each. Adding a test to either suite adds one here. The job's
 # LIGHTC_TEST_ALLOW_SKIP names both, so tests/run.sh lets them skip every test.
-test_async      14
-test_lightio    11
+test_async      15
+test_lightio    13
 
 # The tmpfs mount case: unshare(CLONE_NEWUSER) fails in a threaded process,
 # and qemu-user runs threads of its own. The fchmodat case's check of the
@@ -69,6 +69,14 @@ regress/lio-5                    5
 # need io_uring, so under qemu-user each of its tests skips, and the job's
 # LIGHTC_TEST_ALLOW_SKIP names it.
 regress/lio-2                    6
+
+# xm-destroy-inflight-unmap and LIO-shutdown-leak run lightio loops, which
+# need io_uring, so under qemu-user each of their tests skips, and the job's
+# LIGHTC_TEST_ALLOW_SKIP names them. A fourth test of
+# xm-destroy-inflight-unmap, its fault rule's, is built only in the
+# faultinject mode, which this job does not build.
+regress/xm-destroy-inflight-unmap 3
+regress/LIO-shutdown-leak        2
 
 # qemu-user 8.2 hangs the child of a fork made while another thread was
 # starting one, at the child's first thread start, and HEAP-fork-locks

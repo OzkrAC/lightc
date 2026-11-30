@@ -42,7 +42,26 @@ lio_loop *lio_loop_create(void);
  * with LC_ERR_MFILE or LC_ERR_NFILE. */
 [[nodiscard]] lc_result_ptr lio_loop_create_ex(void);
 
-/* Destroy the loop and free what it holds. */
+/* Destroy the loop and free what it holds.
+ *
+ * Nothing it holds outlives it in the kernel. Its teardown cancels each
+ * operation in flight on its ring, with IORING_OP_ASYNC_CANCEL: the accept
+ * a run leaves armed, and each connection's lio_read, lio_write or
+ * lio_sleep; a cancel that finds one running gets shutdown(2) on its
+ * socket. It reaps them until none is in flight, then closes each
+ * connection's socket, unmaps each coroutine's stack and destroys the
+ * ring, then closes the listener, so that its port binds again at once,
+ * and the eventfd. A handler suspended in lio_read, lio_write or lio_sleep
+ * is not resumed: it never returns from the call, and what it allocated
+ * stays allocated. A connection accepted meanwhile is closed unserved.
+ *
+ * The wait is bounded, by 1 s: a request still in flight then, or when
+ * io_uring fails, gets shutdown(2) on its socket, and the stack it may
+ * write into stays mapped, unused, as does the loop's memory if its
+ * eventfd's read is among them. In a child of fork, whose copy of the loop
+ * shares the parent's ring, the requests are the parent's: there it closes
+ * its copies of the fds and unmaps its copies of the stacks, and cancels
+ * none. Call it from the loop's thread, or once the run has returned. */
 void lio_loop_destroy(lio_loop *loop);
 
 /* Run the loop until lio_loop_stop, or until io_uring fails with an error it
@@ -101,7 +120,17 @@ int32_t lio_loop_error(const lio_loop *loop);
  * and joins the workers: it returns soon after the stop, with no connection
  * to its own listener, so on port 0 too, and in a network namespace whose
  * loopback is down. A stop made before the call is kept: the workers start,
- * stop at once and are joined, and the call returns their number. */
+ * stop at once and are joined, and the call returns their number.
+ *
+ * Each worker, as its run returns, tears its loop down as lio_loop_destroy
+ * does, but for the listener, which is the caller's: its connections are
+ * closed, their handlers not resumed, its coroutines' stacks unmapped, and
+ * nothing is left in flight on its ring, no accept on the listener either.
+ * So the process holds the fds and memory once the call returns that it
+ * held before, and the listener's port binds again at once after
+ * lio_loop_destroy. When a worker finds the listener's fd closed or another
+ * file's, as EBADF or ENOTSOCK say, the loop drops it, as lio_tcp_serve
+ * says, and a later call fails at once with that errno. */
 [[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
 
 /* --- TCP Server --- */
@@ -125,7 +154,20 @@ int32_t lio_loop_error(const lio_loop *loop);
  *     its run returns, with that errno for lio_loop_error. A worker of
  *     lio_loop_run_threaded so ends alone, as on an io_uring error. The
  *     loop stops accepting so too should a backoff's timeout fail, with
- *     the timeout's errno, rather than try again at once. */
+ *     the timeout's errno, rather than try again at once.
+ *
+ * EBADF and ENOTSOCK say that the listener's fd number is not the
+ * listener's any more: the program closed it, or made it another file. The
+ * loop then drops the number, and closes it neither in lio_loop_destroy
+ * nor in a later lio_tcp_serve, as it may be the program's file by then.
+ *
+ * A loop has one listener. While it has one that accepts, a second call
+ * fails with LC_ERR_BUSY and makes no socket. Once an error has stopped
+ * the accepting, a call gives the loop a new listener, and closes the old
+ * one if the loop still holds it. The listener has SO_REUSEADDR, so that
+ * the port binds again at once after the loop, past the loop's own closed
+ * connections in TIME_WAIT; the call fails with the errno of setsockopt,
+ * as of socket, bind and listen, when it cannot be set. */
 [[nodiscard]] lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler);
 
 /* --- Async I/O (call from within a handler coroutine) --- */

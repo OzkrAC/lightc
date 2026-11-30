@@ -35,6 +35,10 @@ struct lc_async_ring {
     void   *sqes_ptr;
     size_t  sqes_size;
 
+    /* The process that made the ring, as getpid gives it: the only one with
+     * its mappings, which lc_async_ring_create marks MADV_DONTFORK */
+    int32_t pid;
+
     /* Local submission tracking */
     uint32_t sq_pending;  /* entries written but not submitted */
 
@@ -160,6 +164,27 @@ lc_result_ptr lc_async_ring_create(uint32_t queue_size) {
         return lc_err_ptr(LC_ERR_NOMEM);
     }
 
+    /* A child of fork gets none of the three mappings. Copied, they were
+     * the parent's ring, shared: the child's reaps took the parent's
+     * completions and its submissions raced the parent's, without a lock
+     * between the two. The child still inherits the ring's fd, until it
+     * execs, as the fd is close-on-exec. The ring is made only if each can
+     * be marked, so that a ring never reaches a child. */
+    lc_sysret advised = lc_kernel_advise_memory(sq_ring_ptr, sq_ring_size, MADV_DONTFORK);
+    if (advised == 0 && !single_mmap)
+        advised = lc_kernel_advise_memory(cq_ring_ptr, cq_ring_size, MADV_DONTFORK);
+    if (advised == 0)
+        advised = lc_kernel_advise_memory(sqes_ptr, sqes_size, MADV_DONTFORK);
+    if (advised < 0) {
+        lc_kernel_unmap_memory(sqes_ptr, sqes_size);
+        lc_kernel_unmap_memory(sq_ring_ptr, sq_ring_size);
+        if (!single_mmap) {
+            lc_kernel_unmap_memory(cq_ring_ptr, cq_ring_size);
+        }
+        lc_kernel_close_file(ring_fd);
+        return lc_err_ptr((int32_t)-advised);
+    }
+
     /* Allocate the ring struct */
     lc_result_ptr alloc = lc_heap_allocate(sizeof(lc_async_ring));
     if (lc_ptr_is_err(alloc)) {
@@ -201,6 +226,7 @@ lc_result_ptr lc_async_ring_create(uint32_t queue_size) {
     ring->sqes_ptr     = sqes_ptr;
     ring->sqes_size    = sqes_size;
 
+    ring->pid        = lc_kernel_get_process_id();
     ring->sq_pending = 0;
     ring->error      = 0;
 
@@ -215,16 +241,22 @@ lc_result_ptr lc_async_ring_create(uint32_t queue_size) {
 void lc_async_ring_destroy(lc_async_ring *ring) {
     if (ring == NULL) return;
 
-    /* Unmap SQE array */
-    lc_kernel_unmap_memory(ring->sqes_ptr, ring->sqes_size);
+    /* In a child of fork the mappings are not there, as they are
+     * MADV_DONTFORK, and their addresses may hold what the child has
+     * mapped since, which is not to be unmapped: the child closes its copy
+     * of the fd and frees its copy of the struct only. */
+    if (ring->pid == lc_kernel_get_process_id()) {
+        /* Unmap SQE array */
+        lc_kernel_unmap_memory(ring->sqes_ptr, ring->sqes_size);
 
-    /* Unmap CQ ring (only if it's a separate mapping) */
-    if (ring->cq_ring_ptr != ring->sq_ring_ptr) {
-        lc_kernel_unmap_memory(ring->cq_ring_ptr, ring->cq_ring_size);
+        /* Unmap CQ ring (only if it's a separate mapping) */
+        if (ring->cq_ring_ptr != ring->sq_ring_ptr) {
+            lc_kernel_unmap_memory(ring->cq_ring_ptr, ring->cq_ring_size);
+        }
+
+        /* Unmap SQ ring */
+        lc_kernel_unmap_memory(ring->sq_ring_ptr, ring->sq_ring_size);
     }
-
-    /* Unmap SQ ring */
-    lc_kernel_unmap_memory(ring->sq_ring_ptr, ring->sq_ring_size);
 
     /* Close the ring fd */
     lc_kernel_close_file(ring->fd);
