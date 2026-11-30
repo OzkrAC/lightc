@@ -221,6 +221,9 @@ struct sockaddr {
     X(MOUNT_ATTR_RELATIME) X(MOUNT_ATTR_NOATIME) X(MOUNT_ATTR_STRICTATIME)  \
     X(MOUNT_ATTR_NODIRATIME) X(MOUNT_ATTR_IDMAP) X(MOUNT_ATTR_NOSYMFOLLOW)  \
     X(MOUNT_ATTR_SIZE_VER0)                                                 \
+    /* <lightc/syscall.h>: madvise's MADV_WILLNEED (<linux/mman.h>), for    \
+     * lc_file_map */                                                       \
+    X(MADV_WILLNEED)                                                        \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -473,6 +476,9 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_WALK_PRE) X(LC_WALK_POST) X(LC_WALK_LEAF) X(LC_WALK_ERROR)         \
     X(LC_WALK_SKIP) X(LC_WALK_STOP) X(LC_WALK_SAME_MOUNT)                   \
     X(LC_WALK_DEPTH_MAX)                                                    \
+    /* <lightc/io.h>: lc_file_map's flags, which lightc turns into an       \
+     * madvise and an mmap flag */                                          \
+    X(LC_FILE_MAP_WILLNEED) X(LC_FILE_MAP_POPULATE)                         \
     /* <lightc/version.h> */                                                \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
@@ -987,6 +993,7 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef MOUNT_ATTR_IDMAP
 #undef MOUNT_ATTR_NOSYMFOLLOW
 #undef MOUNT_ATTR_SIZE_VER0
+#undef MADV_WILLNEED
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp

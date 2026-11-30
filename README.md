@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (839 tests in 44 suites)
+ninja test           # build and run the test suites (857 tests in 45 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork and spawn stress tests (tests/stress_fork.c, tests/stress_spawn.c)
@@ -91,7 +91,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `heap.h` | General-purpose heap allocator with bucket allocator, large block cache, per-thread pages, optional statistics |
 | `format.h` | Type-safe format builder (no format strings, no varargs) |
 | `print.h` | Direct-to-fd printing (char, string, integer, hex) |
-| `io.h` | Buffered reader/writer, file utilities, safe file writes (`lc_file_write_all_flags`: a mode of the caller's, no symlink followed, only a file that is there, or an atomic replace, fsynced with its directory; and `lc_file_sync_parent`), file status from statx (`lc_file_stat` and its kin), directory listing, and file helpers: `lc_file_exists`, `lc_file_is_directory` and `lc_directory_is_empty`, which tell "no" from "could not tell", `lc_directory_create_all` (mkdir -p) and `lc_file_remove_durable` (unlink, then fsync the directory); opening in a root with openat2 (`lc_openat_in`, where neither `..` nor a symlink leads out, and which fails closed without openat2) and writes in one (`lc_file_write_all_at`); and `lc_directory_walk`, a tree walk by fds that never follows a symlink |
+| `io.h` | Buffered reader/writer, file utilities, safe file writes (`lc_file_write_all_flags`: a mode of the caller's, no symlink followed, only a file that is there, or an atomic replace, fsynced with its directory; and `lc_file_sync_parent`), file status from statx (`lc_file_stat` and its kin), directory listing, and file helpers: `lc_file_exists`, `lc_file_is_directory` and `lc_directory_is_empty`, which tell "no" from "could not tell", `lc_directory_create_all` (mkdir -p) and `lc_file_remove_durable` (unlink, then fsync the directory); opening in a root with openat2 (`lc_openat_in`, where neither `..` nor a symlink leads out, and which fails closed without openat2) and writes in one (`lc_file_write_all_at`); `lc_directory_walk`, a tree walk by fds that never follows a symlink; and `lc_file_map`, which maps a whole file into memory, read-only, sized by `statx` of the fd it opened, a zero-length file as an empty map |
 | `thread.h` | Threads via `clone` syscall, spinlocks |
 | `coroutine.h` | Stackful coroutines with cooperative scheduling (~5ns context switch) |
 | `async.h` | Async I/O via `io_uring` |

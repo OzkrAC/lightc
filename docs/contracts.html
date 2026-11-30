@@ -124,6 +124,7 @@ The handler must do only what any signal handler may ([above](#handlers)): it ru
 | Safe writes: the fds `lc_file_write_all_flags` holds during the call, the file's, and an atomic write's directory and temporary file. | `test_io`: `test_file_write_flags_close_on_exec` |
 | Directories: the fd of `lc_directory_open`. | `test_io`: `test_directory_fd_close_on_exec` |
 | Confinement and walks: the fd of `lc_openat_in`, which adds `O_CLOEXEC` to the flags it is given, the fds `lc_file_write_all_at` holds during the call, and those of each directory `lc_directory_walk` is in. | `test_openat`: `test_openat_in_symlinks_stay_in_root`, `test_walk_visits_each_entry_in_order` |
+| Mapped files: the fd `lc_file_map` holds during the call, which it opens read-only and closes before it returns. | `test_file_map`: `test_map_fd_is_read_only_and_close_on_exec` |
 | Plugins: the fd `lc_library_open` holds while it reads the file. | `regress/LIB-cloexec` |
 | Rings: the fd of `lc_async_ring_create`, as the kernel makes every io_uring fd. | `test_async`: `test_async_ring_fd_close_on_exec` |
 | Event counters, signals and timers: the fds of `lc_event_fd_create`, `lc_signal_fd_create` and `lc_timer_fd_create`. `LC_EVENT_FD_INHERIT`, `LC_SIGNAL_FD_INHERIT` and `LC_TIMER_FD_INHERIT` opt one out, as `LC_SOCK_INHERIT` does a socket. Each is blocking unless its `LC_*_FD_NONBLOCK` flag is given. | `test_fd`: `test_fds_close_on_exec_unless_inherit` |
@@ -229,6 +230,19 @@ lightc keeps no random state: every byte is the kernel's, so a fork copies nothi
 | `lc_string_has_control` finds every byte below 0x20, tab, newline and NUL among them, and 0x7f, and no other. | `test_parse`: `test_has_control_every_byte`, `test_has_control_tab_newline_and_nul` |
 
 `<lightc/parse.h>` gives the form each function takes, with the texts it refuses.
+
+## Mapped files {#mapped}
+
+`lc_file_map(path, flags, &map)` maps a whole file into memory, read-only, as a model loader maps its weights: nothing is copied, a page is read when it is first touched, and the processes that map one file share its pages through the page cache. `lc_file_unmap(&map)` unmaps it.
+
+| Default | Enforced by |
+|---|---|
+| The map is of the file the call opened. Its type and size come from `statx` of the open fd, not of the path, so a file renamed over the path while the call works changes neither; and a file renamed over the path, or the path removed, after the call leaves the map with the old file whole. | `test_file_map`: `test_map_replaced_between_open_and_statx`, `test_map_keeps_a_file_replaced_after` |
+| A zero-length file gives an empty map, `data` NULL and `size` 0, with no error and no `mmap`, which fails for 0 bytes. A sparse file maps whole, past 4 GiB too, and its holes take no memory until they are read. | `test_file_map`: `test_map_empty_file`, `test_map_sparse_file_over_4gib` |
+| Only a regular file maps: a directory gives `LC_ERR_ISDIR`, and a FIFO, at once, or a device `LC_ERR_NODEV`. A file larger than the address space left gives `LC_ERR_NOMEM`, from `mmap`. | `test_file_map`: `test_map_refuses_what_is_not_regular`, `test_map_larger_than_address_space` |
+| Whichever step fails, the open, `statx` or `mmap`, the call closes its fd and leaves the map empty. The advice of `LC_FILE_MAP_WILLNEED` is not the call's: when it fails, the map is whole. | `test_file_map`, in the faultinject build: `test_map_fault_steps` |
+
+A write into the file in place shows in a live map, and a read of a page that a truncation left wholly past the file's end is killed by SIGBUS, as in any map of a file: a program that maps a file that others may change has them replace it by rename. `<lightc/io.h>`'s section Mapped Files gives the rest: the steps, the flags, the errors and what each kind of file gives. `lc_file_map` and `lc_file_unmap` use only the caller's stack, so a signal handler and the child of a raw clone can call them.
 
 ## Logging {#logging}
 

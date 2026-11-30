@@ -128,6 +128,11 @@ lc_exit_by_signal	tgkill	x86_64 aarch64
 lc_file_exists	statx	x86_64 aarch64
 lc_file_get_size	statx	x86_64 aarch64
 lc_file_is_directory	statx	x86_64 aarch64
+lc_file_map	close	x86_64 aarch64
+lc_file_map	madvise	x86_64 aarch64
+lc_file_map	mmap	x86_64 aarch64
+lc_file_map	openat	x86_64 aarch64
+lc_file_map	statx	x86_64 aarch64
 lc_file_read_all	arch_prctl	x86_64
 lc_file_read_all	close	x86_64 aarch64
 lc_file_read_all	exit_group	x86_64 aarch64
@@ -149,6 +154,7 @@ lc_file_stat_fd	statx	x86_64 aarch64
 lc_file_sync_parent	close	x86_64 aarch64
 lc_file_sync_parent	fsync	x86_64 aarch64
 lc_file_sync_parent	openat	x86_64 aarch64
+lc_file_unmap	munmap	x86_64 aarch64
 lc_file_write_all	close	x86_64 aarch64
 lc_file_write_all	openat	x86_64 aarch64
 lc_file_write_all	write	x86_64 aarch64

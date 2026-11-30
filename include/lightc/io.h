@@ -13,6 +13,7 @@
  * File status comes from the statx syscall.
  * Directory listing wraps the getdents64 syscall, and the directory walk
  * goes through a tree with it, one fd per level, following no symlink.
+ * Mapped files map a whole file into memory, read-only, with mmap.
  */
 
 /* ========================================================================
@@ -832,5 +833,122 @@ typedef struct {
  * is not there gives LC_ERR_NOENT, from the sync, with value 0.
  */
 [[nodiscard]] lc_result lc_file_remove_durable(const char *path);
+
+/* ========================================================================
+ * Mapped Files
+ *
+ * lc_file_map maps a whole file into memory, read-only, as a model loader
+ * maps its weights: nothing is copied, a page is read from the file when it
+ * is first touched, and the processes that map one file share its pages
+ * through the page cache. It:
+ *   1. opens path with openat and O_RDONLY | O_CLOEXEC | O_NONBLOCK |
+ *      O_NOCTTY, following a symlink, the last component's too: O_NONBLOCK
+ *      so that the open of a FIFO returns at once, and O_NOCTTY so that a
+ *      terminal's does not become the caller's;
+ *   2. takes the file's type and size from statx of that fd, not of path,
+ *      so that both are the file's that it opened, whatever is renamed to
+ *      path meanwhile;
+ *   3. maps size bytes of it from offset 0 with mmap, PROT_READ and
+ *      MAP_PRIVATE, and MAP_POPULATE with LC_FILE_MAP_POPULATE;
+ *   4. closes the fd, which the map does not need; and
+ *   5. with LC_FILE_MAP_WILLNEED, advises MADV_WILLNEED on the map.
+ * Whichever step fails, the fd is closed before the call returns, and the
+ * map is empty.
+ *
+ * The map: data points at the file's first byte, and size is its size as
+ * statx gave it, so data[0] to data[size - 1] are the file. data is aligned
+ * to the page size, so a byte at an offset in the file that is a multiple
+ * of 64 is at an address that is too. The bytes after size, to the end of
+ * its page, read as 0, and nothing is mapped past them. The map is
+ * read-only: a store to it is killed by SIGSEGV. An empty map, data NULL
+ * and size 0, is what a zero-length file gives, with no error and no mmap,
+ * which fails for 0 bytes; and what a failed call and lc_file_unmap leave.
+ *
+ * Only a regular file maps. A directory gives LC_ERR_ISDIR, and a FIFO or
+ * a character or block device LC_ERR_NODEV, mmap's errno for a file it
+ * cannot map, with nothing read: each is opened before statx gives its
+ * type, so a device's driver sees an open and a close. A socket gives
+ * LC_ERR_NXIO, from the open. The size is statx's, so a file whose size is
+ * not its contents does not map whole: one of /proc, of size 0, gives an
+ * empty map, and a sysfs attribute LC_ERR_NODEV, from mmap. Read those
+ * with lc_file_read_all.
+ *
+ * The size of a file is at most 2^63 - 1, which a size_t holds on x86_64
+ * and aarch64, so none is above SIZE_MAX. A file larger than the address
+ * space the process has left, as a sparse file can be, gives LC_ERR_NOMEM,
+ * from mmap. A sparse file below that maps whole, its holes reading as 0,
+ * and costs address space, not memory: a page takes memory once it is
+ * read, as in any map.
+ *
+ * The file under a live map: the map holds the file it opened, not path.
+ *   - A file renamed over path, the way to update one, or path removed,
+ *     leaves the map with the old file whole: the next lc_file_map of path
+ *     maps the new one.
+ *   - A write into the file in place shows in the map, on a local
+ *     filesystem, as both are the page cache's pages of the file.
+ *   - A file truncated under the map reads as 0 from its new end to the end
+ *     of that page, and a read of a page wholly past the new end is killed
+ *     by SIGBUS.
+ * So a program that maps a file that others may change has them replace it
+ * by rename, never rewrite or truncate it in place.
+ *
+ * The flags:
+ *   LC_FILE_MAP_WILLNEED  advise MADV_WILLNEED, so that the kernel starts
+ *                         reading the file in, in the background: the call
+ *                         does not wait. It is a hint, and a small one:
+ *                         Linux, 6.12 among others, reads ahead no further
+ *                         than the device's readahead window from the start
+ *                         of the map, read_ahead_kb, often 128 KiB, so of a
+ *                         larger file only its start. LC_FILE_MAP_POPULATE
+ *                         reads it all. The advice's own error, as EPERM
+ *                         from a seccomp filter, is not the call's: the map
+ *                         is whole either way.
+ *   LC_FILE_MAP_POPULATE  map with MAP_POPULATE: mmap reads the whole file
+ *                         in and maps each page before it returns, so that
+ *                         no later read waits for the disk. It takes as
+ *                         long as reading the file, and memory for all of
+ *                         it, the holes of a sparse file too. A page it
+ *                         cannot read in, as when memory is short, is read
+ *                         when first touched, as without the flag: mmap
+ *                         does not fail for it.
+ * Any other bit gives LC_ERR_INVAL, before any system call.
+ *
+ * lc_file_map and lc_file_unmap use no memory of lightc's, only under 1 KiB
+ * of the caller's stack, so a signal handler, and the child of a raw clone,
+ * can call them. A map is the process's: any thread may read it,
+ * and a child of fork has it too, at the same address.
+ * ======================================================================== */
+
+/* A file that lc_file_map mapped: data[0] to data[size - 1] are its bytes,
+ * read-only. Empty, data NULL and size 0, for a zero-length file, after a
+ * failed lc_file_map, and after lc_file_unmap. */
+typedef struct {
+    const uint8_t *data;   /* the file's first byte, aligned to the page size; NULL when empty */
+    size_t         size;   /* its size in bytes, as statx gave it */
+} lc_file_mapping;
+
+/* lc_file_map's flags: the section above says what each does. */
+#define LC_FILE_MAP_WILLNEED  0x1   /* advise MADV_WILLNEED: start reading it in */
+#define LC_FILE_MAP_POPULATE  0x2   /* MAP_POPULATE: read it all in before returning */
+
+/*
+ * Map the whole of the regular file at path into memory, read-only and
+ * private, into *map, and close it. flags is 0, or LC_FILE_MAP_WILLNEED
+ * and LC_FILE_MAP_POPULATE. value = the size, 0 for the empty map of a
+ * zero-length file. The errors: LC_ERR_INVAL for a NULL path or map, or a
+ * flag lightc does not know, before any system call; the open's, such as
+ * LC_ERR_NOENT, LC_ERR_ACCES, LC_ERR_LOOP or LC_ERR_NXIO for a socket;
+ * statx's; LC_ERR_ISDIR for a directory, LC_ERR_NODEV for another file
+ * that is not regular, and LC_ERR_NODATA where statx gives no type or no
+ * size; and mmap's: LC_ERR_NODEV for a filesystem that cannot map the file,
+ * and LC_ERR_NOMEM for a file larger than the address space left. On an
+ * error *map is empty and no fd is left open. The section above says the
+ * rest.
+ */
+[[nodiscard]] lc_result lc_file_map(const char *path, int32_t flags, lc_file_mapping *map);
+
+/* Unmap a map that lc_file_map made, and leave it empty. An empty map is
+ * left as it is, with no system call, so a second unmap is safe. */
+void lc_file_unmap(lc_file_mapping *map);
 
 #endif /* LIGHTC_IO_H */

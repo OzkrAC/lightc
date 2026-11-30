@@ -705,6 +705,23 @@ static int32_t index_walk_path(const lc_directory_walk_entry *entry, void *arg) 
     lc_kernel_exit(0);
 }
 static void case_lc_directory_walk_path(void) { (void)lc_directory_walk(AT_FDCWD, "/", 0, index_walk_path, NULL); }
+/*
+ * Mapped files. The suite's own program, /proc/self/exe, is a regular file
+ * that is not empty, so a map of it with both flags makes every call the
+ * function can make: the open, statx, mmap, close and madvise. The unmap's
+ * case maps it before enter().
+ */
+static void case_lc_file_map(void) {
+    lc_file_mapping m;
+    enter();
+    (void)lc_file_map("/proc/self/exe", LC_FILE_MAP_WILLNEED | LC_FILE_MAP_POPULATE, &m);
+}
+static void case_lc_file_unmap(void) {
+    lc_file_mapping m;
+    (void)lc_file_map("/proc/self/exe", 0, &m);
+    enter();
+    lc_file_unmap(&m);
+}
 
 /* lightc/socket.h */
 
@@ -1190,6 +1207,7 @@ static const index_case cases[] = {
     CASE(lc_file_exists), CASE(lc_file_is_directory), CASE(lc_directory_is_empty),
     CASE(lc_directory_create_all), CASE(lc_file_remove_durable),
     CASE(lc_openat_in), CASE(lc_file_write_all_at), CASE(lc_directory_walk), CASE(lc_directory_walk_path),
+    CASE(lc_file_map), CASE(lc_file_unmap),
 
     CASE(lc_host_to_network_16), CASE(lc_host_to_network_32), CASE(lc_network_to_host_16),
     CASE(lc_network_to_host_32), CASE(lc_socket_address_create), CASE(lc_socket_address_any),

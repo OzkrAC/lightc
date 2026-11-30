@@ -83,6 +83,8 @@ lightc/io.h: [[nodiscard]] lc_result lc_file_exists(const char *path);
 lightc/io.h: [[nodiscard]] lc_result lc_file_get_size(const char *path);
 lightc/io.h: typedef struct { ... } lc_file_info;
 lightc/io.h: [[nodiscard]] lc_result lc_file_is_directory(const char *path);
+lightc/io.h: [[nodiscard]] lc_result lc_file_map(const char *path, int32_t flags, lc_file_mapping *map);
+lightc/io.h: typedef struct { ... } lc_file_mapping;
 lightc/io.h: [[nodiscard]] lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_size);
 lightc/io.h: [[nodiscard]] lc_result lc_file_remove_durable(const char *path);
 lightc/io.h: [[nodiscard]] lc_result lc_file_stat(const char *path, lc_file_info *info);
@@ -90,6 +92,7 @@ lightc/io.h: [[nodiscard]] lc_result lc_file_stat_at(int32_t dirfd, const char *
 lightc/io.h: [[nodiscard]] lc_result lc_file_stat_fd(int32_t fd, lc_file_info *info);
 lightc/io.h: [[nodiscard]] lc_result lc_file_sync_parent(const char *path);
 lightc/io.h: typedef struct { ... } lc_file_time;
+lightc/io.h: void lc_file_unmap(lc_file_mapping *map);
 lightc/io.h: [[nodiscard]] lc_result lc_file_write_all(const char *path, const void *data, size_t size);
 lightc/io.h: [[nodiscard]] lc_result lc_file_write_all_at(int32_t dirfd, const char *path, const void *data, size_t size, int32_t mode, int32_t flags);
 lightc/io.h: [[nodiscard]] lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size, int32_t mode, int32_t flags);

@@ -105,6 +105,9 @@ lc_file_info.dev_major offset 120 size 4: uint32_t
 lc_file_info.dev_minor offset 124 size 4: uint32_t
 lc_file_info.mount_id offset 128 size 8: uint64_t
 lc_file_info.reserved offset 136 size 32: uint64_t[4]
+lc_file_mapping size 16 align 8
+lc_file_mapping.data offset 0 size 8: const uint8_t *
+lc_file_mapping.size offset 8 size 8: size_t
 lc_file_time size 16 align 8
 lc_file_time.seconds offset 0 size 8: int64_t
 lc_file_time.nanoseconds offset 8 size 8: int64_t

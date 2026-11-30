@@ -83,12 +83,14 @@ T lc_expm1f
 T lc_file_exists
 T lc_file_get_size
 T lc_file_is_directory
+T lc_file_map
 T lc_file_read_all
 T lc_file_remove_durable
 T lc_file_stat
 T lc_file_stat_at
 T lc_file_stat_fd
 T lc_file_sync_parent
+T lc_file_unmap
 T lc_file_write_all
 T lc_file_write_all_at
 T lc_file_write_all_flags

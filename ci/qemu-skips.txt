@@ -55,6 +55,12 @@ test_openat     9
 # them, and fails a buffer that is not all writable with EFAULT.
 test_random     3
 
+# test_file_map stops lc_file_map at its statx with a seccomp filter whose
+# listener hands the call to a process of the test's, to rename a file over
+# the path there and to read the flags of the fd the call holds. qemu-user
+# runs no seccomp filter of a guest's, so those two tests skip.
+test_file_map   2
+
 # test_process stands in for a kernel without pidfds, or without waitid,
 # and for a sandbox without the clock or ppoll, with a seccomp filter, so
 # its four tests that install one skip. The others run: qemu-user has
