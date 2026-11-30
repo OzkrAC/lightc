@@ -55,6 +55,11 @@
 #define CHILDREN        200
 #define CHILD_LIMIT_MS  2000    /* a child takes about 1 ms; generous for an emulator */
 #define MAX_HUNG        10      /* bounds the run when children hang */
+/* Each test's limit. With the chaos points seeded, the churn threads fight
+ * for the CPUs: a test takes 0.2 s with 8 CPUs, up to 8 s with 4, as CI's
+ * runners have, and up to 15 s with 3. Above that and MAX_HUNG hung
+ * children's waits, and two of them within tests/run.sh's 120 s. */
+#define TEST_LIMIT_MS   50000
 
 #define SMALL_SIZE      48      /* the 64-byte class: 1024 blocks fill a page */
 #define SMALL_HELD      1024
@@ -253,7 +258,7 @@ static void test_cloned_children_never_hang(void) {
 int main(int argc, char **argv, char **envp) {
     test_init(argc, argv);
     test_chaos_init(envp);   /* LC_CHAOS, in the faultinject build */
-    TEST_RUN(test_forked_children_never_hang);
-    TEST_RUN(test_cloned_children_never_hang);
+    TEST_RUN_TIMEOUT(test_forked_children_never_hang, TEST_LIMIT_MS);
+    TEST_RUN_TIMEOUT(test_cloned_children_never_hang, TEST_LIMIT_MS);
     return test_main();
 }
