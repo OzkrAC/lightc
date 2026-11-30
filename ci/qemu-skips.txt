@@ -73,6 +73,16 @@ test_userns     7
 # qemu-user passes route netlink's messages to the host's kernel.
 test_netlink    4
 
+# test_mount's three tests of the mount API's calls without privilege
+# run: qemu-user 8.2 has open_tree and move_mount, and answers
+# mount_setattr with ENOSYS, which the test checks the probe agrees with;
+# 11.1 has all three. Its three tests that install a seccomp filter skip,
+# as qemu-user runs no guest's filter, and so do its six others that run
+# in sandboxes of tests/sandbox.h, as qemu-user's clone refuses the
+# namespace flags: nine, one SKIP: line each. So the suite needs no place
+# in the job's LIGHTC_TEST_ALLOW_SKIP.
+test_mount      9
+
 # The regress programs of the async ring's and lightio's defects need
 # io_uring, and async-1 seccomp too, and LOG-ts-uninit needs seccomp, so
 # under qemu-user each of their tests skips. The job's

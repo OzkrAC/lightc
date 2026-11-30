@@ -1009,11 +1009,15 @@ static void test_walk_never_follows_a_symlink(void) {
  * open: its open refused the symlink, and the statx after it gave its
  * type.
  *
- * First the visit itself swaps them, at the walk's first visit of one of
- * the 60 files beside them, after the listing: the name that was the
- * directory is then a symlink by its open, unless the listing gave it
- * before every file, so most of the walks meet the swap, and at least one
- * does. Then a thread swaps them again and again while the test walks; how
+ * First the visit itself swaps them, at the walk's first visit of any of
+ * the entries of their directory, after the listing. When that entry is
+ * not the directory, the name that was the directory comes later in the
+ * listing and is a symlink by its open, so the walk meets the swap. When
+ * it is the directory, the walk is already in it and does not, but the
+ * swap makes the other name the directory for the next walk, whose first
+ * entry is then the symlink. So at least every other walk meets the swap,
+ * whatever order the listing gives: on ext4 it differs from one run to
+ * the next. Then a thread swaps them again and again while the test walks; how
  * often a walk met that swap, and how often a walk that opens such a name
  * without O_NOFOLLOW, which the test makes too, escaped to OUTSIDE, are
  * printed, but depend on the machine, so neither is checked.
@@ -1043,7 +1047,8 @@ static int32_t count_swap(const lc_directory_walk_entry *entry, void *arg) {
     if (entry->visit == LC_WALK_ERROR) return LC_WALK_SKIP;
     if (streq(entry->name, "secret_out")) c->escapes++;
     if (entry->depth == 1 && entry->type == LC_DT_LNK) c->links++;
-    if (c->swap_fd >= 0 && !c->swapped && entry->visit == LC_WALK_LEAF && entry->name[0] == 'f') {
+    if (c->swap_fd >= 0 && !c->swapped && entry->depth == 1 &&
+        (entry->visit == LC_WALK_LEAF || entry->visit == LC_WALK_PRE)) {
         TEST_ASSERT_EQ(lc_kernel_renameat2(c->swap_fd, "d", c->swap_fd, "s", RENAME_EXCHANGE), 0);
         c->swapped = true;
     }
@@ -1095,7 +1100,7 @@ static void test_walk_never_follows_a_symlink_swapped_in(void) {
     _test_print_text("  in 20 walks that swap them: ");
     lc_print_signed(TEST_FD, counts.both_links);
     _test_print_text(" met the swap between the listing and the open\n");
-    TEST_ASSERT(counts.both_links > 0);
+    TEST_ASSERT(counts.both_links >= 10);
     TEST_ASSERT_EQ(counts.escapes, 0);
 
     swaps_stop = 0;

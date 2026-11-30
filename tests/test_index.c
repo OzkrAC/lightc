@@ -552,6 +552,15 @@ static void case_lc_kernel_openat2(void) {
     enter();
     (void)lc_kernel_openat2(-1, "x", &how, sizeof how);
 }
+/* The mount API, with arguments each call refuses before it does anything:
+ * an unknown flag, and for mount_setattr a size of 0. */
+static void case_lc_kernel_open_tree(void) { enter(); (void)lc_kernel_open_tree(-1, "", 0x80000000u); }
+static void case_lc_kernel_move_mount(void) { enter(); (void)lc_kernel_move_mount(-1, "", -1, "", 0x80000000u); }
+static void case_lc_kernel_mount_setattr(void) {
+    lc_mount_attr attr = {0};
+    enter();
+    (void)lc_kernel_mount_setattr(-1, "", 0, &attr, 0);
+}
 
 /* lightc/io.h */
 
@@ -1027,6 +1036,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_ppoll),
     CASE(lc_kernel_wait_for_signal),
     CASE(lc_kernel_openat2),
+    CASE(lc_kernel_open_tree), CASE(lc_kernel_move_mount), CASE(lc_kernel_mount_setattr),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),

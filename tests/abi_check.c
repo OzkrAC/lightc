@@ -207,6 +207,18 @@ struct sockaddr {
     /* <lightc/syscall.h>: openat2's resolve flags (<linux/openat2.h>) */   \
     X(RESOLVE_NO_XDEV) X(RESOLVE_NO_MAGICLINKS) X(RESOLVE_NO_SYMLINKS)      \
     X(RESOLVE_BENEATH) X(RESOLVE_IN_ROOT) X(RESOLVE_CACHED)                 \
+    /* <lightc/syscall.h>: the cgroup and time namespaces' clone flags      \
+     * (<linux/sched.h>), and the mount API's flags, attributes and         \
+     * struct size (<linux/mount.h>) */                                     \
+    X(CLONE_NEWCGROUP) X(CLONE_NEWTIME)                                     \
+    X(OPEN_TREE_CLONE) X(OPEN_TREE_CLOEXEC) X(MOVE_MOUNT_F_SYMLINKS)        \
+    X(MOVE_MOUNT_F_AUTOMOUNTS) X(MOVE_MOUNT_F_EMPTY_PATH)                   \
+    X(MOVE_MOUNT_T_SYMLINKS) X(MOVE_MOUNT_T_AUTOMOUNTS)                     \
+    X(MOVE_MOUNT_T_EMPTY_PATH) X(MOUNT_ATTR_RDONLY) X(MOUNT_ATTR_NOSUID)    \
+    X(MOUNT_ATTR_NODEV) X(MOUNT_ATTR_NOEXEC) X(MOUNT_ATTR__ATIME)           \
+    X(MOUNT_ATTR_RELATIME) X(MOUNT_ATTR_NOATIME) X(MOUNT_ATTR_STRICTATIME)  \
+    X(MOUNT_ATTR_NODIRATIME) X(MOUNT_ATTR_IDMAP) X(MOUNT_ATTR_NOSYMFOLLOW)  \
+    X(MOUNT_ATTR_SIZE_VER0)                                                 \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -924,6 +936,28 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef RESOLVE_BENEATH
 #undef RESOLVE_IN_ROOT
 #undef RESOLVE_CACHED
+#undef CLONE_NEWCGROUP
+#undef CLONE_NEWTIME
+#undef OPEN_TREE_CLONE
+#undef OPEN_TREE_CLOEXEC
+#undef MOVE_MOUNT_F_SYMLINKS
+#undef MOVE_MOUNT_F_AUTOMOUNTS
+#undef MOVE_MOUNT_F_EMPTY_PATH
+#undef MOVE_MOUNT_T_SYMLINKS
+#undef MOVE_MOUNT_T_AUTOMOUNTS
+#undef MOVE_MOUNT_T_EMPTY_PATH
+#undef MOUNT_ATTR_RDONLY
+#undef MOUNT_ATTR_NOSUID
+#undef MOUNT_ATTR_NODEV
+#undef MOUNT_ATTR_NOEXEC
+#undef MOUNT_ATTR__ATIME
+#undef MOUNT_ATTR_RELATIME
+#undef MOUNT_ATTR_NOATIME
+#undef MOUNT_ATTR_STRICTATIME
+#undef MOUNT_ATTR_NODIRATIME
+#undef MOUNT_ATTR_IDMAP
+#undef MOUNT_ATTR_NOSYMFOLLOW
+#undef MOUNT_ATTR_SIZE_VER0
 
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp
@@ -1181,6 +1215,16 @@ SAME_SIZE(lc_open_how, struct open_how)
 SAME_FIELD(lc_open_how, flags, struct open_how, flags)
 SAME_FIELD(lc_open_how, mode, struct open_how, mode)
 SAME_FIELD(lc_open_how, resolve, struct open_how, resolve)
+/* mount_setattr reads a struct mount_attr (<linux/mount.h>), whose size
+ * the call takes beside it, so lc_mount_attr must be the size of the
+ * first version, which every kernel from 5.12 takes. */
+SAME_SIZE(lc_mount_attr, struct mount_attr)
+_Static_assert(sizeof(lc_mount_attr) == MOUNT_ATTR_SIZE_VER0,
+               "lc_mount_attr is not MOUNT_ATTR_SIZE_VER0 bytes");
+SAME_FIELD(lc_mount_attr, set, struct mount_attr, attr_set)
+SAME_FIELD(lc_mount_attr, clear, struct mount_attr, attr_clr)
+SAME_FIELD(lc_mount_attr, propagation, struct mount_attr, propagation)
+SAME_FIELD(lc_mount_attr, userns_fd, struct mount_attr, userns_fd)
 
 /*
  * src/kernel.h: io_uring. The kernel's sqe ends in a union whose first

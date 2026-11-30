@@ -1589,6 +1589,36 @@ _Static_assert(sizeof(lc_open_how) == 24, "lc_open_how must be 24 bytes");
 #define CLONE_NEWPID    0x20000000
 #define CLONE_NEWNET    0x40000000
 
+/*
+ * The cgroup and time namespaces. CLONE_NEWCGROUP (Linux 4.6) makes a
+ * cgroup namespace whose root is the caller's cgroup, so that
+ * /proc/self/cgroup then shows that cgroup as "/". lc_kernel_clone and
+ * lc_kernel_unshare take it, and lc_kernel_setns takes it to join a cgroup
+ * namespace.
+ *
+ * CLONE_NEWTIME (Linux 5.6, with CONFIG_TIME_NS: -EINVAL without) makes a
+ * time namespace, which adds an offset to CLOCK_MONOTONIC and
+ * CLOCK_BOOTTIME. Its bit is in the low byte, which clone(2) reads as the
+ * exit signal, so lc_kernel_clone must not be given it, as there it makes
+ * no namespace and changes the signal: lc_kernel_unshare and
+ * lc_kernel_setns take it. lc_kernel_unshare(CLONE_NEWTIME) leaves the
+ * caller in its time namespace and puts the children it makes after it in
+ * the new one: /proc/self/ns/time_for_children shows that one, and
+ * /proc/self/ns/time the caller's. Until the first of them starts, a line
+ * such as "monotonic 3600 0" (seconds, nanoseconds) written to
+ * /proc/self/timens_offsets sets an offset, which needs CAP_SYS_TIME in
+ * the caller's user namespace; after that the write gives -EACCES.
+ * lc_kernel_setns with an fd of a time namespace moves the caller itself
+ * in, and its later children, and takes a process of one thread only
+ * (-EUSERS).
+ *
+ * Each needs CAP_SYS_ADMIN in the caller's user namespace, as the other
+ * CLONE_NEW* flags but CLONE_NEWUSER do, so a process in a user namespace
+ * of its own may make both.
+ */
+#define CLONE_NEWCGROUP  0x02000000
+#define CLONE_NEWTIME    0x00000080
+
 /* Move the caller into new namespaces, as `flags` names. */
 static inline lc_sysret lc_kernel_unshare(int32_t flags) {
     return lc_syscall1(SYS_unshare, flags);
@@ -1621,6 +1651,203 @@ static inline lc_sysret lc_kernel_prctl(int32_t option, uint64_t arg2, uint64_t 
 /* Operate on the process's seccomp state, as seccomp(2) does with `op`. */
 static inline lc_sysret lc_kernel_seccomp(uint32_t op, uint32_t flags, void *args) {
     return lc_syscall3(SYS_seccomp, op, flags, (int64_t)args);
+}
+
+/* --- The mount API: open_tree, move_mount and mount_setattr ---
+ *
+ * open_tree copies a mount into a tree attached nowhere, mount_setattr
+ * changes the attributes of a mount, and move_mount attaches a tree, or
+ * moves a mount. Together they make what mount(2) cannot: an idmapped
+ * mount, whose files show the ids of a user namespace, and attributes
+ * that change on a whole tree of mounts at once.
+ *
+ * open_tree and move_mount came in Linux 5.2, and mount_setattr in 5.12,
+ * above lightc's 5.10. A kernel without them answers -ENOSYS, as does a
+ * seccomp filter that takes them away, and each wrapper returns that as
+ * it is, with nothing done. So a program asks lc_probe_kernel of
+ * <lightc/probe.h> first: LC_KFEAT_MOUNT_API for open_tree and move_mount,
+ * LC_KFEAT_MOUNT_SETATTR for mount_setattr, which 5.10 and 5.11 lack while
+ * they have the rest. Where a feature is absent, it falls back to
+ * lc_kernel_mount: MS_BIND, with MS_REC for a whole tree, in place of
+ * open_tree's copy and move_mount, and MS_REMOUNT | MS_BIND with the MS_
+ * flags of the attributes in place of mount_setattr on one mount. An
+ * idmapped mount has no such fallback. A filter installed after the probe
+ * can still take a call away, so -ENOSYS from a call means the same.
+ *
+ * open_tree with OPEN_TREE_CLONE, move_mount and mount_setattr need
+ * CAP_SYS_ADMIN in the user namespace that owns the caller's mount
+ * namespace, as mount(2) does, so the first process of new user and mount
+ * namespaces may make them.
+ */
+
+/*
+ * open_tree's own flags. OPEN_TREE_CLONE makes a copy of the mount at the
+ * path, attached nowhere, as a bind mount would be before it is placed;
+ * with AT_RECURSIVE it copies the mounts below that one too, as MS_BIND |
+ * MS_REC does. OPEN_TREE_CLOEXEC sets FD_CLOEXEC on the fd.
+ */
+#define OPEN_TREE_CLONE    1
+#define OPEN_TREE_CLOEXEC  O_CLOEXEC
+
+/*
+ * move_mount's flags, which say how each path is looked up: F_ for the
+ * mount moved, from_path, and T_ for where it goes, to_path. *_EMPTY_PATH
+ * takes the fd itself when the path is "", as the fd of a tree that
+ * open_tree copied. *_SYMLINKS follows a symlink at the end of the path,
+ * which is otherwise not followed, and *_AUTOMOUNTS mounts what an
+ * automount point at the end of it would. Linux 5.15's
+ * MOVE_MOUNT_SET_GROUP (0x100) and 6.5's MOVE_MOUNT_BENEATH (0x200) are
+ * not named here; an older kernel gives -EINVAL for either.
+ */
+#define MOVE_MOUNT_F_SYMLINKS    0x00000001
+#define MOVE_MOUNT_F_AUTOMOUNTS  0x00000002
+#define MOVE_MOUNT_F_EMPTY_PATH  0x00000004
+#define MOVE_MOUNT_T_SYMLINKS    0x00000010
+#define MOVE_MOUNT_T_AUTOMOUNTS  0x00000020
+#define MOVE_MOUNT_T_EMPTY_PATH  0x00000040
+
+/*
+ * The attributes of a mount, for lc_mount_attr's set and clear. RDONLY,
+ * NOSUID, NODEV, NOEXEC and NODIRATIME are those of the MS_ flags of
+ * mount(2). NOSYMFOLLOW (Linux 5.14: -EINVAL before) has no symlink on the
+ * mount followed. How access times are kept is one of three values in the
+ * bits of MOUNT_ATTR__ATIME, not three flags: MOUNT_ATTR_RELATIME (0),
+ * MOUNT_ATTR_NOATIME or MOUNT_ATTR_STRICTATIME. To change it, clear has
+ * all of MOUNT_ATTR__ATIME and set the new value; a clear with some of
+ * those bits only, or a set with any and a clear with none, gives
+ * -EINVAL. MOUNT_ATTR_IDMAP makes the mount idmapped, with the user
+ * namespace of lc_mount_attr's userns_fd.
+ */
+#define MOUNT_ATTR_RDONLY       0x00000001
+#define MOUNT_ATTR_NOSUID       0x00000002
+#define MOUNT_ATTR_NODEV        0x00000004
+#define MOUNT_ATTR_NOEXEC       0x00000008
+#define MOUNT_ATTR__ATIME       0x00000070
+#define MOUNT_ATTR_RELATIME     0x00000000
+#define MOUNT_ATTR_NOATIME      0x00000010
+#define MOUNT_ATTR_STRICTATIME  0x00000020
+#define MOUNT_ATTR_NODIRATIME   0x00000080
+#define MOUNT_ATTR_IDMAP        0x00100000
+#define MOUNT_ATTR_NOSYMFOLLOW  0x00200000
+
+/* The size of the first struct mount_attr, Linux 5.12's, and lc_mount_attr's. */
+#define MOUNT_ATTR_SIZE_VER0    32
+
+/*
+ * What lc_kernel_mount_setattr changes: the kernel's struct mount_attr, 32
+ * bytes on both arches.
+ *
+ * set and clear are MOUNT_ATTR_* bits: those in set are set, those in
+ * clear cleared, and the others left as they are; a bit the kernel does
+ * not know gives -EINVAL. propagation is 0 to leave the mount's
+ * propagation as it is, or one of MS_PRIVATE, MS_SLAVE, MS_SHARED
+ * (1 << 20) and MS_UNBINDABLE (1 << 17); anything else gives -EINVAL.
+ *
+ * userns_fd is read only with MOUNT_ATTR_IDMAP in set: an fd of a user
+ * namespace, as opening /proc/PID/ns/user gives one, which the caller may
+ * close after the call. Through an idmapped mount, a file whose owner is
+ * id N, as the user namespace that owns the filesystem numbers ids, shows
+ * as owner the id that N of userns_fd's namespace is outside it: so the
+ * files of uid 0 on a disk of the host, idmapped with a container's user
+ * namespace, are the container's root's. Where that namespace has no id
+ * N, the file shows the overflow id, 65534 by default, and a capability
+ * gives no access past the file's mode. A file made through the mount is
+ * owned by the id its maker has in that namespace, taken as an id of the
+ * filesystem's; where either namespace has no such id, the call fails
+ * with -EOVERFLOW. Groups map the same way. The kernel idmaps a mount only
+ * when:
+ *
+ *   - it is a copy that open_tree made with OPEN_TREE_CLONE and that is
+ *     attached nowhere yet (-EINVAL), and is not idmapped already (-EPERM);
+ *   - its filesystem takes idmapped mounts (-EINVAL), as tmpfs does from
+ *     Linux 6.3, and ext4 and xfs from 5.12;
+ *   - the caller has CAP_SYS_ADMIN in the user namespace that owns the
+ *     filesystem, and in userns_fd's (-EPERM): so a process in a user
+ *     namespace of its own can idmap a filesystem it mounted there with a
+ *     user namespace it made from there;
+ *   - userns_fd's namespace is not the one that owns the filesystem
+ *     (-EINVAL), nor the first one, the host's (-EPERM);
+ *   - userns_fd is an open fd, not one opened with O_PATH (-EBADF for
+ *     either), of a user namespace (-EINVAL), and at most INT32_MAX
+ *     (-EINVAL).
+ *
+ * MOUNT_ATTR_IDMAP in clear gives -EINVAL: an idmapped mount stays so.
+ *
+ * The struct is versioned by its size, which lc_kernel_mount_setattr takes
+ * beside it: a caller passes sizeof(lc_mount_attr). A kernel reads that
+ * many bytes, at least MOUNT_ATTR_SIZE_VER0 (-EINVAL below) and at most a
+ * page (-E2BIG above). One whose own struct is larger, a newer one, takes
+ * the fields past the size as 0. One whose struct is smaller, an older
+ * one, takes the size only when every byte past its own struct is 0, and
+ * gives -E2BIG otherwise. So a later lightc that adds a field works on an
+ * older kernel while that field is 0. Every kernel so far has the struct
+ * of MOUNT_ATTR_SIZE_VER0.
+ */
+typedef struct {
+    uint64_t set;
+    uint64_t clear;
+    uint64_t propagation;
+    uint64_t userns_fd;
+} lc_mount_attr;
+
+/*
+ * Open the mount at path, relative to dirfd, as open_tree does: return an
+ * fd of it, opened as with O_PATH.
+ *
+ * Without OPEN_TREE_CLONE the fd is of the mount where it is, which needs
+ * no privilege. With OPEN_TREE_CLONE it is of a copy of that mount,
+ * attached nowhere, as a bind mount makes, which needs CAP_SYS_ADMIN
+ * (-EPERM): lc_kernel_mount_setattr changes the copy, and
+ * lc_kernel_move_mount attaches it. A copy is unmounted when its last fd
+ * is closed, unless it was attached. AT_RECURSIVE copies the mounts below
+ * the one at path too, and without OPEN_TREE_CLONE gives -EINVAL. A copy
+ * without it of a mount that has locked mounts on it, as the mounts that a
+ * mount namespace made in a new user namespace copied from its parent
+ * are, gives -EINVAL: lc_kernel_umount says why they are locked. flags
+ * are those and OPEN_TREE_CLOEXEC, AT_EMPTY_PATH, AT_NO_AUTOMOUNT and
+ * AT_SYMLINK_NOFOLLOW; any other bit gives -EINVAL. Linux 5.2: before,
+ * and under a filter that takes it away, -ENOSYS.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_open_tree(int32_t dirfd, const char *path, uint32_t flags) {
+    return lc_syscall3(SYS_open_tree, dirfd, (int64_t)path, flags);
+}
+
+/*
+ * Move the mount at from_path, relative to from_dirfd, onto to_path,
+ * relative to to_dirfd, as move_mount does.
+ *
+ * The mount is a tree that lc_kernel_open_tree copied, which it attaches
+ * there, to stay when the tree's fd is closed, or a mount already
+ * attached, which it moves, as mount(2)'s MS_MOVE does. The fd of a tree
+ * names it with MOVE_MOUNT_F_EMPTY_PATH and from_path "". flags are
+ * MOVE_MOUNT_*. It needs CAP_SYS_ADMIN, and checks that first: a caller
+ * without it gets -EPERM, whatever the arguments. Then a flag it does not
+ * know gives -EINVAL. Linux 5.2: before, and under a filter that takes it
+ * away, -ENOSYS.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_move_mount(int32_t from_dirfd, const char *from_path,
+                                                          int32_t to_dirfd, const char *to_path,
+                                                          uint32_t flags) {
+    return lc_syscall5(SYS_move_mount, from_dirfd, (int64_t)from_path, to_dirfd, (int64_t)to_path,
+                       flags);
+}
+
+/*
+ * Change the attributes of the mount at path, relative to dirfd, as attr
+ * says, as mount_setattr does.
+ *
+ * size is the size of *attr: sizeof(lc_mount_attr), as lc_mount_attr
+ * says. The mount is an attached one, or the tree that an fd of
+ * lc_kernel_open_tree names, with AT_EMPTY_PATH and path "". With
+ * AT_RECURSIVE every mount of the tree below path changes, or none does.
+ * flags are those, AT_SYMLINK_NOFOLLOW and AT_NO_AUTOMOUNT; any other bit
+ * gives -EINVAL. The kernel checks the flags, then the size, then
+ * CAP_SYS_ADMIN (-EPERM), and only then reads *attr. Linux 5.12: before,
+ * and under a filter that takes it away, -ENOSYS.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_mount_setattr(int32_t dirfd, const char *path, uint32_t flags,
+                                                             const lc_mount_attr *attr, size_t size) {
+    return lc_syscall5(SYS_mount_setattr, dirfd, (int64_t)path, flags, (int64_t)attr, (int64_t)size);
 }
 
 /* --- Credentials --- */

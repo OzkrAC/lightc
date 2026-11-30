@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (740 tests in 40 suites)
+ninja test           # build and run the test suites (752 tests in 41 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork stress test (tests/stress_fork.c)
@@ -42,6 +42,8 @@ Each test of a suite or regress program runs in a child process of its own, whic
 
 `test_userns` maps children in new user namespaces too, and there its tests of them skip; its tests of `lc_userns_set_maps`'s checks make no namespace and run.
 `test_netlink` makes and changes interfaces in such a sandbox, in a network namespace of the sandbox's own, so nothing it makes is seen outside. Where sandboxes cannot be made, its four tests that do so skip, and its others, of the builder, the reader and the requests that need no privilege, run.
+
+`test_mount` makes its mounts, its idmapped mounts and its cgroup and time namespaces in such sandboxes, and there those tests skip; its tests of the mount API's calls without privilege make none and run. An unprivileged caller has one id to map, so its idmapped mount can only show an owner as that id or as the overflow id: run as root, or under `unshare --map-auto --map-root-user`, the test maps a range of ids and shows the owners shift too.
 
 `configure` builds for the target of `CC` (default `gcc`), x86_64 or aarch64, and takes `ar`, `strip` and `objcopy` with `CC`'s prefix when those are installed. It reads `CC`, `AR`, `STRIP`, `OBJCOPY`, `CFLAGS`, `LDFLAGS` and `SYSROOT` from the environment; the comment at the top of `configure` says what each does. `ARCH` is still read, but it must equal the compiler's arch. A cross build for aarch64, where `ninja all tests` builds the default target and the test suites without running anything:
 

@@ -191,6 +191,11 @@ lc_log_entry size 552 align 8
 lc_log_entry.level offset 0 size 4: lc_log_level
 lc_log_entry.fmt offset 8 size 32: lc_format
 lc_log_entry.buffer offset 40 size 512: char[512]
+lc_mount_attr size 32 align 8
+lc_mount_attr.set offset 0 size 8: uint64_t
+lc_mount_attr.clear offset 8 size 8: uint64_t
+lc_mount_attr.propagation offset 16 size 8: uint64_t
+lc_mount_attr.userns_fd offset 24 size 8: uint64_t
 lc_mutex size 4 align 4
 lc_mutex.state offset 0 size 4: _Atomic(uint32_t)
 lc_netlink_attr size 24 align 8

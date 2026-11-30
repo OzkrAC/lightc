@@ -262,8 +262,11 @@ lc_kernel_memfd_create	memfd_create	x86_64 aarch64
 lc_kernel_mkdirat	mkdirat	x86_64 aarch64
 lc_kernel_mknodat	mknodat	x86_64 aarch64
 lc_kernel_mount	mount	x86_64 aarch64
+lc_kernel_mount_setattr	mount_setattr	x86_64 aarch64
+lc_kernel_move_mount	move_mount	x86_64 aarch64
 lc_kernel_open_file	openat	x86_64 aarch64
 lc_kernel_open_file_at	openat	x86_64 aarch64
+lc_kernel_open_tree	open_tree	x86_64 aarch64
 lc_kernel_openat2	openat2	x86_64 aarch64
 lc_kernel_pidfd_open	pidfd_open	x86_64 aarch64
 lc_kernel_pidfd_send_signal	pidfd_send_signal	x86_64 aarch64
