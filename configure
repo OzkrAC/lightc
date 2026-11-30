@@ -625,6 +625,19 @@ build \$builddir/library.example: link \$builddir/library.example.o \$builddir/l
 build \$builddir/containers.example.o: cc examples/containers.c
 build \$builddir/containers.example: link \$builddir/containers.example.o \$builddir/liblightc.a | \$ldscript
 
+# Short examples of one pattern each, to copy, which check their own
+# results under ninja smoke: a TCP relay driven by lc_poll to a deadline,
+# a program spawned with a pidfd and waited for, a route netlink dump of
+# the links, and a file replaced atomically, in \$builddir/write_file.d.
+build \$builddir/tcp_relay.example.o: cc examples/tcp_relay.c
+build \$builddir/tcp_relay.example: link \$builddir/tcp_relay.example.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/spawn_wait.example.o: cc examples/spawn_wait.c
+build \$builddir/spawn_wait.example: link \$builddir/spawn_wait.example.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/netlink_links.example.o: cc examples/netlink_links.c
+build \$builddir/netlink_links.example: link \$builddir/netlink_links.example.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/write_file.example.o: cc examples/write_file.c
+build \$builddir/write_file.example: link \$builddir/write_file.example.o \$builddir/liblightc.a | \$ldscript
+
 # --- Test plugins ---
 
 # The shared objects test_library and the LIB-* regress programs load, in
@@ -843,7 +856,7 @@ build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/
 # ninja runs it. Without io_uring, async.example and lightio_test skip
 # every check, which fails the run unless LIGHTC_TEST_ALLOW_SKIP names
 # them, as in LIGHTC_TEST_ALLOW_SKIP="async.example lightio_test".
-build smoke: run_tests \$builddir/async.example \$builddir/containers.example \$builddir/coroutine.example \$builddir/format.example \$builddir/heap.example \$builddir/io.example \$builddir/library.example \$builddir/log.example \$builddir/memory.example \$builddir/socket.example \$builddir/strings \$builddir/thread.example \$builddir/time.example \$builddir/lightio_test | \$builddir/test_plugin.so tests/run.sh
+build smoke: run_tests \$builddir/async.example \$builddir/containers.example \$builddir/coroutine.example \$builddir/format.example \$builddir/heap.example \$builddir/io.example \$builddir/library.example \$builddir/log.example \$builddir/memory.example \$builddir/socket.example \$builddir/strings \$builddir/thread.example \$builddir/time.example \$builddir/lightio_test \$builddir/tcp_relay.example \$builddir/spawn_wait.example \$builddir/netlink_links.example \$builddir/write_file.example | \$builddir/test_plugin.so tests/run.sh
   description = Running examples
 
 # --- Stress programs ---
@@ -1001,7 +1014,7 @@ build math-sweep: phony \$builddir/math-sweep
 
 # --- Targets ---
 
-build all: phony \$builddir/liblightc.a \$builddir/hello \$builddir/syscalls \$builddir/strings \$builddir/print.example \$builddir/memory.example \$builddir/heap.example \$builddir/thread.example \$builddir/bench_heap \$builddir/io.example \$builddir/async.example \$builddir/socket.example \$builddir/httpd \$builddir/coroutine.example \$builddir/format.example \$builddir/log.example \$builddir/time.example \$builddir/lightio_echo \$builddir/lightio_http \$builddir/lightio_test \$builddir/test_plugin.so \$builddir/library.example \$builddir/containers.example \$builddir/heapviz \$builddir/math.calls
+build all: phony \$builddir/liblightc.a \$builddir/hello \$builddir/syscalls \$builddir/strings \$builddir/print.example \$builddir/memory.example \$builddir/heap.example \$builddir/thread.example \$builddir/bench_heap \$builddir/io.example \$builddir/async.example \$builddir/socket.example \$builddir/httpd \$builddir/coroutine.example \$builddir/format.example \$builddir/log.example \$builddir/time.example \$builddir/lightio_echo \$builddir/lightio_http \$builddir/lightio_test \$builddir/test_plugin.so \$builddir/library.example \$builddir/containers.example \$builddir/heapviz \$builddir/math.calls \$builddir/tcp_relay.example \$builddir/spawn_wait.example \$builddir/netlink_links.example \$builddir/write_file.example
 default all
 
 build clean: clean_cmd
