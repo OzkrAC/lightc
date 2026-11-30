@@ -40,6 +40,7 @@
 #include <lightc/print.h>
 #include <lightc/probe.h>
 #include <lightc/process.h>
+#include <lightc/random.h>
 #include <lightc/signal.h>
 #include <lightc/socket.h>
 #include <lightc/string.h>
@@ -562,6 +563,7 @@ static void case_lc_kernel_mount_setattr(void) {
     enter();
     (void)lc_kernel_mount_setattr(-1, "", 0, &attr, 0);
 }
+static void case_lc_kernel_get_random(void) { uint8_t buf[16]; enter(); (void)lc_kernel_get_random(buf, sizeof buf, 0); }
 
 /* lightc/io.h */
 
@@ -969,6 +971,11 @@ static void case_lc_path_is_under(void) {
     enter();
     (void)lc_path_is_under("/srv/root/etc", "/srv/root");
 }
+/* lightc/random.h: each fills a buffer on its own stack, which enter()
+ * leaves writable, from getrandom. */
+
+static void case_lc_random_bytes(void) { uint8_t buf[16]; enter(); (void)lc_random_bytes(buf, sizeof buf); }
+static void case_lc_random_hex(void) { char buf[16]; enter(); (void)lc_random_hex(buf, sizeof buf); }
 
 /* lightc/memory.h: the startup data is the child's copy of the suite's,
  * which _start initialized. Each case of an arena function makes its own
@@ -1061,6 +1068,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_openat2),
     CASE(lc_kernel_open_tree), CASE(lc_kernel_move_mount), CASE(lc_kernel_mount_setattr),
     CASE(lc_kernel_close_range),
+    CASE(lc_kernel_get_random),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -1123,6 +1131,7 @@ static const index_case cases[] = {
     CASE(lc_netlink_attr_u32), CASE(lc_netlink_attr_string), CASE(lc_netlink_request),
 
     CASE(lc_path_join), CASE(lc_path_normalize), CASE(lc_path_parent), CASE(lc_path_is_under),
+    CASE(lc_random_bytes), CASE(lc_random_hex),
 
     CASE(lc_runtime_page_size), CASE(lc_runtime_init), CASE(lc_runtime_argc), CASE(lc_runtime_argv),
     CASE(lc_runtime_envp), CASE(lc_auxv_get), CASE(lc_env_get), CASE(lc_allocate_pages),
@@ -1144,6 +1153,7 @@ static const char *const covered[] = {
     "lightc/userns.h",
     "lightc/netlink.h",
     "lightc/path.h",
+    "lightc/random.h",
 };
 
 /* --- Running a case --- */
@@ -1315,6 +1325,7 @@ static void test_process_h(void)  { check_header("lightc/process.h"); }
 static void test_userns_h(void)   { check_header("lightc/userns.h"); }
 static void test_netlink_h(void)  { check_header("lightc/netlink.h"); }
 static void test_path_h(void)     { check_header("lightc/path.h"); }
+static void test_random_h(void)   { check_header("lightc/random.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1376,5 +1387,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_userns_h);
     TEST_RUN(test_netlink_h);
     TEST_RUN(test_path_h);
+    TEST_RUN(test_random_h);
     return test_main();
 }

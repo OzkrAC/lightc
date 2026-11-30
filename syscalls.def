@@ -92,7 +92,7 @@ syscall accept4            288     242      4
 syscall clock_gettime      228     113      2
 syscall nanosleep          35      101      2
 syscall clock_nanosleep    230     115      4
-syscall setitimer          38      103      3    # only tests/regress uses it
+syscall setitimer          38      103      3    # only tests use it: test.h, tests/regress, test_random
 
 # processes
 syscall execve             59      221      3
@@ -202,6 +202,10 @@ syscall waitid             247     95       5
 # waits on descriptors until a monotonic deadline (lc_poll and lc_wait_fd,
 # <lightc/event.h>, and lc_kernel_ppoll); aarch64 has ppoll, not poll
 syscall ppoll              271     73       5
+
+# random bytes from the kernel's pool (lc_random_bytes and lc_random_hex,
+# <lightc/random.h>, and lc_kernel_get_random); getrandom came in Linux 3.17
+syscall getrandom          318     278      3
 
 # fault injection: the chaos points of the faultinject build (src/fault.c)
 syscall sched_yield        24      124      0

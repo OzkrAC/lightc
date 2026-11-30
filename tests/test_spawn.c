@@ -1127,15 +1127,18 @@ static void close_range_does_its_range(void) {
 
 /* The listed fds stay as they were and every other is closed, or marked:
  * a list out of order, with an fd twice, an entry of -1 and one of an fd
- * that is not open. 0, 1 and 2 are listed, as test.h writes to 1. */
+ * that is not open. 0, 1 and 2 are listed, as test.h writes to 1. An fd
+ * the suite was started with, as CI's runners hand it some, counts as
+ * open before, as the marking leaves it open. */
 static void close_all_except_keeps_the_list(void) {
+    fd_set_of before = own_fds();
     TEST_REQUIRE(open_fds(3, 40, false));
     TEST_REQUIRE(open_fds(70, 72, true));
     const int32_t keep[] = { 30, 7, -1, 7, 2, 0, 1, 72, 1000, 33 };
     TEST_ASSERT_OK(lc_close_all_except(keep, sizeof keep / sizeof keep[0], LC_CLOSE_RANGE_CLOEXEC));
     for (int32_t fd = 3; fd < FD_SPAN; fd++) {
         bool kept = fd == 7 || fd == 30 || fd == 33 || fd == 72;
-        bool was = (fd <= 40) || (fd >= 70 && fd <= 72);
+        bool was = (fd <= 40) || (fd >= 70 && fd <= 72) || fd_has(&before, fd);
         TEST_ASSERT_EQ(is_open(fd), was);
         if (was) TEST_ASSERT_EQ(is_cloexec(fd), !kept || fd == 72);
     }

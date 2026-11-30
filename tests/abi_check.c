@@ -71,6 +71,7 @@
 #include <linux/openat2.h>   /* RESOLVE_*, struct open_how */
 #include <linux/pidfd.h>     /* PIDFD_NONBLOCK */
 #include <linux/poll.h>      /* POLL*, struct pollfd */
+#include <linux/random.h>    /* GRND_* */
 #include <linux/resource.h>  /* struct rusage */
 #include <linux/sched.h>     /* CLONE_* */
 #include <linux/signal.h>    /* SS_ONSTACK, SS_DISABLE */
@@ -271,6 +272,8 @@ struct sockaddr {
     X(LC_SIG_BLOCK, SIG_BLOCK) X(LC_SIG_UNBLOCK, SIG_UNBLOCK)               \
     X(LC_SIG_SETMASK, SIG_SETMASK) X(LC_CLOCK_REALTIME, CLOCK_REALTIME)     \
     X(LC_CLOCK_MONOTONIC, CLOCK_MONOTONIC) X(LC_TIMER_ABSTIME, TIMER_ABSTIME) \
+    /* <lightc/syscall.h>: getrandom's flags */                             \
+    X(LC_GRND_NONBLOCK, GRND_NONBLOCK) X(LC_GRND_INSECURE, GRND_INSECURE)   \
     /* <lightc/signal.h> */                                                 \
     X(LC_SIGINT, SIGINT) X(LC_SIGQUIT, SIGQUIT) X(LC_SIGABRT, SIGABRT)      \
     X(LC_SIGBUS, SIGBUS) X(LC_SIGSEGV, SIGSEGV) X(LC_SIGPIPE, SIGPIPE)      \
@@ -1068,7 +1071,7 @@ UAPI_FUNCTIONS(CHECK_FUNCTION)
     X(setresgid) X(io_uring_setup) X(io_uring_enter) X(io_uring_register)   \
     X(open_tree) X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick)   \
     X(pidfd_open) X(clone3) X(close_range) X(openat2) X(mount_setattr)      \
-    X(pidfd_send_signal) X(waitid) X(ppoll) X(sched_yield)
+    X(pidfd_send_signal) X(waitid) X(ppoll) X(getrandom) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)

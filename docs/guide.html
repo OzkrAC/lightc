@@ -362,3 +362,26 @@ They are functions of `liblightc.a`, as the exponentials are, and `liblightc.a` 
 
 {.source}
 Header `include/lightc/math.h`, whose functions are each `static inline` but for the exponentials and logarithms, the sines and the cosines, and the functions of `src/math_hyp.c`; the standard names in `src/math_exact.c`, the exponentials and logarithms in `src/math_exp.c`, the sines and cosines in `src/math_trig.c`, and `tanhf`, `erff`, `powf`, `log1pf` and `expm1f` in `src/math_hyp.c`, which builds on the tables and reductions of `src/math_exp.c` through `src/math_internal.h`. `tests/test_math.c` is built twice, as `test_math` and, with `-O3 -ffast-math`, as `test_math_fast`; `tests/test_math_builtins.c` four times, at `-O0` and `-O2`, with and without `-fno-math-errno`.
+
+## Random bytes {#random}
+
+`random.h` draws from the kernel's pool with `getrandom`, for what must not be guessed: temporary names, hash seeds, keys and nonces. lightc keeps no random state of its own, so there is nothing to seed, and a fork copies nothing that two processes would then share. Both functions are `[[nodiscard]]` and return an `lc_result` whose `value` is 0.
+
+| Function | Result |
+|---|---|
+| `lc_random_bytes(buf, len)` | `len` random bytes at `buf`. It calls `getrandom` with flags 0 until every byte is written: a call that a signal cuts short, or that writes the 33,554,431 bytes that kernels as old as 5.10 write at most, goes on from where it stopped, and one that fails with `EINTR` is made again |
+| `lc_random_hex(buf, size)` | `size` random hex digits at `buf`, `0` to `9` and `a` to `f`, each 4 bits from `lc_random_bytes`, and no NUL |
+
+Only a call made before the kernel's pool is first initialized, early in boot, waits. When `getrandom` fails, its error comes back, and nothing else is tried: `LC_ERR_PERM` or `LC_ERR_NOSYS` where a seccomp filter refuses the call, `LC_ERR_FAULT` for a buffer the kernel cannot write. A length of 0 makes no system call. Neither function touches any state of the library, so a signal handler and the child of a raw clone can call them.
+
+```c
+char name[4 + 12 + 1] = "run-";
+lc_result r = lc_random_hex(name + 4, 12);
+if (r.error) return r;   /* LC_ERR_PERM or LC_ERR_NOSYS under a filter */
+name[16] = '\0';
+```
+
+`lc_kernel_get_random(buf, len, flags)` of `syscall.h` is the system call itself, with `LC_GRND_NONBLOCK`, which fails with `-EAGAIN` rather than wait for the pool, and `LC_GRND_INSECURE`, which never waits; it returns how many bytes it wrote, which can be fewer than `len`.
+
+{.source}
+Header: `include/lightc/random.h`. Source: `src/random.c`.

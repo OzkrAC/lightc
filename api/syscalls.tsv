@@ -268,6 +268,7 @@ lc_kernel_futex_wait	futex	x86_64 aarch64
 lc_kernel_futex_wake	futex	x86_64 aarch64
 lc_kernel_get_clock	clock_gettime	x86_64 aarch64
 lc_kernel_get_process_id	getpid	x86_64 aarch64
+lc_kernel_get_random	getrandom	x86_64 aarch64
 lc_kernel_get_thread_id	gettid	x86_64 aarch64
 lc_kernel_getsockname	getsockname	x86_64 aarch64
 lc_kernel_getuid	getuid	x86_64 aarch64
@@ -459,6 +460,8 @@ lc_process_spawn	waitid	x86_64 aarch64
 lc_process_spawn	write	x86_64 aarch64
 lc_process_wait	waitid	x86_64 aarch64
 lc_process_wait_pid	waitid	x86_64 aarch64
+lc_random_bytes	getrandom	x86_64 aarch64
+lc_random_hex	getrandom	x86_64 aarch64
 lc_reader_create	arch_prctl	x86_64
 lc_reader_create	exit_group	x86_64 aarch64
 lc_reader_create	gettid	x86_64 aarch64

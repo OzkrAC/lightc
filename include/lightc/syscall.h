@@ -1929,6 +1929,32 @@ static inline lc_sysret lc_kernel_setgroups(size_t size, const uint32_t *list) {
     return lc_syscall3(SYS_setresuid, ruid, euid, suid);
 }
 
+/* --- Random bytes --- */
+
+/* getrandom's flags, the kernel's GRND_*. The third, GRND_RANDOM, has done
+ * nothing of its own since Linux 5.6, and lightc leaves it out. */
+#define LC_GRND_NONBLOCK  0x0001   /* fail with -EAGAIN rather than wait for the pool */
+#define LC_GRND_INSECURE  0x0004   /* never wait: before the pool is ready, bytes not for keys */
+
+/*
+ * Fill buf with up to len random bytes from the kernel's pool, as getrandom
+ * does, and return how many it wrote. With flags 0 a call waits until the
+ * pool is first initialized, early in boot, and never after that:
+ * LC_GRND_NONBLOCK makes that wait -EAGAIN instead, and LC_GRND_INSECURE
+ * makes none, and gives bytes that are not for keys while the pool is not
+ * ready. Once it is, a call of up to 256 bytes writes them all. A larger
+ * one can write fewer: a handled signal ends it early, and older kernels,
+ * 5.10 among them, write at most 33,554,431 bytes a call. A handled signal
+ * that comes before the call has written anything, as during the wait,
+ * gives -EINTR, unless the handler's SA_RESTART restarts the call. A flag
+ * it does not know gives -EINVAL, and a buf it cannot write -EFAULT.
+ * lc_random_bytes of <lightc/random.h> calls it until the whole buffer is
+ * filled.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_get_random(void *buf, size_t len, uint32_t flags) {
+    return lc_syscall3(SYS_getrandom, (int64_t)buf, (int64_t)len, flags);
+}
+
 /* --- Async I/O --- */
 
 /* Create an io_uring of `entries` entries. Returns its fd. */

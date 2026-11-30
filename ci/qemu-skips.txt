@@ -24,9 +24,9 @@ test_lightio    13
 test_syscall    4
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
-# function under one, so its fourteen tests that do skip. The fifteenth,
+# function under one, so its fifteen tests that do skip. The sixteenth,
 # that every covered function has a case, needs no filter and runs.
-test_index      14
+test_index      15
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'
@@ -44,6 +44,13 @@ test_probe      6
 # there 3 skip: the ENOSYS test then has no ENOSYS to meet, and the two
 # others.
 test_openat     9
+
+# test_random stands in for a sandbox that refuses getrandom with a seccomp
+# filter, which answers it with EPERM, ENOSYS or errno 0, so its three tests
+# that install one skip. The others run: qemu-user passes getrandom to the
+# host's kernel, the 64 MiB draws under SIGALRM every millisecond among
+# them, and fails a buffer that is not all writable with EFAULT.
+test_random     3
 
 # test_process stands in for a kernel without pidfds, or without waitid,
 # and for a sandbox without the clock or ppoll, with a seccomp filter, so

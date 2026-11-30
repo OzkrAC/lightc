@@ -84,6 +84,7 @@ A signal handler may call a clone-safe function when the objects it passes are n
 | `lc_process_wait`, `lc_process_wait_pid` | return `LC_ERR_INTR` and reap nothing: the caller decides whether to wait again | `test_process`: `test_waits_end_with_intr` |
 | `lc_poll`, `lc_wait_fd` | return `LC_ERR_INTR` at once, also for a handler that `lc_signal_action` installed with `LC_SIGNAL_RESTART`, as the kernel never restarts a poll: the caller looks at what its handler set and decides whether to wait again, to the same deadline, so that signals do not lengthen the wait | `test_process`: `test_wait_fd_ends_with_intr_before_its_deadline`, `test_wait_fd_ends_with_intr_under_signal_restart_too` |
 | `lc_netlink_request` | sends or receives again, so the reply is read to its end: the kernel has queued a route netlink reply, or a dump's next part, by the time the call before returns, so neither waits | `test_netlink`: `test_request_retries_eintr`, in the faultinject build |
+| `lc_random_bytes`, `lc_random_hex` | call `getrandom` again, from the first byte it has not written: a signal never ends a draw early or makes it fail | `test_random`: `test_64_mib_under_sigalrm_every_ms`, and in the faultinject build `test_eintr_on_first_call_then_fills` |
 | `lc_reader` | its refill reads again: a signal is not the end of the stream | `test_io`: `test_io_reader_eintr` |
 | `lc_writer` | its flush goes on | `test_io`: `test_writer_flush_retries_eintr` |
 | `lc_log` | writes the rest of the line | `test_log`: `test_log_short_write_finishes_line` |
@@ -191,6 +192,18 @@ The answers are the text's. A symlink can lead out of any directory, so a path t
 | It crosses mount points, unless `LC_WALK_SAME_MOUNT` keeps it on the start's mount: a directory that is a mount's root, a bind mount's too, or has another device or mount id, is then visited and not entered. | `test_openat`: `test_walk_same_mount_stays_out_of_dev_pts`, `test_walk_same_mount_bind_and_tmpfs` |
 
 `<lightc/io.h>`'s sections Opening in a Root and Directory Walk give the rest: the visits and what each returns, the errors, the bounds and the races. A walk uses lightc's heap; `lc_openat_in` and `lc_file_write_all_at` use only the caller's stack, so a signal handler and the child of a raw clone can call them.
+
+## Random bytes {#random}
+
+| Default | Enforced by |
+|---|---|
+| `lc_random_bytes` fills the whole buffer from `getrandom` with flags 0, which waits only until the kernel's pool is first initialized, early in boot. A call that a signal cuts short, or that writes the 33,554,431 bytes that 5.10 writes at most, goes on from where it stopped, and one that fails with `EINTR` is made again, so 64 MiB come back whole under a `SIGALRM` every millisecond. | `test_random`: `test_64_mib_comes_back_whole`, `test_64_mib_under_sigalrm_every_ms`, and in the faultinject build `test_eintr_on_first_call_then_fills` |
+| 1 MiB, drawn in one call or in pieces of 1 to 4097 bytes, holds each byte value 3649 to 4543 times, seven standard deviations either side of 4096, which a correct source misses with a chance below 1e-9. Every length is written to its last byte and not past it. | `test_random`: `test_one_call_has_every_byte_value_within_7_sd`, `test_pieces_have_every_byte_value_within_7_sd`, `test_each_length_fills_exactly` |
+| A refusal of `getrandom` comes back as its error, with nothing written: `LC_ERR_PERM` for a seccomp filter's `EPERM`, `LC_ERR_NOSYS` for its `ENOSYS`, and `LC_ERR_IO` for a filter that makes the call return no bytes, rather than a loop. There is never a fallback to `/dev/urandom` or a clock: under such a filter no other system call is made. | `test_random`: `test_refused_with_eperm`, `test_refused_with_enosys`, `test_refused_with_errno_0` |
+| `lc_random_bytes` and `lc_random_hex` make no system call but `getrandom`, and touch no state of the library, so a signal handler, the child of a raw clone, and threads at the same time can call them. A length of 0 makes no call. | `test_index`: `test_random_h`; `test_random`: `test_64_mib_under_sigalrm_every_ms`, whose handler draws too |
+| `lc_random_hex` writes exactly its size in digits, `0` to `9` and `a` to `f`, for an odd size too, and no NUL. | `test_random`: `test_hex_each_size`, `test_hex_digits_are_uniform` |
+
+lightc keeps no random state: every byte is the kernel's, so a fork copies nothing that two processes would then share, and there is nothing to seed. A generator seeded for tests and simulations that want the same numbers again is not part of `<lightc/random.h>`, which gives each function's errors.
 
 ## Logging {#logging}
 

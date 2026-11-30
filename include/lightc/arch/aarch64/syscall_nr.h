@@ -98,6 +98,7 @@
 #define SYS_setns             268  /* 2 args */
 #define SYS_renameat2         276  /* 5 args */
 #define SYS_seccomp           277  /* 3 args */
+#define SYS_getrandom         278  /* 3 args */
 #define SYS_memfd_create      279  /* 2 args */
 #define SYS_execveat          281  /* 5 args */
 #define SYS_statx             291  /* 5 args */

@@ -293,6 +293,8 @@ lightc/process.h: typedef struct { ... } lc_spawn_options;
 lightc/process.h: typedef struct { ... } lc_spawn_result;
 lightc/process.h: typedef struct { ... } lc_wait_status;
 lightc/process.h: [[nodiscard]] int32_t lc_wait_status_exit_code(const lc_wait_status *status);
+lightc/random.h: [[nodiscard]] lc_result lc_random_bytes(void *buf, size_t len);
+lightc/random.h: [[nodiscard]] lc_result lc_random_hex(char *buf, size_t size);
 lightc/result.h: enum { LC_ERR_2BIG = 7, ... };
 lightc/result.h: enum { LC_ERR_ACCES = 13, ... };
 lightc/result.h: enum { LC_ERR_ADDRINUSE = 98, ... };
@@ -551,6 +553,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_futex_wait(int32_t *addr, in
 lightc/syscall.h: static inline lc_sysret lc_kernel_futex_wake(int32_t *addr, int32_t count);
 lightc/syscall.h: static inline lc_sysret lc_kernel_get_clock(int32_t clock_id, lc_timespec *ts);
 lightc/syscall.h: static inline int32_t lc_kernel_get_process_id(void);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_get_random(void *buf, size_t len, uint32_t flags);
 lightc/syscall.h: static inline int32_t lc_kernel_get_thread_id(void);
 lightc/syscall.h: static inline lc_sysret lc_kernel_getsockname(int32_t fd, void *addr, uint32_t *addr_length);
 lightc/syscall.h: static inline uint32_t lc_kernel_getuid(void);
