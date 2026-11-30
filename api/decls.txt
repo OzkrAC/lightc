@@ -1,3 +1,4 @@
+lightc/assert.h: void lc_panic_at(const char *file, int line, const char *message) __attribute__((noreturn, cold));
 lightc/async.h: uint32_t lc_async_flush(lc_async_ring *ring);
 lightc/async.h: [[nodiscard]] lc_result lc_async_flush_ex(lc_async_ring *ring);
 lightc/async.h: uint32_t lc_async_get_free_slots(const lc_async_ring *ring);
@@ -455,7 +456,8 @@ lightc/result.h: [[gnu::const]] static inline lc_result lc_result_from_sysret(in
 lightc/result.h: typedef struct { ... } lc_result_ptr;
 lightc/result.h: [[gnu::const]] static inline lc_result_ptr lc_result_ptr_from_sysret(int64_t ret);
 lightc/signal.h: typedef void (*lc_crash_handler)(int signo);
-lightc/signal.h: void lc_on_crash(lc_crash_handler handler);
+lightc/signal.h: [[nodiscard]] lc_result lc_on_crash(lc_crash_handler handler);
+lightc/signal.h: [[nodiscard]] lc_result lc_on_crash_info(lc_signal_action_handler handler);
 lightc/signal.h: void lc_on_shutdown(lc_signal_handler handler);
 lightc/signal.h: [[nodiscard]] lc_result lc_signal_action(int signo, lc_signal_action_handler handler, lc_signal_set mask, uint32_t flags);
 lightc/signal.h: typedef void (*lc_signal_action_handler)(int signo, const lc_signal_info *info, void *context);
@@ -665,6 +667,7 @@ lightc/thread.h: [[nodiscard]] lc_result lc_thread_create_with_stack(lc_thread *
 lightc/thread.h: typedef int32_t (*lc_thread_func)(void *arg);
 lightc/thread.h: void lc_thread_join(lc_thread *thread);
 lightc/thread.h: [[nodiscard]] lc_result lc_thread_join_result(lc_thread *thread);
+lightc/thread.h: size_t lc_thread_min_stack_size(void);
 lightc/thread.h: typedef void (*lc_tls_destructor)(void *value);
 lightc/thread.h: void *lc_tls_get(lc_tls_key key);
 lightc/thread.h: typedef uint32_t lc_tls_key;

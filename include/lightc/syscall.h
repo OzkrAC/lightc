@@ -924,9 +924,10 @@ typedef struct {
  * NULL: NULL and &old only read it. A handler installed with SA_ONSTACK
  * runs on that stack. One smaller than the arch's MINSIGSTKSZ, 2048 bytes
  * on x86_64 and 5120 on aarch64, gives -ENOMEM, and a change while the
- * thread runs on it -EPERM. A thread that clone makes with CLONE_VM, as
- * lc_thread_create does, starts with none; a fork's child keeps its
- * parent's, and an exec drops it.
+ * thread runs on it -EPERM. A child that clone makes with CLONE_VM and
+ * without CLONE_VFORK starts with none, and a thread of lc_thread_create
+ * then sets its own, which lightc maps beside its stack; a fork's child,
+ * and a vfork's, keep their parent's, and an exec drops it.
  */
 [[nodiscard]] static inline lc_sysret lc_kernel_set_signal_stack(const lc_signal_stack *new_stack,
                                                                 lc_signal_stack *old_stack) {

@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (822 tests in 44 suites)
+ninja test           # build and run the test suites (839 tests in 44 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork and spawn stress tests (tests/stress_fork.c, tests/stress_spawn.c)
@@ -99,7 +99,8 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `netlink.h` | Route netlink, which `ip` speaks: the kernel's structures and constants for interfaces, addresses and routes, a builder of messages over the caller's buffer that never writes past it, a reader that checks every length it reads, `lc_netlink_request`, which sends a request and reads its whole reply, matched to it by sequence number and port id, and `lc_ifreq` for an interface's flags |
 | `time.h` | Monotonic clock, wall clock, date/time conversion, formatting |
 | `log.h` | Leveled logging with plain text and JSON output |
-| `signal.h` | Signal handling (portable across x86_64/aarch64) |
+| `signal.h` | Signal handling (portable across x86_64/aarch64); `lc_on_crash` and `lc_on_crash_info`, a handler for the seven crash signals that runs once, on the thread's alternate signal stack, so on a stack overflow too, after which the process ends by the signal, with a core where cores are on |
+| `assert.h` | `lc_assert`, checked in every build, and `lc_panic`: print `FILE:LINE:` and a message, then end the process by SIGABRT through the crash handler, so status 134 and a core survive |
 | `event.h` | Event counters on `eventfd`: a write adds to a 64-bit counter and a read takes it, to wake a thread or an event loop, from a signal handler too; close-on-exec unless asked otherwise, as are `signal.h`'s signalfd and `time.h`'s timerfd. Waits on descriptors until a monotonic deadline, on `ppoll`: `lc_poll` for several, and `lc_wait_fd` for one, such as a pidfd, which is ready once its process has ended; each returns `LC_ERR_INTR` when a handler interrupts it, so the caller sees the handler's stop flag |
 | `process.h` | Processes by pidfd: `lc_pidfd_open`, and `lc_pidfd_send_signal`, which never signals a process that took the pid over; waits that reap a child through its pidfd (`lc_process_wait`) or by pid (`lc_process_wait_pid`) and decode how it ended into an `lc_wait_status`, its exit status or the signal that killed it and whether it dumped core, and `lc_wait_status_exit_code`, the exit status a shell gives it. `lc_process_spawn` starts a program in a child that shares the caller's memory until it execs, after a list of actions that are data (copies, closes, ranges of fds closed, opens, a working directory, a session), with handled signals reset, the shutdown signals unblocked and an exec's errno brought back; `lc_close_range`, and `lc_close_all_except`, which closes every fd but a list, falling back to `/proc/self/fd` where a filter refuses `close_range` |
 | `userns.h` | User-namespace id maps: `lc_userns_set_maps` checks a child's uid and gid maps as the kernel would, then writes each in one write, and denies it setgroups only when asked |

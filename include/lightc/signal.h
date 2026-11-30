@@ -55,9 +55,6 @@ typedef void (*lc_crash_handler)(int signo);
  * mask as it was. */
 [[nodiscard]] lc_result lc_signal_unblock(int signo);
 
-/* Install a handler for the crash signals: SIGSEGV, SIGBUS and SIGABRT. */
-void lc_on_crash(lc_crash_handler handler);
-
 /* Install a handler for the shutdown signals: SIGTERM and SIGINT. It runs
  * as a signal handler, on whatever thread the signal interrupts, so it may
  * call only what a handler may. Once lc_lifecycle_enable_shutdown_signals
@@ -149,6 +146,75 @@ typedef void (*lc_signal_action_handler)(int signo, const lc_signal_info *info, 
  */
 [[nodiscard]] lc_result lc_signal_action(int signo, lc_signal_action_handler handler,
                                          lc_signal_set mask, uint32_t flags);
+
+/* --- Crash handlers --- */
+
+/*
+ * Install a handler for the crash signals: SIGSEGV, SIGBUS, SIGABRT,
+ * SIGILL, SIGFPE, SIGTRAP and SIGSYS. It runs once, on the thread that
+ * crashed, on that thread's alternate signal stack, so a stack overflow
+ * runs it too; then the process ends by the signal, as if no handler had
+ * been installed: a parent's wait sees WIFSIGNALED with the signal, and a
+ * core is dumped where cores are on.
+ *
+ * lightc installs a trampoline of its own for the seven signals, with
+ * SA_SIGINFO, SA_ONSTACK, SA_NODEFER, SA_RESETHAND and every signal in its
+ * mask. It calls handler with the signal's number; when handler returns,
+ * it gives the signal its default action, unblocks it and sends it to its
+ * own thread with tgkill, so the process ends by it. Where the kernel
+ * spares the process that signal, as it spares the init of a pid
+ * namespace one it sends itself, it ends it with exit_group(128 + signo).
+ * handler may end the process itself instead, as with lc_kernel_exit.
+ *
+ * The handler runs at most once in the process, with every signal
+ * blocked. A fault inside it ends the process at once by that fault's
+ * signal, as the kernel gives a fault it finds blocked its default action;
+ * lc_panic and a failed lc_assert inside it end the process by SIGABRT,
+ * without running it again; and a crash on another thread while it runs
+ * ends the process at once by that thread's signal. It must do only what
+ * any signal handler may: what api/index.md marks clone-safe, with objects
+ * the code it interrupted is not using.
+ *
+ * A thread of lc_thread_create has an alternate stack of its own, beside
+ * its stack. lc_on_crash maps one for the calling thread when that has
+ * none, as main has none until then, so call it from main; one the
+ * program set is kept. A coroutine runs on the alternate stack of the
+ * thread that runs it. A thread made another way, by lc_kernel_clone with
+ * CLONE_VM or by a raw clone, starts with none: there the handler runs on
+ * the crashing stack, and not on an overflow of it, unless that thread
+ * calls lc_on_crash, or sets one with lc_kernel_set_signal_stack.
+ *
+ * A child of fork keeps the handler and its thread's alternate stack. The
+ * child of lc_process_spawn gives every signal with a handler its default
+ * action before it unblocks any, so the handler never runs there, and an
+ * exec gives them all their default action. The last call for a signal
+ * decides: lc_signal_handle, lc_signal_action, lc_signal_ignore and
+ * lc_signal_reset replace the trampoline for theirs, and a later
+ * lc_on_crash or lc_on_crash_info replaces the handler. A NULL handler
+ * gives the seven signals their default action back.
+ *
+ * LC_ERR_NOMEM when the alternate stack cannot be mapped, and the error
+ * of sigaltstack or rt_sigaction when one fails: the signals then keep
+ * the handling they had.
+ */
+[[nodiscard]] lc_result lc_on_crash(lc_crash_handler handler);
+
+/*
+ * Install a handler for the crash signals that gets what the kernel tells
+ * of the crash: as lc_on_crash, but handler gets the signal's number, an
+ * lc_signal_info filled as a read of a signalfd fills it, and the kernel's
+ * ucontext_t of the code that crashed, as a handler of lc_signal_action
+ * does. For a fault, info->code is its kind, such as SEGV_MAPERR, and
+ * info->addr the address that faulted; for a signal a process sent, as
+ * lc_panic sends SIGABRT, info->pid and info->uid are the sender's; for
+ * the SIGSYS of a seccomp filter, info->syscall, info->arch and
+ * info->call_addr say which call it trapped. The context holds the
+ * registers of the code that crashed, its program counter and stack
+ * pointer among them; a change to them changes nothing, as the process
+ * ends when the handler returns. A NULL handler gives the seven signals
+ * their default action back, as lc_on_crash's does.
+ */
+[[nodiscard]] lc_result lc_on_crash_info(lc_signal_action_handler handler);
 
 /* --- Signals read from a descriptor: signalfd --- */
 

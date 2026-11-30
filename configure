@@ -510,10 +510,11 @@ build \$builddir/path.o: cc src/path.c
 build \$builddir/spawn.o: cc src/spawn.c
 build \$builddir/random.o: cc src/random.c
 build \$builddir/parse.o: cc src/parse.c
+build \$builddir/assert.o: cc src/assert.c
 
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o
 
 # --- Math objects ---
 

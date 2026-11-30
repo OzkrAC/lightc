@@ -252,6 +252,9 @@ struct sockaddr {
      * which lc_exit_by_signal does not send */                             \
     X(SIGCONT) X(SIGSTOP) X(SIGTSTP) X(SIGTTIN) X(SIGTTOU) X(SIGURG)        \
     X(SIGWINCH)                                                             \
+    /* src/kernel.h: the sigaction flags of the crash trampoline of         \
+     * lc_on_crash */                                                       \
+    X(SA_ONSTACK) X(SA_NODEFER) X(SA_RESETHAND)                             \
     X(STT_TLS) X(SHN_ABS) X(DT_VERSYM)
 
 /* The same, on x86_64 only: aarch64 has no arch_prctl. */
@@ -500,6 +503,9 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(lc_isnan) X(lc_isinf) X(lc_isfinite) X(lc_signbit)                    \
     X(LC_INFINITY) X(LC_NAN) X(LC_PI) X(LC_PI_F) X(LC_E) X(LC_E_F)          \
     X(LC_LN2) X(LC_LN2_F)                                                   \
+    /* <lightc/assert.h>: an assertion and a panic, which print where and   \
+     * end the process by SIGABRT */                                        \
+    X(lc_assert) X(lc_panic)                                                \
     /* <lightdata/list.h> */                                                \
     X(lc_list_entry) X(lc_list_for_each) X(lc_list_for_each_safe)
 
@@ -722,6 +728,9 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef SIGTTOU
 #undef SIGURG
 #undef SIGWINCH
+#undef SA_ONSTACK
+#undef SA_NODEFER
+#undef SA_RESETHAND
 #undef SI_USER
 #undef SI_KERNEL
 #undef SI_TIMER

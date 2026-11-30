@@ -93,7 +93,7 @@ HEAP-fork-identity      gating
 lio-1                   gating
 lio-5                   gating
 lio-2                   gating
-THR-min-stack-sigframe  pending
+THR-min-stack-sigframe  gating
 RT-atexit-publish       gating
 RT-exit-cross-thread    gating
 RT-atexit-late          gating
@@ -106,3 +106,6 @@ LIO-shutdown-leak       gating
 # 2.11: the shutdown signals taken in normal context, and re-raised
 RT-shutdown-in-signal   gating
 RT-shutdown-status      gating
+
+# 2.12: the crash trampoline on alternate stacks, lc_assert and lc_panic
+RT-on-crash             gating

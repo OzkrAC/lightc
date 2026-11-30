@@ -51,7 +51,7 @@ Each module is one public header. Linked modules have a reference page; the rest
 
 :::div{.cards cols="1 1"}
 ### [Core & conventions](guide.html)
-`result.h`, `syscall.h`, `types.h`, `lifecycle.h` — the error model, the raw syscall layer, startup and exit, and the fixed-width types, from the compiler's own freestanding `<stdint.h>` and `<stddef.h>`.
+`result.h`, `syscall.h`, `types.h`, `lifecycle.h`, `assert.h` — the error model, the raw syscall layer, startup, exit and crashes, and the fixed-width types, from the compiler's own freestanding `<stdint.h>` and `<stddef.h>`.
 +++
 ### [Heap](heap.html)
 `heap.h` — general-purpose allocator: per-thread bucket allocator over slab pages and segments, lock-free cross-thread frees, a large-block cache, 16-byte alignment.

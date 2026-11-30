@@ -247,6 +247,16 @@ struct iovec {
 #define SIGURG    23
 #define SIGWINCH  28
 
+/* The sigaction flags of the crash trampoline of lc_on_crash
+ * (<asm-generic/signal-defs.h>, the same on both arches): SA_ONSTACK runs
+ * the handler on the thread's alternate signal stack, SA_NODEFER leaves
+ * the signal out of the mask the kernel adds while it runs, and
+ * SA_RESETHAND gives the signal its default action back as the kernel
+ * delivers it. */
+#define SA_ONSTACK    0x08000000
+#define SA_NODEFER    0x40000000
+#define SA_RESETHAND  0x80000000U
+
 /*
  * siginfo_t (<asm-generic/siginfo.h>), which the kernel gives a handler
  * installed with SA_SIGINFO: 128 bytes on both arches. After si_code comes

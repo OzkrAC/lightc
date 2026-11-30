@@ -201,8 +201,10 @@ T lc_netlink_next_message
 T lc_netlink_read_header
 T lc_netlink_request
 T lc_on_crash
+T lc_on_crash_info
 T lc_on_shutdown
 T lc_openat_in
+T lc_panic_at
 T lc_parse_duration_ms
 T lc_parse_int64
 T lc_parse_uint64
@@ -257,6 +259,7 @@ T lc_scheduler_create
 T lc_scheduler_create_with_capacity
 T lc_scheduler_destroy
 T lc_scheduler_run
+T lc_signal_abort
 T lc_signal_action
 T lc_signal_block
 T lc_signal_default_ends_process
@@ -331,6 +334,7 @@ T lc_thread_fork_child
 T lc_thread_join
 T lc_thread_join_result
 T lc_thread_live_count
+T lc_thread_min_stack_size
 T lc_thread_start
 T lc_time_elapsed_microseconds
 T lc_time_elapsed_milliseconds

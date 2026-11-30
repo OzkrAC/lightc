@@ -31,6 +31,7 @@
  */
 
 #include "test.h"
+#include <lightc/assert.h>
 #include <lightc/event.h>
 #include <lightc/heap.h>
 #include <lightc/io.h>
@@ -825,7 +826,7 @@ static void case_lc_timer_fd_read(void) { int32_t fd = timer_fd(); enter(); (voi
 static void case_lc_signal_handle(void) { enter(); (void)lc_signal_handle(LC_SIGQUIT, any_handler); }
 static void case_lc_signal_block(void) { enter(); (void)lc_signal_block(LC_SIGQUIT); }
 static void case_lc_signal_unblock(void) { enter(); (void)lc_signal_unblock(LC_SIGQUIT); }
-static void case_lc_on_crash(void) { enter(); lc_on_crash(any_handler); }
+static void case_lc_on_crash(void) { enter(); (void)lc_on_crash(any_handler); }
 static void case_lc_on_shutdown(void) { enter(); lc_on_shutdown(any_handler); }
 static void case_lc_signal_ignore(void) { enter(); (void)lc_signal_ignore(LC_SIGQUIT); }
 static void case_lc_signal_reset(void) { enter(); (void)lc_signal_reset(LC_SIGQUIT); }
@@ -851,6 +852,32 @@ static void case_lc_signal_fd_read(void) {
     lc_signal_info info;
     enter();
     (void)lc_signal_fd_read(fd, &info, 1);
+}
+static void case_lc_on_crash_info(void) { enter(); (void)lc_on_crash_info(any_action); }
+
+/* lightc/assert.h */
+
+/* lc_panic_at ends the process by SIGABRT: a handler of it ends the case
+ * with status 0 once lc_panic_at has sent it, and stderr goes to
+ * /dev/null, so its line does not mix with the suite's. */
+static void abort_exits(int signo, void *info, void *context) {
+    (void)signo;
+    (void)info;
+    (void)context;
+    lc_kernel_exit(0);
+}
+static void case_lc_panic_at(void) {
+    (void)lc_kernel_duplicate_fd(devnull(), 2, 0);
+    lc_kernel_sigaction sa = {0};
+    sa.handler = (void *)(uintptr_t)abort_exits;
+    sa.flags = SA_SIGINFO;
+#if defined(__x86_64__)
+    sa.flags |= SA_RESTORER;
+    sa.restorer = (void *)(uintptr_t)abort_exits;
+#endif
+    (void)lc_syscall4(SYS_rt_sigaction, LC_SIGABRT, (int64_t)&sa, 0, 8);
+    enter();
+    lc_panic_at("test_index.c", 1, "lc_panic_at's case");
 }
 
 /* lightc/print.h */
@@ -1215,6 +1242,8 @@ static const index_case cases[] = {
     CASE(lc_path_join), CASE(lc_path_normalize), CASE(lc_path_parent), CASE(lc_path_is_under),
     CASE(lc_random_bytes), CASE(lc_random_hex),
 
+    CASE(lc_on_crash_info), CASE(lc_panic_at),
+
     CASE(lc_runtime_page_size), CASE(lc_runtime_init), CASE(lc_runtime_argc), CASE(lc_runtime_argv),
     CASE(lc_runtime_envp), CASE(lc_auxv_get), CASE(lc_env_get), CASE(lc_allocate_pages),
     CASE(lc_free_pages), CASE(lc_arena_create), CASE(lc_arena_destroy), CASE(lc_arena_allocate),
@@ -1244,6 +1273,7 @@ static const char *const covered[] = {
     "lightc/random.h",
     "lightc/string.h",
     "lightc/parse.h",
+    "lightc/assert.h",
 };
 
 /* --- Running a case --- */
@@ -1418,6 +1448,7 @@ static void test_path_h(void)     { check_header("lightc/path.h"); }
 static void test_random_h(void)   { check_header("lightc/random.h"); }
 static void test_string_h(void)   { check_header("lightc/string.h"); }
 static void test_parse_h(void)    { check_header("lightc/parse.h"); }
+static void test_assert_h(void)   { check_header("lightc/assert.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1482,5 +1513,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_random_h);
     TEST_RUN(test_string_h);
     TEST_RUN(test_parse_h);
+    TEST_RUN(test_assert_h);
     return test_main();
 }

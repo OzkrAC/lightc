@@ -1042,6 +1042,86 @@ static void test_live_count_in_a_fork_child(void) {
 
 /* ===== main ===== */
 
+/* ===== The least stack, and the alternate signal stack beside it =====
+ *
+ * Each thread's mapping holds, from its lowest address, a guard page, the
+ * thread's alternate signal stack, a guard page, the stack and the start
+ * block. A page is told readable or not by a one-byte write from it to a
+ * pipe, which fails with EFAULT at a guard instead of faulting.
+ */
+
+#include "../src/signal_internal.h"   /* lc_signal_stack_size */
+
+/* The least stack is the larger of LC_THREAD_MIN_STACK_SIZE and twice
+ * this machine's AT_MINSIGSTKSZ, or LC_THREAD_MIN_STACK_SIZE without it. */
+static void test_least_stack_is_twice_the_signal_frame(void) {
+    lc_result frame = lc_auxv_get(LC_AT_MINSIGSTKSZ);
+    size_t least = LC_THREAD_MIN_STACK_SIZE;
+    if (frame.error == 0 && 2 * (size_t)frame.value > least) least = 2 * (size_t)frame.value;
+    TEST_ASSERT_EQ(lc_thread_min_stack_size(), least);
+    TEST_ASSERT(lc_thread_min_stack_size() >= LC_THREAD_MIN_STACK_SIZE);
+}
+
+static lc_signal_stack own_signal_stack;
+static lc_sysret own_signal_stack_read;
+
+static int32_t read_own_signal_stack(void *arg) {
+    (void)arg;
+    own_signal_stack_read = lc_kernel_set_signal_stack(NULL, &own_signal_stack);
+    return 0;
+}
+
+static bool page_readable(const int32_t fds[2], uintptr_t at) {
+    if (lc_kernel_write_bytes(fds[1], (const void *)at, 1) != 1) return false;
+    char byte;
+    (void)lc_kernel_read_bytes(fds[0], &byte, 1);
+    return true;
+}
+
+/* A thread of each create, at the least size, one that is no whole number
+ * of pages, and the default, has its own alternate stack of
+ * lc_signal_stack_size() bytes one page above the mapping's base, between
+ * two guard pages, and above them a stack of at least the size asked, or
+ * the least stack: neither the alternate stack nor its guard comes out of
+ * the stack. */
+static void test_thread_mapping_holds_its_signal_stack_and_guards(void) {
+    int32_t fds[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(fds, O_CLOEXEC), 0);
+    size_t page = lc_runtime_page_size();
+    const size_t sizes[] = { 0, LC_THREAD_MIN_STACK_SIZE, 20001, 64 * 1024 };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        own_signal_stack = (lc_signal_stack){ 0 };
+        own_signal_stack_read = -1;
+        lc_thread t;
+        if (sizes[i] == 0)
+            TEST_REQUIRE_OK(lc_thread_create(&t, read_own_signal_stack, NULL));
+        else
+            TEST_REQUIRE_OK(lc_thread_create_with_stack(&t, read_own_signal_stack, NULL, sizes[i]));
+        uintptr_t base = (uintptr_t)t.stack_base, top = base + t.stack_size;
+        while (atomic_load(&t.alive) != 0) lc_time_sleep_milliseconds(1);
+
+        TEST_ASSERT_EQ(own_signal_stack_read, 0);
+        TEST_ASSERT_EQ(own_signal_stack.flags, 0);
+        TEST_ASSERT_EQ(own_signal_stack.size, lc_signal_stack_size());
+        uintptr_t signal_low = (uintptr_t)own_signal_stack.base;
+        uintptr_t signal_high = signal_low + own_signal_stack.size;
+        TEST_ASSERT_EQ(signal_low, base + page);
+        TEST_ASSERT(!page_readable(fds, base));
+        TEST_ASSERT(page_readable(fds, signal_low));
+        TEST_ASSERT(page_readable(fds, signal_high - page));
+        TEST_ASSERT(!page_readable(fds, signal_high));
+        TEST_ASSERT(page_readable(fds, signal_high + page));
+
+        size_t asked = sizes[i] == 0 ? LC_DEFAULT_STACK_SIZE : sizes[i];
+        size_t least = asked > lc_thread_min_stack_size() ? asked : lc_thread_min_stack_size();
+        /* The stack, less the start block of at most 64 bytes at the top. */
+        TEST_ASSERT(top - (signal_high + page) - 64 >= least);
+        lc_thread_join(&t);
+    }
+    (void)lc_kernel_close_file(fds[0]);
+    (void)lc_kernel_close_file(fds[1]);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -1088,6 +1168,10 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_exit_path_blocks_signals_before_the_count_drops);
     TEST_RUN(test_fork_child_hook_starts_a_new_count);
     TEST_RUN(test_live_count_in_a_fork_child);
+
+    /* the least stack, and the alternate signal stack beside it */
+    TEST_RUN(test_least_stack_is_twice_the_signal_frame);
+    TEST_RUN(test_thread_mapping_holds_its_signal_stack_and_guards);
 
     return test_main();
 }

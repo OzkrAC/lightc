@@ -4,6 +4,7 @@
 #include <lightc/fault.h>    /* lc_chaos_point, in the faultinject build */
 #include "kernel.h"          /* CLONE_* */
 #include "thread_internal.h" /* lc_thread_live_count, lc_thread_fork_child */
+#include "signal_internal.h" /* lc_signal_stack_size */
 
 /*
  * clone flags for thread creation:
@@ -53,10 +54,11 @@ static _Atomic(uint32_t) thread_generation = 0;
 
 /*
  * The block at the top of each thread's stack mapping, above the stack.
- * lc_thread_create_with_stack writes func, arg and generation before the
- * clone and starts the thread in thread_entry with its address; the thread
- * writes result and state as it ends; the join reads them once the kernel
- * has cleared `alive`, and then unmaps the mapping, block and all.
+ * lc_thread_create_with_stack writes func, arg, generation and the
+ * alternate signal stack before the clone and starts the thread in
+ * thread_entry with its address; the thread writes result and state as it
+ * ends; the join reads them once the kernel has cleared `alive`, and then
+ * unmaps the mapping, block and all.
  */
 typedef struct {
     lc_thread_func    func;
@@ -64,6 +66,8 @@ typedef struct {
     uint32_t          generation;  /* thread_generation at the create */
     _Atomic(uint32_t) state;       /* THREAD_RETURNED and THREAD_UNCOUNTED, set by the thread */
     int32_t           result;      /* what func returned, once THREAD_RETURNED is set */
+    void             *signal_stack;       /* the alternate signal stack, in the mapping */
+    size_t            signal_stack_size;
 } thread_start;
 
 enum {
@@ -81,18 +85,28 @@ static thread_start *thread_start_of(void *base, size_t size) {
 }
 
 /*
- * The entry of every thread of lc_thread_create: run the thread's function
- * and keep what it returned in the start block; run the TLS destructors,
- * which may still allocate, free and use every key; block every signal, so
- * that no handler runs on the thread after it has given its heap state back
- * and a process-directed signal goes to another thread from here on; give
- * the heap state back; and take the thread off the live count, the last
- * thing it does before thread.S makes SYS_exit with the status the function
- * returned. A thread that makes its own SYS_exit skips all of this, and the
- * heap keeps its local, for the next thread of that id to take over.
+ * The entry of every thread of lc_thread_create: set the thread's
+ * alternate signal stack, which a thread of a CLONE_VM clone starts
+ * without, so that the crash handler of lc_on_crash runs on it; run the
+ * thread's function and keep what it returned in the start block; run the
+ * TLS destructors, which may still allocate, free and use every key; block
+ * every signal, so that no handler runs on the thread after it has given
+ * its heap state back and a process-directed signal goes to another thread
+ * from here on; give the heap state back; and take the thread off the live
+ * count, the last thing it does before thread.S makes SYS_exit with the
+ * status the function returned. A thread that makes its own SYS_exit skips
+ * all of this after its function, and the heap keeps its local, for the
+ * next thread of that id to take over.
  */
 static int32_t thread_entry(void *arg) {
     thread_start *start = arg;
+    /* When a fault rule fails it, the thread runs without one, as a raw
+     * clone's does: a crash handler then runs on the thread's stack. */
+    lc_signal_stack alternate = {
+        .base = start->signal_stack, .flags = 0, .size = start->signal_stack_size,
+    };
+    (void)lc_kernel_set_signal_stack(&alternate, NULL);
+
     int32_t status = start->func(start->arg);
     start->result = status;
     atomic_store_explicit(&start->state, THREAD_RETURNED, memory_order_release);
@@ -123,6 +137,15 @@ void lc_thread_fork_child(void) {
     atomic_fetch_add_explicit(&thread_generation, 1, memory_order_relaxed);
 }
 
+size_t lc_thread_min_stack_size(void) {
+    size_t least = LC_THREAD_MIN_STACK_SIZE;
+    lc_result frame = lc_auxv_get(LC_AT_MINSIGSTKSZ);
+    if (frame.error == 0 && (uint64_t)frame.value <= SIZE_MAX / 2 &&
+        2 * (size_t)frame.value > least)
+        least = 2 * (size_t)frame.value;
+    return least;
+}
+
 lc_result lc_thread_create(lc_thread *thread, lc_thread_func func, void *arg) {
     return lc_thread_create_with_stack(thread, func, arg, LC_DEFAULT_STACK_SIZE);
 }
@@ -140,33 +163,49 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
 
     /* A stack smaller than LC_THREAD_MIN_STACK_SIZE has no room for the
      * thread's first calls, and the guard page above all would leave none:
-     * the thread would fault, and take the process with it. */
+     * the thread would fault, and take the process with it. One that a
+     * signal frame of this machine's would take more than half of is
+     * raised, so that a signal that comes while the thread is deep in its
+     * stack still finds room for its frame. */
     if (stack_size < LC_THREAD_MIN_STACK_SIZE) return lc_err(LC_ERR_INVAL);
+    size_t least = lc_thread_min_stack_size();
+    if (stack_size < least) stack_size = least;
 
-    /* One real page of guard. mprotect rounds a sub-page length up to a full
-     * page, so using the kernel's actual page size keeps the guard from eating
-     * into the usable stack on 16K/64K-page aarch64 kernels. The start block
-     * comes on top of the stack, not out of it, so the stack is at least
-     * stack_size. The total is a whole number of pages, so the stack's top
-     * is aligned to a page, and a size near SIZE_MAX, whose total would wrap
-     * to a small one, fails. */
+    /*
+     * The mapping, from its lowest address: a guard page, the alternate
+     * signal stack, a guard page, the stack, and the start block. Each
+     * guard is one real page: mprotect rounds a sub-page length up to a
+     * full page, so using the kernel's actual page size keeps a guard from
+     * eating into a stack on 16K/64K-page aarch64 kernels. The stack's
+     * overflow faults in the guard between the two stacks, and the
+     * handler of that fault, on the alternate stack, faults in the bottom
+     * one if it runs past its stack. The start block comes on top of the
+     * stack, and the alternate stack and its guard below it, not out of
+     * it, so the stack is at least stack_size. The total is a whole number
+     * of pages, so the stack's top is aligned to a page, and a size near
+     * SIZE_MAX, whose total would wrap to a small one, fails.
+     */
     size_t guard_size = lc_runtime_page_size();
+    size_t signal_size = lc_signal_stack_size();      /* whole pages */
     size_t total_size;
     if (__builtin_add_overflow(stack_size, guard_size, &total_size) ||
+        __builtin_add_overflow(total_size, signal_size, &total_size) ||
+        __builtin_add_overflow(total_size, guard_size, &total_size) ||
         __builtin_add_overflow(total_size, THREAD_START_SIZE, &total_size) ||
         __builtin_add_overflow(total_size, guard_size - 1, &total_size))
         return lc_err(LC_ERR_INVAL);
     total_size &= ~(guard_size - 1);
 
-    void *stack = lc_kernel_map_memory(NULL, total_size,
-                                       PROT_READ | PROT_WRITE,
-                                       MAP_PRIVATE | MAP_ANONYMOUS,
-                                       -1, 0);
+    uint8_t *stack = lc_kernel_map_memory(NULL, total_size,
+                                          PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS,
+                                          -1, 0);
     if (stack == MAP_FAILED) return lc_err(LC_ERR_NOMEM);
 
-    /* Guard page at the bottom (lowest address) — stack overflow hits this. If
-     * we cannot establish it, fail rather than hand out an unguarded stack. */
-    if (lc_kernel_protect_memory(stack, guard_size, PROT_NONE) < 0) {
+    /* The two guard pages. If we cannot establish them, fail rather than
+     * hand out an unguarded stack. */
+    if (lc_kernel_protect_memory(stack, guard_size, PROT_NONE) < 0 ||
+        lc_kernel_protect_memory(stack + guard_size + signal_size, guard_size, PROT_NONE) < 0) {
         lc_kernel_unmap_memory(stack, total_size);
         return lc_err(LC_ERR_NOMEM);
     }
@@ -181,6 +220,8 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
     start->func = func;
     start->arg = arg;
     start->generation = atomic_load_explicit(&thread_generation, memory_order_relaxed);
+    start->signal_stack = stack + guard_size;
+    start->signal_stack_size = signal_size;
     uint8_t *stack_top = (uint8_t *)start;
 
     /* Counted before the clone, so that the thread, which may run and end

@@ -506,7 +506,9 @@ static int32_t read_signal_stack(void *arg) {
 }
 
 /* An alternate stack reads back as it was set, one too small is refused,
- * SS_DISABLE takes it away, and a new thread starts with none. */
+ * SS_DISABLE takes it away, and a thread of lc_thread_create starts with
+ * one of its own, in its stack's mapping, not its creator's: a CLONE_VM
+ * clone starts with none, and the thread sets its own. */
 static void test_signal_stack_set_and_read_back(void) {
     lc_signal_stack before;
     TEST_REQUIRE_EQ(lc_kernel_set_signal_stack(NULL, &before), 0);
@@ -524,9 +526,12 @@ static void test_signal_stack_set_and_read_back(void) {
 
     lc_thread thread;
     TEST_ASSERT_OK(lc_thread_create(&thread, read_signal_stack, NULL));
+    uintptr_t mapping = (uintptr_t)thread.stack_base, mapping_end = mapping + thread.stack_size;
     lc_thread_join(&thread);
     TEST_ASSERT_EQ(thread_read, 0);
-    TEST_ASSERT_EQ(thread_saw.flags, SS_DISABLE);
+    TEST_ASSERT_EQ(thread_saw.flags, 0);
+    TEST_ASSERT((uintptr_t)thread_saw.base > mapping);
+    TEST_ASSERT((uintptr_t)thread_saw.base + thread_saw.size < mapping_end);
 
     lc_signal_stack small = { .base = base, .flags = 0, .size = 1024 };
     TEST_ASSERT_EQ(lc_kernel_set_signal_stack(&small, NULL), -(lc_sysret)LC_ERR_NOMEM);

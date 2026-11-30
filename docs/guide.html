@@ -16,7 +16,7 @@ docs.css
 # Core & conventions {#top}
 
 {.brief}
-The error model, startup and exit, and the raw syscall layer shared by every module. `result.h`, `lifecycle.h`, `syscall.h`, `types.h`.
+The error model, startup, exit and crashes, and the raw syscall layer shared by every module. `result.h`, `lifecycle.h`, `assert.h`, `syscall.h`, `types.h`.
 
 ::toc
 
@@ -168,6 +168,36 @@ Block the shutdown signals as `lc_lifecycle_enable_shutdown_signals` does, refus
 void lc_exit_by_signal(int signo) __attribute__((noreturn));
 ```
 Run the exit handlers, then end the process by `signo`, as its default action does. As `lc_exit`, the calling thread becomes the exit's owner, or goes on with the handlers when it owns the exit already. When the shutdown signals are set up, it first takes those that are pending, and unblocks those the setup blocked in its own thread, reset to `SIG_DFL` but for an ignored one, so that one that comes while the handlers run ends the process at once. Then it resets `signo` to `SIG_DFL`, unblocks it and sends it to its own thread with `tgkill`: the process ends by it, with a core for a signal whose default action dumps one. For SIGCHLD, SIGCONT, SIGURG, SIGWINCH, SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, whose default action ends no process, for a number outside 1 to `LC_SIGNAL_MAX`, and when the process lives on, as the init of a pid namespace does, which the kernel spares a signal it sends itself under `SIG_DFL`, it ends it with `exit_group(128 + signo)`, the status a shell gives a process that `signo` ended. On a thread that does not own an exit another thread has begun, it runs no handler and ends the process at once.
+:::
+
+### Crashes {#crashes}
+
+A crash is a signal whose default action ends the process with a core: SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP and SIGSYS. `lc_on_crash` of `signal.h` installs a handler for all seven, which runs once, on the thread that crashed, and the process then ends by the signal as if no handler had been installed: its parent's wait gives `WIFSIGNALED` with it, a shell gives `128 + signo`, and a core is dumped where cores are on. The handler logs, flushes what it can, or writes a report; it cannot make the process go on.
+
+The handler runs on the thread's alternate signal stack, so a stack overflow, which leaves no room on the stack that overflowed, runs it too. Each thread of `lc_thread_create` has one in its stack's mapping, below the stack's guard page with a guard page of its own, and `lc_on_crash` maps one for the calling thread when it has none, as main has none until then: call it from `main`. Each is `max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB`, rounded up to a page: the frame the kernel pushes, as large as this machine's register state makes one, and room for the handler. A coroutine runs on the alternate stack of the thread that runs it, so its overflow into the guard below its stack runs the handler there. A thread made by `lc_kernel_clone` with `CLONE_VM`, or by a raw `clone`, starts with none: there the handler runs on the crashing stack, and not on its overflow, unless the thread calls `lc_on_crash` itself or sets one with `lc_kernel_set_signal_stack`.
+
+`lc_assert` and `lc_panic` of `assert.h` print where they are and end the process by SIGABRT through the same handler, so a failed assertion ends as any crash does, with status 134 and a core.
+
+:::member{#lc_on_crash}
+```c
+typedef void (*lc_crash_handler)(int signo);
+[[nodiscard]] lc_result lc_on_crash(lc_crash_handler handler);
+[[nodiscard]] lc_result lc_on_crash_info(lc_signal_action_handler handler);
+```
+Install `handler` for the seven crash signals. lightc installs a trampoline of its own for each, with `SA_SIGINFO`, `SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND` and every signal in its mask, which calls `handler` with the signal's number, or with `lc_on_crash_info` also with an `lc_signal_info` filled as a signalfd read fills it and the kernel's `ucontext_t` of the code that crashed: for a fault, `info->code` is its kind, such as `SEGV_MAPERR`, and `info->addr` the address that faulted; for a signal sent by a process, as `lc_panic` sends SIGABRT, `info->pid` is the sender; for a seccomp filter's SIGSYS, `info->syscall`, `info->arch` and `info->call_addr`. When `handler` returns, the trampoline gives the signal its default action, unblocks it and sends it to its own thread with `tgkill`, and the process ends by it; where the kernel spares the process, as it spares the init of a pid namespace a signal it sends itself, it ends it with `exit_group(128 + signo)`. `handler` may end the process itself instead.
+
+The handler runs at most once in the process, with every signal blocked. A fault inside it ends the process at once by that fault's signal, as the kernel gives a fault it finds blocked its default action; `lc_panic` and a failed `lc_assert` inside it end the process by SIGABRT without running it again; a crash on another thread while it runs ends the process at once by that thread's signal. It must do only what a signal handler may, as [Contracts](contracts.html#handlers) says. A child of fork keeps the handler; the child of `lc_process_spawn` gives every handled signal its default action before it unblocks any, so it never runs there, and an exec drops it. The last call for a signal decides: `lc_signal_handle`, `lc_signal_action`, `lc_signal_ignore` and `lc_signal_reset` replace the trampoline for theirs. A `NULL` handler gives the seven signals their default action back. Returns `LC_ERR_NOMEM` when the alternate stack cannot be mapped, and the error of `sigaltstack` or `rt_sigaction` when one fails; the signals then keep the handling they had.
+:::
+
+:::member{#lc_assert}
+```c
+#define lc_assert(condition)
+#define lc_panic(message)
+void lc_panic_at(const char *file, int line, const char *message) __attribute__((noreturn, cold));
+```
+`lc_assert` checks a condition the program relies on. When it does not hold, it prints `FILE:LINE: assertion failed: CONDITION`, the condition as written, to fd 2, and ends the process by SIGABRT. `lc_panic(message)` prints `FILE:LINE: MESSAGE` and does the same, and both call `lc_panic_at`, which a program may call with a place of its own. The line goes out in one write when it fits in 512 bytes. Unless a crash handler already runs, it unblocks SIGABRT and sends it to its own thread, so the crash handler of `lc_on_crash` runs, once, or a handler of the program's own; when that returns, or SIGABRT is ignored, it gives SIGABRT its default action and sends it again, so the process ends by SIGABRT, with a core where cores are on, and with `exit_group(134)` where even that is spared.
+
+`lc_assert` is checked in every build: lightc has no `NDEBUG`, and its build modes are the library's, not the program's. When the condition holds it costs its test and a branch laid out as taken, and the condition is evaluated once; the call is out of line and marked cold. A program that wants a check only in its own debug builds wraps `lc_assert` in a macro of its own. `lc_panic_at` makes system calls only and takes no lock, so a signal handler and the child of a raw clone may call it.
 :::
 
 ## The syscall layer {#syscalls}

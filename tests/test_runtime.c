@@ -25,9 +25,10 @@
  *
  * Last, it checks that a signal frame, of the AT_MINSIGSTKSZ bytes the
  * kernel says one needs, takes at most half of a coroutine's stack. The
- * smallest stack of a thread, of LC_THREAD_MIN_STACK_SIZE, is checked so by
- * tests/regress/THR-min-stack-sigframe.c, which is pending: on an x86_64
- * host with AMX a frame takes more than half of it.
+ * smallest stack of a thread, lc_thread_min_stack_size(), is checked so by
+ * tests/regress/THR-min-stack-sigframe.c: on an x86_64 host with AMX a
+ * frame took more than half of LC_THREAD_MIN_STACK_SIZE, to which the
+ * least stack was then held.
  */
 
 #include "test.h"

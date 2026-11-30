@@ -364,6 +364,7 @@ lc_lifecycle_enable_shutdown_signals	rt_sigaction	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	rt_sigprocmask	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	rt_sigtimedwait	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	sched_yield	x86_64 aarch64
+lc_lifecycle_enable_shutdown_signals	sigaltstack	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	tgkill	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	write	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals_ex	arch_prctl	x86_64
@@ -382,6 +383,7 @@ lc_lifecycle_enable_shutdown_signals_ex	rt_sigaction	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals_ex	rt_sigprocmask	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals_ex	rt_sigtimedwait	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals_ex	sched_yield	x86_64 aarch64
+lc_lifecycle_enable_shutdown_signals_ex	sigaltstack	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals_ex	tgkill	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals_ex	write	x86_64 aarch64
 lc_lifecycle_shutdown_fd	rt_sigprocmask	x86_64 aarch64
@@ -403,9 +405,35 @@ lc_mutex_unlock	futex	x86_64 aarch64
 lc_netlink_request	getsockname	x86_64 aarch64
 lc_netlink_request	recvfrom	x86_64 aarch64
 lc_netlink_request	sendto	x86_64 aarch64
+lc_on_crash	exit_group	x86_64 aarch64
+lc_on_crash	getpid	x86_64 aarch64
+lc_on_crash	gettid	x86_64 aarch64
+lc_on_crash	mmap	x86_64 aarch64
+lc_on_crash	mprotect	x86_64 aarch64
+lc_on_crash	munmap	x86_64 aarch64
 lc_on_crash	rt_sigaction	x86_64 aarch64
+lc_on_crash	rt_sigprocmask	x86_64 aarch64
+lc_on_crash	sigaltstack	x86_64 aarch64
+lc_on_crash	tgkill	x86_64 aarch64
+lc_on_crash_info	exit_group	x86_64 aarch64
+lc_on_crash_info	getpid	x86_64 aarch64
+lc_on_crash_info	gettid	x86_64 aarch64
+lc_on_crash_info	mmap	x86_64 aarch64
+lc_on_crash_info	mprotect	x86_64 aarch64
+lc_on_crash_info	munmap	x86_64 aarch64
+lc_on_crash_info	rt_sigaction	x86_64 aarch64
+lc_on_crash_info	rt_sigprocmask	x86_64 aarch64
+lc_on_crash_info	sigaltstack	x86_64 aarch64
+lc_on_crash_info	tgkill	x86_64 aarch64
 lc_on_shutdown	rt_sigaction	x86_64 aarch64
 lc_openat_in	openat2	x86_64 aarch64
+lc_panic_at	exit_group	x86_64 aarch64
+lc_panic_at	getpid	x86_64 aarch64
+lc_panic_at	gettid	x86_64 aarch64
+lc_panic_at	rt_sigaction	x86_64 aarch64
+lc_panic_at	rt_sigprocmask	x86_64 aarch64
+lc_panic_at	tgkill	x86_64 aarch64
+lc_panic_at	write	x86_64 aarch64
 lc_pidfd_open	pidfd_open	x86_64 aarch64
 lc_pidfd_send_signal	pidfd_send_signal	x86_64 aarch64
 lc_poll	clock_gettime	x86_64 aarch64
@@ -571,6 +599,7 @@ lc_thread_create	mmap	x86_64 aarch64
 lc_thread_create	mprotect	x86_64 aarch64
 lc_thread_create	munmap	x86_64 aarch64
 lc_thread_create	rt_sigprocmask	x86_64 aarch64
+lc_thread_create	sigaltstack	x86_64 aarch64
 lc_thread_create	write	x86_64 aarch64
 lc_thread_create_with_stack	arch_prctl	x86_64
 lc_thread_create_with_stack	clone	x86_64 aarch64
@@ -582,6 +611,7 @@ lc_thread_create_with_stack	mmap	x86_64 aarch64
 lc_thread_create_with_stack	mprotect	x86_64 aarch64
 lc_thread_create_with_stack	munmap	x86_64 aarch64
 lc_thread_create_with_stack	rt_sigprocmask	x86_64 aarch64
+lc_thread_create_with_stack	sigaltstack	x86_64 aarch64
 lc_thread_create_with_stack	write	x86_64 aarch64
 lc_thread_join	futex	x86_64 aarch64
 lc_thread_join	munmap	x86_64 aarch64
@@ -699,6 +729,7 @@ lio_loop_run_threaded	munmap	x86_64 aarch64
 lio_loop_run_threaded	read	x86_64 aarch64
 lio_loop_run_threaded	rt_sigprocmask	x86_64 aarch64
 lio_loop_run_threaded	shutdown	x86_64 aarch64
+lio_loop_run_threaded	sigaltstack	x86_64 aarch64
 lio_loop_run_threaded	write	x86_64 aarch64
 lio_loop_stop	write	x86_64 aarch64
 lio_read	io_uring_enter	x86_64 aarch64

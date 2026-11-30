@@ -19,6 +19,25 @@
 #define LC_DEFAULT_STACK_SIZE (1024 * 1024) /* 1 MiB */
 #define LC_THREAD_MIN_STACK_SIZE (16 * 1024) /* the least lc_thread_create_with_stack takes */
 
+/*
+ * Get the least stack that a thread of lc_thread_create_with_stack gets on
+ * this machine, in bytes: the larger of LC_THREAD_MIN_STACK_SIZE and twice
+ * the AT_MINSIGSTKSZ of the auxiliary vector, the most a signal frame
+ * takes here, so that a frame that a signal pushes on the thread's stack
+ * takes at most half of it. That is 23904 bytes on an x86_64 machine with
+ * AMX, whose AT_MINSIGSTKSZ is 11952, and more on an aarch64 one with a
+ * large SME state; on a kernel that gives no AT_MINSIGSTKSZ, as x86_64's
+ * before Linux 5.14, whose frames are small, it is
+ * LC_THREAD_MIN_STACK_SIZE.
+ *
+ * LC_THREAD_MIN_STACK_SIZE stays a constant, the least stack_size that a
+ * program may ask for on every machine, and the one a program can size
+ * an array or a static assertion by; this is what a thread gets at run
+ * time, as a smaller stack_size is raised to it. It makes no system call,
+ * takes no lock and writes nothing.
+ */
+size_t lc_thread_min_stack_size(void);
+
 /* Thread function signature: takes one argument, and returns the thread's
  * result, which lc_thread_join_result gives the joiner. */
 typedef int32_t (*lc_thread_func)(void *arg);
@@ -30,15 +49,29 @@ typedef struct {
     _Atomic(int32_t) alive;       /* tid while running, 0 when exited (cleared by kernel) */
 } lc_thread;
 
-/* Create a new thread running func(arg). value = tid on success. When it
- * fails, *thread is all zeros, and joining it returns at once. */
+/* Create a new thread running func(arg), on a stack of
+ * LC_DEFAULT_STACK_SIZE, as lc_thread_create_with_stack makes one. value =
+ * tid on success. When it fails, *thread is all zeros, and joining it
+ * returns at once. */
 [[nodiscard]] lc_result lc_thread_create(lc_thread *thread, lc_thread_func func, void *arg);
 
-/* Create a new thread with a custom stack size. value = tid on success.
- * stack_size is at least LC_THREAD_MIN_STACK_SIZE, and is rounded up to a
- * whole number of pages; a smaller one, or one so large that it and the
- * guard page do not fit in a size_t, fails with LC_ERR_INVAL. As with
- * lc_thread_create, a failed create leaves *thread all zeros. */
+/*
+ * Create a new thread with a custom stack size. value = tid on success.
+ * stack_size is at least LC_THREAD_MIN_STACK_SIZE; one below
+ * lc_thread_min_stack_size() is raised to it, and the stack is rounded up
+ * to a whole number of pages. A smaller one, or one so large that the
+ * mapping does not fit in a size_t, fails with LC_ERR_INVAL.
+ *
+ * lightc maps the stack itself, with a guard page below it, and the
+ * mapping holds two more things beside it, neither taken from stack_size:
+ * above the stack, the block that keeps the thread's result; below its
+ * guard page, the thread's alternate signal stack, which the thread sets
+ * with sigaltstack before func runs, with a guard page of its own below
+ * it. That stack is max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB, rounded up to a
+ * page, and the crash handler of lc_on_crash runs on it, so it runs on an
+ * overflow of the thread's stack too. As with lc_thread_create, a failed
+ * create leaves *thread all zeros.
+ */
 [[nodiscard]] lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, void *arg,
                                  size_t stack_size);
 

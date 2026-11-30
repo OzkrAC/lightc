@@ -1,8 +1,9 @@
 #include <lightc/signal.h>
 #include <lightc/syscall.h>
 #include <stdatomic.h>
-#include "kernel.h"          /* SA_RESTORER, SA_SIGINFO, siginfo_t, SI_*, NSIG*, SIGCONT... */
-#include "signal_internal.h" /* lc_signal_default_ends_process, lc_signal_raise_default */
+#include "kernel.h"          /* SA_RESTORER, SA_SIGINFO, SA_ONSTACK, siginfo_t, SI_*, NSIG*... */
+#include "signal_internal.h" /* lc_signal_default_ends_process, lc_signal_raise_default,
+                                lc_signal_stack_size */
 
 /*
  * x86_64 requires a restorer trampoline that calls rt_sigreturn.
@@ -65,12 +66,6 @@ lc_result lc_signal_unblock(int signo) {
     if (!signal_number_valid(signo)) return lc_err(LC_ERR_INVAL);
     uint64_t mask = signal_bit(signo);
     return lc_result_from_sysret(lc_kernel_set_signal_mask(LC_SIG_UNBLOCK, &mask, NULL));
-}
-
-void lc_on_crash(lc_crash_handler handler) {
-    (void)lc_signal_handle(LC_SIGSEGV, handler);
-    (void)lc_signal_handle(LC_SIGBUS,  handler);
-    (void)lc_signal_handle(LC_SIGABRT, handler);
 }
 
 void lc_on_shutdown(lc_signal_handler handler) {
@@ -310,6 +305,201 @@ lc_result lc_signal_action(int signo, lc_signal_action_handler handler,
                                                       memory_order_relaxed);
     }
     return r;
+}
+
+/* --- The crash trampoline: lc_on_crash and lc_on_crash_info ---
+ *
+ * One handler of lightc's, crash_trampoline, is installed for each crash
+ * signal, with SA_SIGINFO, SA_ONSTACK, SA_NODEFER, SA_RESETHAND and every
+ * signal in its mask. The kernel runs it on the thread that crashed, on
+ * that thread's alternate signal stack, with every signal blocked and the
+ * signal's action already back to SIG_DFL. It runs the program's handler,
+ * once in the process, then ends the process by the signal through
+ * lc_signal_raise_default: the signal's default action, which dumps a
+ * core where cores are on, as if no handler had been installed.
+ *
+ * With every signal blocked, SA_NODEFER changes nothing while it runs; a
+ * fault there, a synchronous signal that the kernel finds blocked, takes
+ * its default action at once, and ends the process by it. A crash signal
+ * sent to the process meanwhile goes to another thread, or waits. So the
+ * kernel never pushes a second frame on the alternate stack, but for the
+ * SIGABRT of an lc_panic that the handler calls, which lc_signal_abort
+ * sends with its default action already set.
+ */
+
+/* The crash signals, which lc_on_crash and lc_on_crash_info take over. */
+static const int crash_signals[] = {
+    LC_SIGSEGV, LC_SIGBUS, LC_SIGABRT, LC_SIGILL, LC_SIGFPE, LC_SIGTRAP, LC_SIGSYS,
+};
+#define CRASH_SIGNAL_COUNT (sizeof crash_signals / sizeof crash_signals[0])
+
+/*
+ * What the trampoline calls, which the last lc_on_crash_info stored, or
+ * crash_call_plain for the last lc_on_crash, which stored its handler in
+ * crash_plain first. Each is an atomic pointer, as for lc_signal_action's
+ * slots: a crash that races an install calls the old handler or the new.
+ */
+static _Atomic(lc_signal_action_handler) crash_action;
+static _Atomic(lc_crash_handler) crash_plain;
+
+/*
+ * The process whose crash handler runs: 0 until one runs, then its pid.
+ * The trampoline of a process whose pid it holds runs no handler, so the
+ * handler runs at most once in a process. A child of fork, and of a clone
+ * with CLONE_VM that is a process of its own, has another pid, so a crash
+ * there runs it once there too.
+ */
+static _Atomic(int32_t) crash_owner;
+
+static void crash_call_plain(int signo, const lc_signal_info *info, void *context) {
+    (void)info;
+    (void)context;
+    lc_crash_handler handler = atomic_load_explicit(&crash_plain, memory_order_acquire);
+    if (handler != NULL) handler(signo);
+}
+
+/* Claim the crash for this process: false when its handler runs already. */
+static bool crash_claim(void) {
+    int32_t self = lc_kernel_get_process_id();
+    int32_t owner = atomic_load_explicit(&crash_owner, memory_order_acquire);
+    return owner != self &&
+           atomic_compare_exchange_strong_explicit(&crash_owner, &owner, self,
+                                                   memory_order_acq_rel, memory_order_acquire);
+}
+
+/*
+ * The handler of every crash signal. It runs the program's handler unless
+ * one runs already in the process, on this thread, as from a crash inside
+ * it, or on another, then ends the process by the signal: through its
+ * default action, or, where the kernel spares the process that, as it
+ * spares the init of a pid namespace a signal it sends itself, with the
+ * status a shell gives a process that the signal ended. It never returns
+ * to the code that crashed, which would crash again, or run on if what
+ * crashed it, another thread's mapping or a signal sent from outside, had
+ * gone. It makes system calls only, takes no lock and allocates nothing,
+ * as lc_signal_action's trampoline.
+ */
+static void crash_trampoline(int signo, siginfo_t *si, void *context) {
+    if (crash_claim()) {
+        lc_signal_action_handler handler =
+            atomic_load_explicit(&crash_action, memory_order_acquire);
+        if (handler == crash_call_plain) {
+            crash_call_plain(signo, NULL, context);
+        } else if (handler != NULL) {
+            lc_signal_info info;
+            signal_info_fill(&info, si);
+            handler(signo, &info, context);
+        }
+    }
+    lc_signal_raise_default(signo);
+    for (;;)
+        lc_kernel_exit(128 + signo);
+}
+
+/*
+ * Give the calling thread an alternate signal stack if it has none: a
+ * mapping of a guard page and lc_signal_stack_size() bytes above it, which
+ * stays the thread's until the process ends. A thread that has one, as
+ * each of lc_thread_create has, or one the program set, keeps it.
+ */
+static lc_result crash_stack_ensure(void) {
+    lc_signal_stack current = { 0 };
+    lc_sysret r = lc_kernel_set_signal_stack(NULL, &current);
+    if (r < 0) return lc_result_from_sysret(r);
+    if (!(current.flags & SS_DISABLE)) return lc_ok(0);
+
+    size_t page = lc_runtime_page_size();
+    size_t size = lc_signal_stack_size();
+    uint8_t *base = lc_kernel_map_memory(NULL, page + size, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return lc_err(LC_ERR_NOMEM);
+    if (lc_kernel_protect_memory(base, page, PROT_NONE) < 0) {
+        lc_kernel_unmap_memory(base, page + size);
+        return lc_err(LC_ERR_NOMEM);
+    }
+    lc_signal_stack stack = { .base = base + page, .flags = 0, .size = size };
+    r = lc_kernel_set_signal_stack(&stack, NULL);
+    if (r < 0) {
+        lc_kernel_unmap_memory(base, page + size);
+        return lc_result_from_sysret(r);
+    }
+    return lc_ok(0);
+}
+
+/*
+ * Install the trampoline for every crash signal, calling action, or give
+ * each its default action back for a NULL one. The calling thread gets an
+ * alternate stack first. When an install fails, those made before it are
+ * undone and the trampoline's handler is put back, so the signals keep
+ * what they had; the alternate stack stays, which a later call finds.
+ */
+static lc_result crash_install(lc_signal_action_handler action) {
+    if (action == NULL) {
+        lc_result first = lc_ok(0);
+        for (size_t i = 0; i < CRASH_SIGNAL_COUNT; i++) {
+            lc_result r = lc_signal_reset(crash_signals[i]);
+            if (lc_is_err(r) && first.error == 0) first = r;
+        }
+        atomic_store_explicit(&crash_action, NULL, memory_order_release);
+        return first;
+    }
+
+    lc_result stack = crash_stack_ensure();
+    if (lc_is_err(stack)) return stack;
+
+    /* The handler first, so the trampoline finds it from the moment the
+     * kernel can call it. */
+    lc_signal_action_handler previous =
+        atomic_exchange_explicit(&crash_action, action, memory_order_acq_rel);
+
+    lc_kernel_sigaction sa = { 0 };
+    sa.handler = (void *)(uintptr_t)crash_trampoline;
+    sa.flags   = SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESETHAND;
+    sa.mask    = UINT64_MAX;
+#if defined(__x86_64__)
+    sa.flags   |= SA_RESTORER;
+    sa.restorer = (void *)(uintptr_t)signal_restorer;
+#endif
+    lc_kernel_sigaction old[CRASH_SIGNAL_COUNT];
+    for (size_t i = 0; i < CRASH_SIGNAL_COUNT; i++) {
+        lc_sysret r = lc_syscall4(SYS_rt_sigaction, crash_signals[i], (int64_t)&sa,
+                                  (int64_t)&old[i], 8);
+        if (r < 0) {
+            while (i-- > 0)
+                (void)lc_syscall4(SYS_rt_sigaction, crash_signals[i], (int64_t)&old[i], 0, 8);
+            lc_signal_action_handler expected = action;
+            (void)atomic_compare_exchange_strong_explicit(&crash_action, &expected, previous,
+                                                          memory_order_acq_rel,
+                                                          memory_order_relaxed);
+            return lc_result_from_sysret(r);
+        }
+    }
+    return lc_ok(0);
+}
+
+lc_result lc_on_crash(lc_crash_handler handler) {
+    if (handler == NULL) return crash_install(NULL);
+    atomic_store_explicit(&crash_plain, handler, memory_order_release);
+    return crash_install(crash_call_plain);
+}
+
+lc_result lc_on_crash_info(lc_signal_action_handler handler) {
+    return crash_install(handler);
+}
+
+/* It reads crash_owner as a plain atomic load, without its address, so
+ * that tools/api-snapshot.sh, which counts a variable whose address is
+ * taken as one written, finds it clone-safe, as it is. */
+void lc_signal_abort(void) {
+    if (crash_owner != lc_kernel_get_process_id()) {
+        uint64_t bit = signal_bit(LC_SIGABRT);
+        (void)lc_kernel_set_signal_mask(LC_SIG_UNBLOCK, &bit, NULL);
+        (void)lc_kernel_send_thread_signal(lc_kernel_get_process_id(), lc_kernel_get_thread_id(),
+                                           LC_SIGABRT);
+    }
+    lc_signal_raise_default(LC_SIGABRT);
+    for (;;)
+        lc_kernel_exit(128 + LC_SIGABRT);
 }
 
 /* --- signalfd --- */

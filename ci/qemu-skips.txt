@@ -24,11 +24,12 @@ test_lightio    13
 test_syscall    4
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
-# function under one, so its seventeen tests that do skip, one for each
-# header it covers: string.h, path.h and parse.h, whose functions make no
-# system call, are among them. The eighteenth, that every covered function
-# has a case, needs no filter and runs.
-test_index      17
+# function under one, so its eighteen tests that do skip, one for each
+# header it covers: string.h, path.h, parse.h and assert.h, whose functions
+# make no system call or only end the process, are among them. The
+# nineteenth, that every covered function has a case, needs no filter and
+# runs.
+test_index      18
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'

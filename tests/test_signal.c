@@ -1057,6 +1057,496 @@ static void test_without_lifecycle_fork_clone_and_exec_keep_the_mask(void) {
     TEST_ASSERT_EQ(image & 0x7fffffff, mask & 0x7fffffff);
 }
 
+/* ===== The crash trampoline: lc_on_crash and lc_on_crash_info =====
+ *
+ * Each crash runs in a child that a test forks, under a watchdog of 5 s,
+ * so that a handler that runs without end fails the test instead of
+ * hanging it, and records what its handler saw in a page the test shares
+ * with it. A child is made not dumpable, so that no case waits for a core
+ * where cores are dumped, and its wait status carries no core bit, but in
+ * the tests that compare a death with one without a handler, core bit and
+ * all.
+ */
+
+#include <lightc/assert.h>
+#include <lightc/thread.h>
+#include <stdatomic.h>
+
+#define PR_SET_DUMPABLE  4        /* <linux/prctl.h> */
+#define SI_TKILL         (-6)     /* <asm-generic/siginfo.h>: tkill's and tgkill's */
+#define SEGV_ACCERR      2        /* a mapping that forbids the access */
+#define BUS_ADRERR       2        /* no such physical address: past a file's end */
+
+#if defined(__x86_64__)
+#define TRAP_SIGNAL LC_SIGILL     /* __builtin_trap's ud2 */
+#elif defined(__aarch64__)
+#define TRAP_SIGNAL LC_SIGTRAP    /* __builtin_trap's brk */
+#endif
+
+/* The crash signals, as lc_on_crash lists them. */
+static const int crash_signals[] = {
+    LC_SIGSEGV, LC_SIGBUS, LC_SIGABRT, LC_SIGILL, LC_SIGFPE, LC_SIGTRAP, LC_SIGSYS,
+};
+#define CRASH_SIGNALS (sizeof crash_signals / sizeof crash_signals[0])
+
+/* What a crash handler saw, in a MAP_SHARED page. */
+typedef struct {
+    _Atomic(int32_t) runs;
+    int32_t  signo;
+    int32_t  code;
+    uint32_t pid;
+    uint64_t addr;
+    uint32_t self;                /* the pid of the process the handler ran in */
+    int32_t  on_alternate_stack;
+    int32_t  had_context;
+    _Atomic(int32_t) go;          /* for a thread that waits for the handler */
+    _Atomic(int32_t) aborts;      /* runs of a SIGABRT handler of the program's */
+} crash_report;
+
+static crash_report *seen;
+
+static void map_crash_report(void) {
+    void *page = lc_kernel_map_memory(NULL, 4096, PROT_READ | PROT_WRITE,
+                                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    seen = page == MAP_FAILED ? NULL : page;
+}
+
+static void note_crash(int signo, const lc_signal_info *info, void *context) {
+    atomic_fetch_add(&seen->runs, 1);
+    seen->signo = signo;
+    seen->code = info->code;
+    seen->pid = info->pid;
+    seen->addr = info->addr;
+    seen->self = (uint32_t)lc_kernel_get_process_id();
+    lc_signal_stack stack = { 0 };
+    (void)lc_kernel_set_signal_stack(NULL, &stack);
+    seen->on_alternate_stack = (stack.flags & SS_ONSTACK) != 0;
+    seen->had_context = context != NULL;
+}
+
+/* The wait status of a child that installs `handler` with
+ * lc_on_crash_info, unless it is NULL, and runs crash(). It exits with 90
+ * when the install fails, and 91 when crash() returns. */
+static int32_t crash_in_child(void (*crash)(void), lc_signal_action_handler handler,
+                              bool dumpable) {
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        if (!dumpable) (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+        alarm_in(5000);
+        if (handler != NULL && lc_is_err(lc_on_crash_info(handler))) lc_kernel_exit(90);
+        crash();
+        lc_kernel_exit(91);
+    }
+    if (pid < 0) return -1;
+    return reap_status(pid);
+}
+
+/* Print a wait status that is not the one expected. */
+static void print_status(const char *what, int32_t status) {
+    _test_print_text("  ");
+    _test_print_text(what);
+    _test_print_text(": wait status ");
+    lc_print_signed(TEST_FD, status);
+    lc_print_newline(TEST_FD);
+}
+
+static void store_to_null(void) {
+#if defined(__x86_64__)
+    __asm__ volatile("movl $1, (%0)" :: "r"((uintptr_t)0) : "memory");
+#elif defined(__aarch64__)
+    __asm__ volatile("str wzr, [%0]" :: "r"((uintptr_t)0) : "memory");
+#endif
+}
+
+/* lc_on_crash installs one handler of lightc's for the seven signals, with
+ * SA_SIGINFO, SA_ONSTACK, SA_NODEFER, SA_RESETHAND and every signal in its
+ * mask, but SIGKILL and SIGSTOP, which the kernel leaves out. The calling
+ * thread, main here, gets an alternate stack of lc_signal_stack_size()
+ * bytes, which a second call keeps. A NULL handler gives the signals their
+ * default action back. */
+static void test_on_crash_installs_the_trampoline(void) {
+    lc_signal_stack before = { 0 };
+    TEST_REQUIRE_EQ(lc_kernel_set_signal_stack(NULL, &before), 0);
+    TEST_ASSERT_EQ(before.flags, SS_DISABLE);
+
+    TEST_REQUIRE_OK(lc_on_crash(dummy_handler));
+    lc_signal_stack stack = { 0 };
+    TEST_REQUIRE_EQ(lc_kernel_set_signal_stack(NULL, &stack), 0);
+    TEST_ASSERT_EQ(stack.flags, 0);
+    TEST_ASSERT_EQ(stack.size, lc_signal_stack_size());
+    TEST_ASSERT(stack.size >= 40 * 1024);
+
+    uint64_t flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESETHAND;
+    uint64_t mask = UINT64_MAX & ~(bit_of(SIGKILL) | bit_of(SIGSTOP));
+    void *trampoline = NULL;
+    for (size_t i = 0; i < CRASH_SIGNALS; i++) {
+        lc_kernel_sigaction now = { 0 };
+        TEST_ASSERT_EQ(lc_syscall4(SYS_rt_sigaction, crash_signals[i], 0, (int64_t)&now, 8), 0);
+        TEST_ASSERT(now.handler != SIG_DFL && now.handler != SIG_IGN);
+        if (i == 0) trampoline = now.handler;
+        TEST_ASSERT(now.handler == trampoline);
+        TEST_ASSERT_EQ(now.flags & flags, flags);
+        /* The kernel leaves SIGKILL and SIGSTOP out; qemu-user may not. */
+        TEST_ASSERT_EQ(now.mask | ~mask, UINT64_MAX);
+    }
+
+    TEST_REQUIRE_OK(lc_on_crash_info(note_crash));
+    lc_signal_stack again = { 0 };
+    TEST_REQUIRE_EQ(lc_kernel_set_signal_stack(NULL, &again), 0);
+    TEST_ASSERT_EQ(again.base, stack.base);
+
+    TEST_ASSERT_OK(lc_on_crash(NULL));
+    for (size_t i = 0; i < CRASH_SIGNALS; i++) {
+        lc_kernel_sigaction now = { 0 };
+        TEST_ASSERT_EQ(lc_syscall4(SYS_rt_sigaction, crash_signals[i], 0, (int64_t)&now, 8), 0);
+        TEST_ASSERT(now.handler == SIG_DFL);
+    }
+}
+
+static int raise_this;
+
+static void raise_signal(void) {
+    (void)lc_kernel_send_thread_signal(lc_kernel_get_process_id(), lc_kernel_get_thread_id(),
+                                       raise_this);
+}
+
+/* Each of the seven, sent with tgkill, runs the handler once, on the
+ * alternate stack, with the sender's pid and tgkill's code, and the
+ * process then dies by it. */
+static void test_each_crash_signal_runs_the_handler_once(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    for (size_t i = 0; i < CRASH_SIGNALS; i++) {
+        *seen = (crash_report){ 0 };
+        raise_this = crash_signals[i];
+        int32_t status = crash_in_child(raise_signal, note_crash, false);
+        if (status != crash_signals[i]) print_status("a crash signal", status);
+        TEST_ASSERT_EQ(status, crash_signals[i]);
+        TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+        TEST_ASSERT_EQ(seen->signo, crash_signals[i]);
+        TEST_ASSERT_EQ(seen->code, SI_TKILL);
+        TEST_ASSERT_EQ(seen->pid, seen->self);
+        TEST_ASSERT_EQ(seen->on_alternate_stack, 1);
+        TEST_ASSERT_EQ(seen->had_context, 1);
+    }
+}
+
+/* A store to a page that forbids it: the handler gets SEGV_ACCERR and the
+ * address. */
+static uint8_t *no_access;
+
+static void store_to_no_access(void) {
+    no_access[8] = 1;
+}
+
+static void test_on_crash_info_gets_the_fault_address(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    no_access = lc_kernel_map_memory(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(no_access != MAP_FAILED);
+    int32_t status = crash_in_child(store_to_no_access, note_crash, false);
+    TEST_ASSERT_EQ(status, LC_SIGSEGV);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+    TEST_ASSERT_EQ(seen->code, SEGV_ACCERR);
+    TEST_ASSERT_EQ(seen->addr, (uint64_t)(uintptr_t)(no_access + 8));
+}
+
+/* A read past the end of a file that a page maps: SIGBUS. */
+static volatile uint8_t *past_the_end;
+
+static void read_past_the_end(void) {
+    (void)past_the_end[0];
+}
+
+static void test_sigbus_runs_the_handler(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    lc_sysret fd = lc_kernel_memfd_create("lightc-sigbus", MFD_CLOEXEC);
+    TEST_REQUIRE(fd >= 0);
+    void *map = lc_kernel_map_memory(NULL, 4096, PROT_READ, MAP_SHARED, (int32_t)fd, 0);
+    TEST_REQUIRE(map != MAP_FAILED);
+    past_the_end = map;
+    int32_t status = crash_in_child(read_past_the_end, note_crash, false);
+    TEST_ASSERT_EQ(status, LC_SIGBUS);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+    TEST_ASSERT_EQ(seen->code, BUS_ADRERR);
+    TEST_ASSERT_EQ(seen->addr, (uint64_t)(uintptr_t)map);
+}
+
+/* A crash inside the handler: a fault ends the process at once by its own
+ * signal, which the kernel finds blocked and so gives its default action,
+ * and lc_panic by SIGABRT. Neither runs the handler again. */
+static void trap_in_handler(int signo, const lc_signal_info *info, void *context) {
+    note_crash(signo, info, context);
+    __builtin_trap();
+}
+
+static void panic_in_handler(int signo, const lc_signal_info *info, void *context) {
+    note_crash(signo, info, context);
+    (void)lc_kernel_duplicate_fd((int32_t)lc_kernel_open_file("/dev/null", O_WRONLY, 0), 2, 0);
+    lc_panic("the crash handler panics");
+}
+
+static void test_a_crash_inside_the_handler_ends_the_process_by_it(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    int32_t status = crash_in_child(store_to_null, trap_in_handler, false);
+    TEST_ASSERT_EQ(status, TRAP_SIGNAL);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+    TEST_ASSERT_EQ(seen->signo, LC_SIGSEGV);
+
+    *seen = (crash_report){ 0 };
+    status = crash_in_child(store_to_null, panic_in_handler, false);
+    TEST_ASSERT_EQ(status, LC_SIGABRT);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+    TEST_ASSERT_EQ(seen->signo, LC_SIGSEGV);
+}
+
+/* A crash on another thread while the handler runs ends the process at
+ * once by that thread's signal, without running the handler there: the
+ * handler lets the thread trap, then waits up to 5 s for the end. */
+static int32_t trap_when_told(void *arg) {
+    (void)arg;
+    while (atomic_load(&seen->go) == 0) lc_time_sleep_milliseconds(1);
+    __builtin_trap();
+}
+
+static void let_the_thread_crash(int signo, const lc_signal_info *info, void *context) {
+    note_crash(signo, info, context);
+    atomic_store(&seen->go, 1);
+    for (int i = 0; i < 5000; i++) {
+        lc_timespec ms = { 0, 1000000 };
+        (void)lc_kernel_sleep(&ms);
+    }
+}
+
+static void crash_beside_a_thread(void) {
+    lc_thread thread;
+    if (lc_is_err(lc_thread_create_with_stack(&thread, trap_when_told, NULL, 64 * 1024)))
+        lc_kernel_exit(92);
+    store_to_null();
+}
+
+static void test_a_crash_on_another_thread_while_the_handler_runs(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    int32_t status = crash_in_child(crash_beside_a_thread, let_the_thread_crash, false);
+    TEST_ASSERT_EQ(status, TRAP_SIGNAL);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+    TEST_ASSERT_EQ(seen->signo, LC_SIGSEGV);
+}
+
+/* The handler may end the process itself. */
+static void exit_in_handler(int signo, const lc_signal_info *info, void *context) {
+    note_crash(signo, info, context);
+    lc_kernel_exit(7);
+}
+
+static void test_the_handler_may_end_the_process_itself(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    int32_t status = crash_in_child(store_to_null, exit_in_handler, false);
+    TEST_ASSERT_EQ(status, 7 << 8);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+}
+
+/* With a handler, the process ends as it does without one, core bit and
+ * all: both children are dumpable, so where cores are dumped both dump
+ * one, and where they are not, neither does. */
+static void test_a_crash_ends_as_without_a_handler(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    int32_t without = crash_in_child(store_to_null, NULL, true);
+    int32_t with = crash_in_child(store_to_null, note_crash, true);
+    _test_print_text((without & 0x80) ? "  cores are dumped here\n" : "  no core is dumped here\n");
+    TEST_ASSERT_EQ(without & 0x7f, LC_SIGSEGV);
+    TEST_ASSERT_EQ(with, without);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+}
+
+/* ===== lc_assert and lc_panic ===== */
+
+/* A condition that holds is evaluated once and does nothing; one with a
+ * comma, as a compound literal's, is taken whole. */
+static void test_assert_that_holds_evaluates_its_condition_once(void) {
+    int evaluated = 0;
+    lc_assert(++evaluated == 1);
+    TEST_ASSERT_EQ(evaluated, 1);
+    lc_assert((struct { int a, b; }){ 1, 2 }.b == 2);
+    (void)(lc_assert(evaluated == 1), evaluated);
+}
+
+/* Run what() in a child whose fd 2 is a pipe, with the handler of
+ * lc_on_crash_info given unless NULL: its wait status, and what it wrote
+ * to fd 2, up to size - 1 bytes, in text. */
+static int32_t stderr_of_child(void (*what)(void), lc_signal_action_handler handler,
+                               char *text, size_t size) {
+    int32_t fds[2];
+    if (lc_kernel_create_pipe(fds, O_CLOEXEC) != 0) return -1;
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+        alarm_in(5000);
+        (void)lc_kernel_duplicate_fd(fds[1], 2, 0);
+        if (handler != NULL && lc_is_err(lc_on_crash_info(handler))) lc_kernel_exit(90);
+        what();
+        lc_kernel_exit(91);
+    }
+    (void)lc_kernel_close_file(fds[1]);
+    lc_sysret got = pid > 0 ? lc_kernel_read_all(fds[0], text, size - 1) : -1;
+    text[got > 0 ? got : 0] = '\0';
+    (void)lc_kernel_close_file(fds[0]);
+    return pid > 0 ? reap_status(pid) : -1;
+}
+
+static volatile int answer = 42;
+
+/* The expected line of a failed lc_assert or lc_panic: FILE:LINE: TEXT. */
+static size_t expected_line(char *out, size_t size, int line, const char *text) {
+    const char *file = __FILE__;
+    char digits[12];
+    size_t count = 0;
+    for (int v = line; count == 0 || v != 0; v /= 10) digits[count++] = (char)('0' + v % 10);
+    size_t at = 0;
+    for (size_t i = 0; file[i] != '\0' && at < size; i++) out[at++] = file[i];
+    if (at < size) out[at++] = ':';
+    while (count > 0 && at < size) out[at++] = digits[--count];
+    if (at < size) out[at++] = ':';
+    if (at < size) out[at++] = ' ';
+    for (size_t i = 0; text[i] != '\0' && at < size; i++) out[at++] = text[i];
+    if (at < size) out[at++] = '\n';
+    return at;
+}
+
+/* The length of the first line of text, its newline too: qemu-user adds
+ * a line of its own to fd 2 when the guest dies by a signal. */
+static size_t first_line(const char *text) {
+    size_t length = 0;
+    while (text[length] != '\0' && text[length] != '\n') length++;
+    return text[length] == '\n' ? length + 1 : length;
+}
+
+static void check_line(const char *got, int line, const char *text) {
+    char expected[256];
+    size_t length = expected_line(expected, sizeof expected, line, text);
+    TEST_ASSERT_STR_EQ(got, first_line(got), expected, length);
+}
+
+enum { ASSERT_LINE = __LINE__ }; static void fail_an_assert(void) { lc_assert(answer == 41); }
+
+/* A failed lc_assert prints "FILE:LINE: assertion failed: CONDITION" and
+ * dies by SIGABRT, through the crash handler, which runs once and gets
+ * tgkill's code from its own process. */
+static void test_failed_assert_prints_where_and_dies_by_sigabrt(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    char text[256];
+    int32_t status = stderr_of_child(fail_an_assert, note_crash, text, sizeof text);
+    TEST_ASSERT_EQ(status, LC_SIGABRT);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+    TEST_ASSERT_EQ(seen->signo, LC_SIGABRT);
+    TEST_ASSERT_EQ(seen->code, SI_TKILL);
+    check_line(text, ASSERT_LINE, "assertion failed: answer == 41");
+}
+
+enum { PANIC_LINE = __LINE__ }; static void panic_now(void) { lc_panic("cannot go on"); }
+
+/* lc_panic prints "FILE:LINE: MESSAGE" and dies by SIGABRT; without a
+ * crash handler too. */
+static void test_panic_prints_where_and_dies_by_sigabrt(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    char text[256];
+    int32_t status = stderr_of_child(panic_now, note_crash, text, sizeof text);
+    TEST_ASSERT_EQ(status, LC_SIGABRT);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+    check_line(text, PANIC_LINE, "cannot go on");
+
+    status = stderr_of_child(panic_now, NULL, text, sizeof text);
+    TEST_ASSERT_EQ(status, LC_SIGABRT);
+    check_line(text, PANIC_LINE, "cannot go on");
+}
+
+/* A NULL file and message print as "?" and "panic", and a line longer
+ * than 512 bytes comes out whole, in pieces. Each check reads the first
+ * line of what the child wrote: qemu-user adds a line of its own when the
+ * guest dies by a signal. */
+static char long_message[1500];
+
+static void panic_with_nulls(void) {
+    lc_panic_at(NULL, 0, NULL);
+}
+
+static void panic_at_length(void) {
+    lc_panic_at("f.c", 12, long_message);
+}
+
+static void test_panic_prints_null_and_long_texts(void) {
+    char text[2048];
+    int32_t status = stderr_of_child(panic_with_nulls, NULL, text, sizeof text);
+    TEST_ASSERT_EQ(status, LC_SIGABRT);
+    TEST_ASSERT_STR_EQ(text, first_line(text), "?:0: panic\n", 11);
+
+    for (size_t i = 0; i < sizeof long_message - 1; i++) long_message[i] = (char)('a' + i % 26);
+    status = stderr_of_child(panic_at_length, NULL, text, sizeof text);
+    TEST_ASSERT_EQ(status, LC_SIGABRT);
+    TEST_ASSERT_EQ(first_line(text), (size_t)(8 + sizeof long_message - 1 + 1));
+    TEST_ASSERT_EQ(lc_bytes_compare(text, "f.c:12: ", 8), 0);
+    TEST_ASSERT_EQ(lc_bytes_compare(text + 8, long_message, sizeof long_message - 1), 0);
+}
+
+/* lc_panic ends the process by SIGABRT whatever the program did with it:
+ * a handler of its own that returns runs once, an ignored or blocked one
+ * gets its default action back. */
+static void count_abort(int signo) {
+    (void)signo;
+    atomic_fetch_add(&seen->aborts, 1);
+}
+
+static int abort_setup;
+
+static void panic_after_setup(void) {
+    uint64_t abort_bit = bit_of(LC_SIGABRT);
+    if (abort_setup == 0) (void)lc_signal_handle(LC_SIGABRT, count_abort);
+    if (abort_setup == 1) (void)lc_signal_ignore(LC_SIGABRT);
+    if (abort_setup == 2) (void)lc_kernel_set_signal_mask(LC_SIG_BLOCK, &abort_bit, NULL);
+    lc_panic("whatever SIGABRT's handling");
+}
+
+static void test_panic_dies_by_sigabrt_whatever_its_handling(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    for (abort_setup = 0; abort_setup < 3; abort_setup++) {
+        atomic_store(&seen->aborts, 0);
+        char text[256];
+        int32_t status = stderr_of_child(panic_after_setup, NULL, text, sizeof text);
+        if (status != LC_SIGABRT) print_status("a panic", status);
+        TEST_ASSERT_EQ(status, LC_SIGABRT);
+        TEST_ASSERT_EQ(atomic_load(&seen->aborts), abort_setup == 0 ? 1 : 0);
+    }
+}
+
+/* With a crash handler, a failed lc_assert ends the process as SIGABRT's
+ * default action does, core bit and all. */
+static void abort_by_default(void) {
+    lc_signal_raise_default(LC_SIGABRT);
+}
+
+static void fail_an_assert_quietly(void) {
+    (void)lc_kernel_duplicate_fd((int32_t)lc_kernel_open_file("/dev/null", O_WRONLY, 0), 2, 0);
+    fail_an_assert();
+}
+
+static void test_failed_assert_ends_as_sigabrt_does(void) {
+    map_crash_report();
+    TEST_REQUIRE(seen != NULL);
+    int32_t without = crash_in_child(abort_by_default, NULL, true);
+    int32_t with = crash_in_child(fail_an_assert_quietly, note_crash, true);
+    TEST_ASSERT_EQ(without & 0x7f, LC_SIGABRT);
+    TEST_ASSERT_EQ(with, without);
+    TEST_ASSERT_EQ(atomic_load(&seen->runs), 1);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     if (argc > 2 && lc_string_equal(argv[1], lc_string_length(argv[1]),
@@ -1092,6 +1582,21 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_signal_default_ends_process);
     TEST_RUN(test_signal_raise_default);
     TEST_RUN(test_without_lifecycle_fork_clone_and_exec_keep_the_mask);
+
+    TEST_RUN(test_on_crash_installs_the_trampoline);
+    TEST_RUN(test_each_crash_signal_runs_the_handler_once);
+    TEST_RUN(test_on_crash_info_gets_the_fault_address);
+    TEST_RUN(test_sigbus_runs_the_handler);
+    TEST_RUN(test_a_crash_inside_the_handler_ends_the_process_by_it);
+    TEST_RUN(test_a_crash_on_another_thread_while_the_handler_runs);
+    TEST_RUN(test_the_handler_may_end_the_process_itself);
+    TEST_RUN(test_a_crash_ends_as_without_a_handler);
+    TEST_RUN(test_assert_that_holds_evaluates_its_condition_once);
+    TEST_RUN(test_failed_assert_prints_where_and_dies_by_sigabrt);
+    TEST_RUN(test_panic_prints_where_and_dies_by_sigabrt);
+    TEST_RUN(test_panic_prints_null_and_long_texts);
+    TEST_RUN(test_panic_dies_by_sigabrt_whatever_its_handling);
+    TEST_RUN(test_failed_assert_ends_as_sigabrt_does);
 
     return test_main();
 }
