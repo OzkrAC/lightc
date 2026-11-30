@@ -35,6 +35,7 @@
 #define SYS_signalfd4         74   /* 4 args */
 #define SYS_readlinkat        78   /* 4 args */
 #define SYS_fstat             80   /* 2 args */
+#define SYS_fsync             82   /* 1 arg */
 #define SYS_timerfd_create    85   /* 2 args */
 #define SYS_timerfd_settime   86   /* 4 args */
 #define SYS_exit              93   /* 1 arg */
@@ -83,6 +84,7 @@
 #define SYS_wait4             260  /* 4 args */
 #define SYS_prlimit64         261  /* 4 args */
 #define SYS_setns             268  /* 2 args */
+#define SYS_renameat2         276  /* 5 args */
 #define SYS_seccomp           277  /* 3 args */
 #define SYS_statx             291  /* 5 args */
 #define SYS_io_uring_setup    425  /* 2 args */

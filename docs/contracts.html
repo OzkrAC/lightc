@@ -104,6 +104,7 @@ A `write(2)` to a pipe, or to a socket, whose reading end has closed still raise
 | Every fd a lightc module opens or accepts is close-on-exec, so a program that a thread execs inherits none of them. | below |
 | Sockets: `lc_socket_open`, `lc_socket_accept_flags`, the IPv4 and IPv6 helpers, and the connections lightio accepts. `LC_SOCK_INHERIT`, in a socket's type or accept flags, opts one out, for a program to hand to one it execs. | `regress/NET-no-cloexec`, `test_socket`: `test_socket_inherit` |
 | Files: the fds `lc_file_read_all` and `lc_file_write_all` hold during the call. | `test_io`: `test_file_functions_close_on_exec` |
+| Safe writes: the fds `lc_file_write_all_flags` holds during the call, the file's, and an atomic write's directory and temporary file. | `test_io`: `test_file_write_flags_close_on_exec` |
 | Directories: the fd of `lc_directory_open`. | `test_io`: `test_directory_fd_close_on_exec` |
 | Plugins: the fd `lc_library_open` holds while it reads the file. | `regress/LIB-cloexec` |
 | Rings: the fd of `lc_async_ring_create`, as the kernel makes every io_uring fd. | `test_async`: `test_async_ring_fd_close_on_exec` |
@@ -119,6 +120,18 @@ The `lc_kernel_*` wrappers pass the flags the caller gives, as the system call d
 | Each `lc_writer` put and flush returns what it did. `LC_ERR_AGAIN`, from a non-blocking fd that would block, leaves the bytes not written in the buffer: flush again once the fd is writable. Any other error, such as `ENOSPC` or `EPIPE`, is sticky: it stays in the writer's `error`, and every later put, flush and destroy returns it. On a blocking fd, checking the last flush or the destroy is enough. `<lightc/io.h>` gives the whole contract. | `regress/IO-writer-drops-data` |
 
 A writer's buffer is the program's memory: a fork copies it, so flush a writer before forking, or both processes write its bytes.
+
+## Writing files {#files}
+
+| Default | Enforced by |
+|---|---|
+| `lc_file_write_all_flags` with `LC_FILE_WRITE_ATOMIC` replaces a file in one step: a process that opens it finds the old file or the new one, whole, and never part of either. A step that fails before the rename removes the temporary file, so the file and its directory are as they were; the directory's fsync, after the rename, fails with the new file in place. | `test_io`: `test_file_write_atomic_reader`, `test_file_write_atomic_fails_midway`, and in the faultinject build `test_file_write_atomic_fault_steps` |
+| An atomic write fsyncs the new file, then its directory, so both are on the disk when it returns, unless `LC_FILE_WRITE_NO_SYNC` asks for neither. `lc_file_sync_parent` fsyncs the directory that holds a path, for a name made or removed another way. | `test_io`, in the faultinject build: `test_file_write_no_sync_makes_no_fsync` |
+| `LC_FILE_WRITE_NOFOLLOW` gives `LC_ERR_LOOP` for a symlink at the end of the path, and writes nothing. Without it a plain write follows the symlink, and an atomic one replaces it, never writing through it. | `test_io`: `test_file_write_flags_nofollow` |
+| `LC_FILE_WRITE_EXISTING` opens without `O_CREAT`: a missing path, such as the file of a cgroup controller that is not enabled, gives `LC_ERR_NOENT` and makes no plain file in its place. | `test_io`: `test_file_write_flags_existing` |
+| A file the call makes has the caller's mode less the umask, as `open(2)` gives it, so 0600 is 0600 under any umask that leaves the owner's bits. | `test_io`: `test_file_write_flags_mode` |
+
+`<lightc/io.h>` gives the steps of an atomic write, its temporary file's name, and the error of each step.
 
 ## Logging {#logging}
 

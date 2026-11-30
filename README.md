@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (544 tests in 35 suites)
+ninja test           # build and run the test suites (556 tests in 35 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja bench          # run benchmarks
@@ -77,7 +77,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `heap.h` | General-purpose heap allocator with bucket allocator, large block cache, per-thread pages, optional statistics |
 | `format.h` | Type-safe format builder (no format strings, no varargs) |
 | `print.h` | Direct-to-fd printing (char, string, integer, hex) |
-| `io.h` | Buffered reader/writer, file utilities, file status from statx (`lc_file_stat` and its kin), directory listing |
+| `io.h` | Buffered reader/writer, file utilities, safe file writes (`lc_file_write_all_flags`: a mode of the caller's, no symlink followed, only a file that is there, or an atomic replace, fsynced with its directory; and `lc_file_sync_parent`), file status from statx (`lc_file_stat` and its kin), directory listing |
 | `thread.h` | Threads via `clone` syscall, spinlocks |
 | `coroutine.h` | Stackful coroutines with cooperative scheduling (~5ns context switch) |
 | `async.h` | Async I/O via `io_uring` |

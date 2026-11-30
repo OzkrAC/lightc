@@ -151,6 +151,131 @@ bool lc_reader_is_end(const lc_reader *reader);
 [[nodiscard]] lc_result lc_file_get_size(const char *path);
 
 /* ========================================================================
+ * Safe File Writes
+ *
+ * lc_file_write_all_flags writes a whole file as lc_file_write_all does,
+ * with a mode the caller gives and these flags, which are lightc's own and
+ * never reach the kernel:
+ *
+ *   LC_FILE_WRITE_NOFOLLOW  a symlink at the end of path gives LC_ERR_LOOP,
+ *                           and nothing is written. Without it a plain
+ *                           write follows the symlink and writes the file it
+ *                           points to, and an atomic one replaces the
+ *                           symlink itself, as a rename does: it never
+ *                           writes through one. Symlinks on the way to the
+ *                           last component are followed either way.
+ *   LC_FILE_WRITE_EXISTING  the file must be there already: it is opened
+ *                           without O_CREAT, so a missing path, such as the
+ *                           file of a cgroup controller that is not enabled,
+ *                           gives LC_ERR_NOENT and makes no plain file in its
+ *                           place. It is for the files of /proc, /sys and
+ *                           cgroups, whose write sets a value of the
+ *                           kernel's. mode is not used, but is checked.
+ *   LC_FILE_WRITE_ATOMIC    replace the file in one step, so a process that
+ *                           opens path finds the old file or the new one,
+ *                           whole, never part of either, and never finds
+ *                           path missing.
+ *   LC_FILE_WRITE_NO_SYNC   with LC_FILE_WRITE_ATOMIC, make neither fsync:
+ *                           readers still find the old file or the new, but
+ *                           after a power cut path can hold either, or an
+ *                           empty file. For what no reboot outlives, such as
+ *                           the records of what runs. A plain write makes
+ *                           no fsync with it or without it.
+ *
+ * mode is the permission bits of a file the call makes, from 0 to 07777,
+ * and the umask takes bits out of it, as open(2) does: 0600 makes a file of
+ * 0600 under any umask that leaves the owner's bits, as 022 and 077 do. A
+ * plain write to a file that is there keeps that file's mode, as open(2)
+ * does; an atomic one makes a new file, whose mode is mode less the umask,
+ * whose owner is the caller, and which has no link but path: a hard link
+ * to the old file keeps the old content.
+ *
+ * An atomic write works in the directory that holds path, which must let
+ * the caller read it, write it and search it. It opens that directory and:
+ *   1. with LC_FILE_WRITE_NOFOLLOW, looks at path's last component without
+ *      following it, and stops with LC_ERR_LOOP at a symlink, or
+ *      LC_ERR_ISDIR at a directory. A symlink made there after that look
+ *      is replaced, as without the flag: nothing is written through it.
+ *   2. makes the temporary file ".NAME.tmp.TID.N" there with O_CREAT and
+ *      O_EXCL, where NAME is the last component, cut to its first 200
+ *      bytes, TID the calling thread's id in decimal, and N a number from 0,
+ *      the next while the name is taken. No two live threads of a pid
+ *      namespace have one id, and O_EXCL never opens a file that is there,
+ *      so two writers at once, threads or processes, never share one: a
+ *      name left by a writer that died, or taken by one in another pid
+ *      namespace, makes the next N be tried, up to 63: 64 names.
+ *   3. writes the data to it, fsyncs it and closes it;
+ *   4. renames it over path with renameat2; and
+ *   5. fsyncs the directory, so that the new content and its name are both
+ *      on the disk when the call returns.
+ * When step 1, 2, 3 or 4 fails, the call removes the temporary file, so
+ * path and the directory are as they were. Step 5 comes after the rename:
+ * its error means the new file is in place and readers see it, but it may
+ * not outlast a power cut. A temporary file stays only when the process
+ * dies between its creation and its rename, or when its removal fails
+ * too; a program that owns the directory can remove the ".NAME.tmp." names
+ * it finds there when it starts.
+ *
+ * Either write uses no memory of lightc's, only the caller's stack, some
+ * 4.5 KiB of it for an atomic one, so a signal handler, and the child of a
+ * raw clone, can call it.
+ *
+ * value = size on success. The errors:
+ *   LC_ERR_INVAL  a flag lightc does not know, LC_FILE_WRITE_EXISTING with
+ *                 LC_FILE_WRITE_ATOMIC, or a mode outside 07777, before any
+ *                 system call. The pair is refused as no file can be both:
+ *                 a new file cannot take the place of one of the kernel's,
+ *                 and for any other a check that path is there could not
+ *                 be one step with the rename.
+ *   a plain write's: the errno of the open, such as LC_ERR_NOENT,
+ *                 LC_ERR_LOOP, LC_ERR_ISDIR or LC_ERR_ACCES, or of the
+ *                 write, such as LC_ERR_NOSPC, LC_ERR_FBIG or LC_ERR_IO; a
+ *                 write that takes no byte gives LC_ERR_IO. A write that
+ *                 fails partway leaves the file with part of the data, as
+ *                 lc_file_write_all does.
+ *   an atomic write's: LC_ERR_NOENT for an empty path; LC_ERR_ISDIR for a
+ *                 path that ends in a slash, or in "." or "..", which name
+ *                 a directory; LC_ERR_NAMETOOLONG for a directory part of
+ *                 4096 bytes or more; and then the errno of the step that
+ *                 failed: the directory's open (LC_ERR_NOENT, LC_ERR_NOTDIR,
+ *                 LC_ERR_ACCES), step 1's, step 2's (LC_ERR_ACCES,
+ *                 LC_ERR_NOSPC, LC_ERR_ROFS, or LC_ERR_EXIST when all 64
+ *                 names are taken), step 3's write, fsync or close (as a
+ *                 plain write's, or LC_ERR_IO), step 4's rename (LC_ERR_ISDIR
+ *                 where path is a directory, LC_ERR_BUSY where it is a mount
+ *                 point) or step 5's fsync (LC_ERR_IO).
+ * ======================================================================== */
+
+#define LC_FILE_WRITE_NOFOLLOW  0x1
+#define LC_FILE_WRITE_EXISTING  0x2
+#define LC_FILE_WRITE_ATOMIC    0x4
+#define LC_FILE_WRITE_NO_SYNC   0x8
+
+/* Write a buffer to a file, as lc_file_write_all does, with a mode and the
+ * LC_FILE_WRITE_* flags: refusing a symlink, only to a file that is there,
+ * or replacing the file in one step. lc_file_write_all(path, data, size)
+ * is lc_file_write_all_flags(path, data, size, 0644, 0). The section above
+ * says the rest. value = size on success. */
+[[nodiscard]] lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size,
+                                                int32_t mode, int32_t flags);
+
+/*
+ * Fsync the directory that holds path, so that a change of its entries,
+ * such as a file made, renamed or removed there, outlasts a power cut.
+ * The directory is path's as POSIX dirname gives it, slashes at the end
+ * dropped first: "a/b/c" syncs "a/b", a path with no slash, such as "c",
+ * syncs ".", the current directory, one that ends in a slash, such as
+ * "a/b/", syncs the directory that holds what it names, "a", and "/"
+ * syncs "/", which holds itself. path itself need not exist.
+ * value = 0. The errors: LC_ERR_NOENT for an empty path or a missing
+ * directory, LC_ERR_NOTDIR where it is no directory, LC_ERR_ACCES where
+ * the caller cannot read it, LC_ERR_NAMETOOLONG for a directory part of
+ * 4096 bytes or more, and fsync's: LC_ERR_IO, or LC_ERR_INVAL on a
+ * filesystem with no fsync, as /proc.
+ */
+[[nodiscard]] lc_result lc_file_sync_parent(const char *path);
+
+/* ========================================================================
  * Directory Listing
  * ======================================================================== */
 

@@ -87,9 +87,20 @@ lc_file_read_all	write	x86_64 aarch64
 lc_file_stat	statx	x86_64 aarch64
 lc_file_stat_at	statx	x86_64 aarch64
 lc_file_stat_fd	statx	x86_64 aarch64
+lc_file_sync_parent	close	x86_64 aarch64
+lc_file_sync_parent	fsync	x86_64 aarch64
+lc_file_sync_parent	openat	x86_64 aarch64
 lc_file_write_all	close	x86_64 aarch64
 lc_file_write_all	openat	x86_64 aarch64
 lc_file_write_all	write	x86_64 aarch64
+lc_file_write_all_flags	close	x86_64 aarch64
+lc_file_write_all_flags	fsync	x86_64 aarch64
+lc_file_write_all_flags	gettid	x86_64 aarch64
+lc_file_write_all_flags	openat	x86_64 aarch64
+lc_file_write_all_flags	renameat2	x86_64 aarch64
+lc_file_write_all_flags	statx	x86_64 aarch64
+lc_file_write_all_flags	unlinkat	x86_64 aarch64
+lc_file_write_all_flags	write	x86_64 aarch64
 lc_free_pages	munmap	x86_64 aarch64
 lc_hashmap_destroy	arch_prctl	x86_64
 lc_hashmap_destroy	exit_group	x86_64 aarch64
@@ -195,6 +206,7 @@ lc_kernel_read_bytes	read	x86_64 aarch64
 lc_kernel_read_directory	getdents64	x86_64 aarch64
 lc_kernel_read_retry	read	x86_64 aarch64
 lc_kernel_readlinkat	readlinkat	x86_64 aarch64
+lc_kernel_renameat2	renameat2	x86_64 aarch64
 lc_kernel_reset_signal	rt_sigaction	x86_64 aarch64
 lc_kernel_seccomp	seccomp	x86_64 aarch64
 lc_kernel_seek_position	lseek	x86_64 aarch64
@@ -213,6 +225,7 @@ lc_kernel_setresuid	setresuid	x86_64 aarch64
 lc_kernel_setuid	setuid	x86_64 aarch64
 lc_kernel_sleep	nanosleep	x86_64 aarch64
 lc_kernel_symlinkat	symlinkat	x86_64 aarch64
+lc_kernel_sync_file	fsync	x86_64 aarch64
 lc_kernel_umount	umount2	x86_64 aarch64
 lc_kernel_unlinkat	unlinkat	x86_64 aarch64
 lc_kernel_unmap_memory	munmap	x86_64 aarch64

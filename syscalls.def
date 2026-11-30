@@ -135,6 +135,12 @@ syscall fchmodat           268     53       3
 syscall fchmodat2          452     452      4
 syscall faccessat2         439     439      4
 
+# durable and atomic file writes (lc_file_write_all_flags and
+# lc_file_sync_parent, <lightc/io.h>). aarch64 has renameat (38) too, but
+# renameat2 is the one that every arch has, and with flags 0 it is renameat.
+syscall fsync              74      82       1
+syscall renameat2          316     276      5
+
 # namespaces and containers
 syscall unshare            272     97       1
 syscall setns              308     268      2

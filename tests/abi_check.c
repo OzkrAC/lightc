@@ -94,6 +94,9 @@
     X(MS_NOEXEC) X(MS_REMOUNT) X(MS_BIND) X(MS_REC) X(MS_PRIVATE)           \
     X(MS_SLAVE) X(CLONE_NEWNS) X(CLONE_NEWUTS) X(CLONE_NEWIPC)              \
     X(CLONE_NEWUSER) X(CLONE_NEWPID) X(CLONE_NEWNET)                        \
+    /* <lightc/syscall.h>: O_EXCL, and renameat2's flags, which             \
+     * <linux/fs.h> gives */                                                \
+    X(O_EXCL) X(RENAME_NOREPLACE) X(RENAME_EXCHANGE) X(RENAME_WHITEOUT)     \
     /* <lightc/syscall.h>: the flags of eventfd2, timerfd_create,           \
      * timerfd_settime and sigaltstack */                                   \
     X(EFD_SEMAPHORE) X(EFD_CLOEXEC) X(EFD_NONBLOCK) X(TFD_CLOEXEC)          \
@@ -282,6 +285,10 @@
     /* <lightc/signal.h>, <lightc/time.h> and <lightc/event.h>: the same    \
      * flag, for the fds of signalfd4, timerfd_create and eventfd2 */       \
     X(LC_SIGNAL_FD_INHERIT) X(LC_TIMER_FD_INHERIT) X(LC_EVENT_FD_INHERIT)   \
+    /* <lightc/io.h>: lc_file_write_all_flags's flags, which lightc turns   \
+     * into open flags and steps of its own */                              \
+    X(LC_FILE_WRITE_NOFOLLOW) X(LC_FILE_WRITE_EXISTING)                     \
+    X(LC_FILE_WRITE_ATOMIC) X(LC_FILE_WRITE_NO_SYNC)                        \
     /* <lightc/version.h> */                                                \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
@@ -405,6 +412,10 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef CLONE_NEWUSER
 #undef CLONE_NEWPID
 #undef CLONE_NEWNET
+#undef O_EXCL
+#undef RENAME_NOREPLACE
+#undef RENAME_EXCHANGE
+#undef RENAME_WHITEOUT
 #undef IORING_OFF_SQ_RING
 #undef IORING_OFF_CQ_RING
 #undef IORING_OFF_SQES
@@ -578,11 +589,12 @@ UAPI_FUNCTIONS(CHECK_FUNCTION)
     X(tgkill) X(sigaltstack) X(mount) X(umount2) X(pivot_root) X(chdir)     \
     X(fstat) X(statx) X(mknodat) X(mkdirat) X(symlinkat) X(unlinkat)        \
     X(readlinkat) X(fchownat) X(fchmodat) X(fchmodat2) X(faccessat2)        \
-    X(unshare) X(setns) X(sethostname) X(prctl) X(seccomp) X(getuid)        \
-    X(setuid) X(setgid) X(setgroups) X(setresuid) X(setresgid)              \
-    X(io_uring_setup) X(io_uring_enter) X(io_uring_register) X(open_tree)   \
-    X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open)  \
-    X(clone3) X(close_range) X(openat2) X(mount_setattr) X(sched_yield)
+    X(fsync) X(renameat2) X(unshare) X(setns) X(sethostname) X(prctl)       \
+    X(seccomp) X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid)      \
+    X(setresgid) X(io_uring_setup) X(io_uring_enter) X(io_uring_register)   \
+    X(open_tree) X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick)   \
+    X(pidfd_open) X(clone3) X(close_range) X(openat2) X(mount_setattr)      \
+    X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)

@@ -65,6 +65,11 @@ lc_sysret lc_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3
 #define O_DIRECT    0200000
 #endif
 
+/* With O_CREAT, fail with -EEXIST where path exists, as a symlink too,
+ * which it never follows, dangling or not: the file is one the open made.
+ * The same on both arches. */
+#define O_EXCL      0200
+
 /* mmap prot */
 #define PROT_NONE   0x0
 #define PROT_READ   0x1
@@ -326,6 +331,19 @@ static inline lc_sysret lc_kernel_seek_position(int32_t fd, int64_t offset, int3
 /* Issue the ioctl `request` on `fd`. */
 static inline lc_sysret lc_kernel_device_control(int32_t fd, uint64_t request, void *arg) {
     return lc_syscall3(SYS_ioctl, fd, (int64_t)request, (int64_t)arg);
+}
+
+/*
+ * Flush what the file fd is open on holds to its storage, data and
+ * metadata, as fsync does, and wait until the device has it. For a
+ * directory, fd may be open read-only, and what it holds are its entries:
+ * the names that a create, rename, link or unlink made or took away there,
+ * which an fsync of the file alone does not flush. An error, such as -EIO,
+ * means that some of it may be lost; a filesystem with no fsync, as /proc,
+ * gives -EINVAL.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_sync_file(int32_t fd) {
+    return lc_syscall1(SYS_fsync, fd);
 }
 
 /* --- Directories --- */
@@ -776,6 +794,35 @@ static inline lc_sysret lc_kernel_fchmodat(int32_t dirfd, const char *path, int3
 /* Check whether `path`, relative to `dirfd`, allows `mode`. */
 static inline lc_sysret lc_kernel_faccessat2(int32_t dirfd, const char *path, int32_t mode, int32_t flags) {
     return lc_syscall4(SYS_faccessat2, dirfd, (int64_t)path, mode, flags);
+}
+
+/* renameat2 flags: fail with -EEXIST where new_path exists; swap the two
+ * paths, which must both exist; leave a whiteout, overlayfs's mark of a
+ * removed file, at old_path, which needs CAP_MKNOD */
+#define RENAME_NOREPLACE  1
+#define RENAME_EXCHANGE   2
+#define RENAME_WHITEOUT   4
+
+/*
+ * Rename old_path, relative to old_dirfd, to new_path, relative to
+ * new_dirfd, as renameat2 does.
+ *
+ * With flags 0 it is renameat: a file at new_path is replaced in one step,
+ * so a process that opens new_path finds the old file or the new one, and
+ * never neither. A symlink at new_path is replaced itself, never followed.
+ * A directory replaces only an empty directory, with -ENOTEMPTY for one
+ * that is not and -ENOTDIR for anything else, and anything else replaces
+ * only what is no directory, with -EISDIR for one. Both paths must be on
+ * one mount, or it gives -EXDEV. The rename is durable only once
+ * lc_kernel_sync_file has flushed the directory that holds new_path, and
+ * the one that held old_path where they differ. The RENAME_* flags above
+ * change what it does; one that the filesystem does not take gives
+ * -EINVAL.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_renameat2(int32_t old_dirfd, const char *old_path,
+                                                         int32_t new_dirfd, const char *new_path,
+                                                         uint32_t flags) {
+    return lc_syscall5(SYS_renameat2, old_dirfd, (int64_t)old_path, new_dirfd, (int64_t)new_path, flags);
 }
 
 /* --- Namespaces / Containers --- */

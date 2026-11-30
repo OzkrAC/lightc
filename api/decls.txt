@@ -74,8 +74,10 @@ lightc/io.h: [[nodiscard]] lc_result lc_file_read_all(const char *path, uint8_t 
 lightc/io.h: [[nodiscard]] lc_result lc_file_stat(const char *path, lc_file_info *info);
 lightc/io.h: [[nodiscard]] lc_result lc_file_stat_at(int32_t dirfd, const char *path, int32_t flags, lc_file_info *info);
 lightc/io.h: [[nodiscard]] lc_result lc_file_stat_fd(int32_t fd, lc_file_info *info);
+lightc/io.h: [[nodiscard]] lc_result lc_file_sync_parent(const char *path);
 lightc/io.h: typedef struct { ... } lc_file_time;
 lightc/io.h: [[nodiscard]] lc_result lc_file_write_all(const char *path, const void *data, size_t size);
+lightc/io.h: [[nodiscard]] lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size, int32_t mode, int32_t flags);
 lightc/io.h: typedef struct { ... } lc_reader;
 lightc/io.h: lc_reader lc_reader_create(int32_t fd, size_t buffer_size);
 lightc/io.h: void lc_reader_destroy(lc_reader *reader);
@@ -472,6 +474,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_read_bytes(int32_t fd, void 
 lightc/syscall.h: static inline lc_sysret lc_kernel_read_directory(int32_t fd, void *buf, size_t count);
 lightc/syscall.h: static inline lc_sysret lc_kernel_read_retry(int32_t fd, void *buf, size_t count);
 lightc/syscall.h: static inline lc_sysret lc_kernel_readlinkat(int32_t dirfd, const char *path, char *buf, size_t bufsiz);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_renameat2(int32_t old_dirfd, const char *old_path, int32_t new_dirfd, const char *new_path, uint32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_reset_signal(int32_t signum);
 lightc/syscall.h: static inline lc_sysret lc_kernel_seccomp(uint32_t op, uint32_t flags, void *args);
 lightc/syscall.h: static inline lc_sysret lc_kernel_seek_position(int32_t fd, int64_t offset, int32_t whence);
@@ -491,6 +494,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_setuid(uint32_t uid);
 lightc/syscall.h: typedef struct { ... } lc_kernel_sigaction;
 lightc/syscall.h: static inline lc_sysret lc_kernel_sleep(const lc_timespec *duration);
 lightc/syscall.h: static inline lc_sysret lc_kernel_symlinkat(const char *target, int32_t dirfd, const char *linkpath);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_sync_file(int32_t fd);
 lightc/syscall.h: static inline lc_sysret lc_kernel_umount(const char *target, int32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_unlinkat(int32_t dirfd, const char *path, int32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_unmap_memory(void *addr, size_t len);

@@ -44,6 +44,7 @@
 #define SYS_wait4             61   /* 4 args */
 #define SYS_kill              62   /* 2 args */
 #define SYS_fcntl             72   /* 3 args */
+#define SYS_fsync             74   /* 1 arg */
 #define SYS_chdir             80   /* 1 arg */
 #define SYS_getuid            102  /* 0 args */
 #define SYS_setuid            105  /* 1 arg */
@@ -84,6 +85,7 @@
 #define SYS_pipe2             293  /* 2 args */
 #define SYS_prlimit64         302  /* 4 args */
 #define SYS_setns             308  /* 2 args */
+#define SYS_renameat2         316  /* 5 args */
 #define SYS_seccomp           317  /* 3 args */
 #define SYS_statx             332  /* 5 args */
 #define SYS_io_uring_setup    425  /* 2 args */

@@ -505,6 +505,8 @@ static void case_lc_kernel_send_thread_signal(void) {
 }
 static void case_lc_kernel_set_signal_stack(void) { lc_signal_stack old; enter(); (void)lc_kernel_set_signal_stack(NULL, &old); }
 static void case_lc_kernel_create_event_fd(void) { enter(); (void)lc_kernel_create_event_fd(0, EFD_CLOEXEC); }
+static void case_lc_kernel_sync_file(void) { enter(); (void)lc_kernel_sync_file(-1); }
+static void case_lc_kernel_renameat2(void) { enter(); (void)lc_kernel_renameat2(-1, "x", -1, "y", 0); }
 
 /* lightc/io.h */
 
@@ -552,6 +554,31 @@ static void case_lc_file_stat_at(void) {
     (void)lc_file_stat_at(AT_FDCWD, "/dev/null", AT_SYMLINK_NOFOLLOW, &i);
 }
 static void case_lc_file_stat_fd(void) { int32_t fd = devnull(); lc_file_info i; enter(); (void)lc_file_stat_fd(fd, &i); }
+/*
+ * Three writes, which together make every call the function can make. In
+ * a directory the case makes in the suite's own, before enter(), an atomic
+ * write of a new file goes through every step, and one of the directory
+ * itself, in the suite's directory, fails at the rename, as a file cannot
+ * replace a directory, and removes its temporary file. A plain write to
+ * /dev/null opens no new file. The case removes what it made after, with
+ * unlinkat, which the function makes too.
+ */
+static void case_lc_file_write_all_flags(void) {
+    static char dir[4096 + 64], file[4096 + 64];
+    size_t n = lc_string_length(root) - 3;   /* the suite's directory: root without its "../" */
+    lc_bytes_copy(dir, root, n);
+    lc_bytes_copy(dir + n, "test_index_write.dir", sizeof "test_index_write.dir");
+    lc_bytes_copy(file, dir, n + sizeof "test_index_write.dir" - 1);
+    lc_bytes_copy(file + n + sizeof "test_index_write.dir" - 1, "/file", sizeof "/file");
+    (void)lc_kernel_mkdirat(AT_FDCWD, dir, 0700);
+    enter();
+    (void)lc_file_write_all_flags(file, "x", 1, 0600, LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NOFOLLOW);
+    (void)lc_file_write_all_flags(dir, "x", 1, 0600, LC_FILE_WRITE_ATOMIC);
+    (void)lc_file_write_all_flags("/dev/null", "x", 1, 0, LC_FILE_WRITE_EXISTING | LC_FILE_WRITE_NOFOLLOW);
+    (void)lc_kernel_unlinkat(AT_FDCWD, file, 0);
+    (void)lc_kernel_unlinkat(AT_FDCWD, dir, AT_REMOVEDIR);
+}
+static void case_lc_file_sync_parent(void) { enter(); (void)lc_file_sync_parent("/dev/null"); }
 static void case_lc_directory_open(void) { lc_directory d; enter(); (void)lc_directory_open(&d, "/"); }
 static void case_lc_directory_next(void) {
     lc_directory d;
@@ -788,6 +815,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_setresuid), CASE(lc_kernel_setresgid),
     CASE(lc_kernel_create_timer_fd), CASE(lc_kernel_set_timer_fd), CASE(lc_kernel_send_thread_signal),
     CASE(lc_kernel_set_signal_stack), CASE(lc_kernel_create_event_fd),
+    CASE(lc_kernel_sync_file), CASE(lc_kernel_renameat2),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -796,6 +824,7 @@ static const index_case cases[] = {
     CASE(lc_reader_read_bytes), CASE(lc_reader_read_line), CASE(lc_file_read_all), CASE(lc_file_write_all),
     CASE(lc_file_get_size), CASE(lc_directory_open), CASE(lc_directory_next), CASE(lc_directory_close),
     CASE(lc_file_stat), CASE(lc_file_stat_at), CASE(lc_file_stat_fd),
+    CASE(lc_file_write_all_flags), CASE(lc_file_sync_parent),
 
     CASE(lc_host_to_network_16), CASE(lc_host_to_network_32), CASE(lc_network_to_host_16),
     CASE(lc_network_to_host_32), CASE(lc_socket_address_create), CASE(lc_socket_address_any),

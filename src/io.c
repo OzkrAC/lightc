@@ -368,8 +368,12 @@ lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_siz
     return lc_ok((int64_t)len);
 }
 
-lc_result lc_file_write_all(const char *path, const void *data, size_t size) {
-    lc_sysret fd_ret = lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+/* Open path with open_flags and mode, and write the whole of data to it:
+ * lc_file_write_all, and lc_file_write_all_flags without
+ * LC_FILE_WRITE_ATOMIC. */
+static lc_result file_write_open(const char *path, int32_t open_flags, int32_t mode,
+                                 const void *data, size_t size) {
+    lc_sysret fd_ret = lc_kernel_open_file(path, open_flags, mode);
     if (fd_ret < 0) return lc_err((int32_t)(-fd_ret));
     int32_t fd = (int32_t)fd_ret;
 
@@ -381,6 +385,195 @@ lc_result lc_file_write_all(const char *path, const void *data, size_t size) {
     if (w < 0) return lc_err((int32_t)(-w));  /* real error, not an interrupted write */
     if ((size_t)w != size) return lc_err(LC_ERR_IO);
     return lc_ok((int64_t)size);
+}
+
+lc_result lc_file_write_all(const char *path, const void *data, size_t size) {
+    return file_write_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, data, size);
+}
+
+/* The room for the directory part of a path, with its NUL: PATH_MAX, the
+ * longest path the kernel takes, NUL counted. */
+#define FILE_DIR_MAX 4096
+
+/* An atomic write's temporary file is ".NAME.tmp.TID.N": NAME is at most
+ * FILE_TEMP_KEEP bytes of the last component, so that the name stays under
+ * NAME_MAX, 255, with a TID of up to 10 digits and an N of up to 2. */
+#define FILE_TEMP_KEEP   200
+#define FILE_TEMP_SIZE   256
+#define FILE_TEMP_TRIES  64
+
+#define FILE_WRITE_FLAGS (LC_FILE_WRITE_NOFOLLOW | LC_FILE_WRITE_EXISTING | \
+                          LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NO_SYNC)
+
+/*
+ * The directory that holds the last component of path[0, end), as POSIX
+ * dirname gives it, into dir, with a NUL: "." when it has no slash, and "/"
+ * when the slashes before that component are its only ones. path[end - 1]
+ * is no slash. Sets *base to where the last component starts. Returns 0,
+ * or LC_ERR_NAMETOOLONG when the directory does not fit in FILE_DIR_MAX.
+ */
+static int32_t parent_of(const char *path, size_t end, char *dir, size_t *base) {
+    size_t start = end;
+    while (start > 0 && path[start - 1] != '/') start--;
+    *base = start;
+    if (start == 0) {
+        dir[0] = '.';
+        dir[1] = '\0';
+        return 0;
+    }
+    /* Drop the slashes before the last component, all but the first when
+     * nothing else comes before it: "a//b" is in "a", and "//b" in "/". */
+    size_t length = start;
+    while (length > 1 && path[length - 1] == '/') length--;
+    if (length >= FILE_DIR_MAX) return LC_ERR_NAMETOOLONG;
+    lc_bytes_copy(dir, path, length);
+    dir[length] = '\0';
+    return 0;
+}
+
+/* fsync fd, again after an EINTR, which only some network filesystems give. */
+static lc_sysret sync_fd(int32_t fd) {
+    lc_sysret ret;
+    do {
+        ret = lc_kernel_sync_file(fd);
+    } while (ret == -LC_ERR_INTR);
+    return ret;
+}
+
+/* The name of temporary file n for the component name, of name_length
+ * bytes, of thread tid, into tmp, of FILE_TEMP_SIZE bytes. */
+static void temp_name(char *tmp, const char *name, size_t name_length, int32_t tid, uint32_t n) {
+    size_t at = 0, keep = name_length < FILE_TEMP_KEEP ? name_length : FILE_TEMP_KEEP;
+    tmp[at++] = '.';
+    lc_bytes_copy(tmp + at, name, keep);
+    at += keep;
+    lc_bytes_copy(tmp + at, ".tmp.", 5);
+    at += 5;
+    char digits[20];
+    char *p = format_decimal(digits + sizeof digits, (uint32_t)tid);
+    size_t count = (size_t)(digits + sizeof digits - p);
+    lc_bytes_copy(tmp + at, p, count);
+    at += count;
+    tmp[at++] = '.';
+    p = format_decimal(digits + sizeof digits, n);
+    count = (size_t)(digits + sizeof digits - p);
+    lc_bytes_copy(tmp + at, p, count);
+    at += count;
+    tmp[at] = '\0';
+}
+
+/*
+ * Steps 1 to 5 of an atomic write, as <lightc/io.h> gives them, of the
+ * file name, the last component of the path, in the directory dirfd is
+ * open on. name ends with its NUL, name_length bytes on.
+ */
+static lc_result write_atomic_in(int32_t dirfd, const char *name, size_t name_length,
+                                 const void *data, size_t size, int32_t mode, int32_t flags) {
+    /* 1. Only the type: a symlink, or a directory that the rename would
+     * refuse only after the whole write. No file there is no error. */
+    if (flags & LC_FILE_WRITE_NOFOLLOW) {
+        struct statx stx;
+        lc_sysret ret = lc_syscall5(SYS_statx, dirfd, (int64_t)name, AT_SYMLINK_NOFOLLOW,
+                                    LC_STATX_TYPE, (int64_t)&stx);
+        if (ret < 0 && ret != -LC_ERR_NOENT) return lc_err((int32_t)(-ret));
+        if (ret == 0 && (stx.stx_mask & LC_STATX_TYPE)) {
+            if ((stx.stx_mode >> 12) == LC_DT_LNK) return lc_err(LC_ERR_LOOP);
+            if ((stx.stx_mode >> 12) == LC_DT_DIR) return lc_err(LC_ERR_ISDIR);
+        }
+    }
+
+    /* 2. O_EXCL makes a new file or fails, and follows no symlink. */
+    char tmp[FILE_TEMP_SIZE];
+    int32_t tid = lc_kernel_get_thread_id();
+    lc_sysret fd_ret = -LC_ERR_EXIST;
+    for (uint32_t n = 0; n < FILE_TEMP_TRIES && fd_ret == -LC_ERR_EXIST; n++) {
+        temp_name(tmp, name, name_length, tid, n);
+        fd_ret = lc_kernel_open_file_at(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    }
+    if (fd_ret < 0) return lc_err((int32_t)(-fd_ret));
+    int32_t fd = (int32_t)fd_ret;
+
+    /* 3. A close can report a write that failed, as NFS's does, so its
+     * error is one too. Linux has closed the fd even then, and EINTR says
+     * no more than that. */
+    bool sync = !(flags & LC_FILE_WRITE_NO_SYNC);
+    lc_sysret ret = lc_kernel_write_all(fd, data, size);
+    if (ret >= 0 && (size_t)ret != size) ret = -LC_ERR_IO;
+    if (ret >= 0 && sync) ret = sync_fd(fd);
+    lc_sysret closed = lc_kernel_close_file(fd);
+    if (ret >= 0 && closed < 0 && closed != -LC_ERR_INTR) ret = closed;
+
+    /* 4. */
+    if (ret >= 0) ret = lc_kernel_renameat2(dirfd, tmp, dirfd, name, 0);
+    if (ret < 0) {
+        (void)lc_kernel_unlinkat(dirfd, tmp, 0);
+        return lc_err((int32_t)(-ret));
+    }
+
+    /* 5. The rename is done: an error now leaves the new file in place. */
+    if (sync) {
+        ret = sync_fd(dirfd);
+        if (ret < 0) return lc_err((int32_t)(-ret));
+    }
+    return lc_ok((int64_t)size);
+}
+
+/* An atomic write: the checks of path, then the directory's open, then
+ * write_atomic_in. */
+static lc_result write_atomic(const char *path, const void *data, size_t size,
+                              int32_t mode, int32_t flags) {
+    size_t end = lc_string_length(path);
+    if (end == 0) return lc_err(LC_ERR_NOENT);
+    if (path[end - 1] == '/') return lc_err(LC_ERR_ISDIR);
+    char dir[FILE_DIR_MAX];
+    size_t base;
+    int32_t error = parent_of(path, end, dir, &base);
+    if (error) return lc_err(error);
+    const char *name = path + base;
+    size_t name_length = end - base;
+    if (name[0] == '.' && (name_length == 1 || (name_length == 2 && name[1] == '.')))
+        return lc_err(LC_ERR_ISDIR);
+
+    lc_sysret dirfd = lc_kernel_open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dirfd < 0) return lc_err((int32_t)(-dirfd));
+    lc_result result = write_atomic_in((int32_t)dirfd, name, name_length, data, size, mode, flags);
+    lc_kernel_close_file((int32_t)dirfd);
+    return result;
+}
+
+lc_result lc_file_write_all_flags(const char *path, const void *data, size_t size,
+                                  int32_t mode, int32_t flags) {
+    if ((flags & ~FILE_WRITE_FLAGS) || (mode & ~07777)) return lc_err(LC_ERR_INVAL);
+    if (flags & LC_FILE_WRITE_ATOMIC) {
+        if (flags & LC_FILE_WRITE_EXISTING) return lc_err(LC_ERR_INVAL);
+        return write_atomic(path, data, size, mode, flags);
+    }
+    int32_t open_flags = O_WRONLY | O_TRUNC | O_CLOEXEC;
+    if (!(flags & LC_FILE_WRITE_EXISTING)) open_flags |= O_CREAT;
+    if (flags & LC_FILE_WRITE_NOFOLLOW) open_flags |= O_NOFOLLOW;
+    return file_write_open(path, open_flags, mode, data, size);
+}
+
+lc_result lc_file_sync_parent(const char *path) {
+    size_t end = lc_string_length(path);
+    if (end == 0) return lc_err(LC_ERR_NOENT);
+    while (end > 1 && path[end - 1] == '/') end--;
+    char dir[FILE_DIR_MAX];
+    if (path[end - 1] == '/') {
+        /* Only slashes: the root, which holds itself. */
+        dir[0] = '/';
+        dir[1] = '\0';
+    } else {
+        size_t base;
+        int32_t error = parent_of(path, end, dir, &base);
+        if (error) return lc_err(error);
+    }
+    lc_sysret fd = lc_kernel_open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) return lc_err((int32_t)(-fd));
+    lc_sysret ret = sync_fd((int32_t)fd);
+    lc_kernel_close_file((int32_t)fd);
+    if (ret < 0) return lc_err((int32_t)(-ret));
+    return lc_ok(0);
 }
 
 lc_result lc_file_get_size(const char *path) {
