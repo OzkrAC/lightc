@@ -17,47 +17,50 @@
  * with CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID and CLONE_NEWUTS, and waits
  * for it. The child is pid 1 of its pid namespace, and has every capability
  * in its user namespace. Its parent, the keeper below, writes the
- * namespace's id maps before the body starts: by default uid 0 there is
- * the caller's effective uid and gid 0 its effective gid, one id each,
- * which is all an unprivileged caller may map. The child has its own copy
- * of the caller's mounts, which the kernel locks to their places, and a
- * host name of its own, so what the body mounts or names ends with it and
- * is never seen outside. Its memory is a copy of the caller's, as after a
- * fork: the body reads what the test set up before, and what it writes
- * stays in the child. The body starts in the caller's current directory,
- * on a stack of SANDBOX_STACK_SIZE bytes.
+ * namespace's id maps before the body starts, with lc_userns_set_maps of
+ * <lightc/userns.h>: by default uid 0 there is the caller's effective uid
+ * and gid 0 its effective gid, one id each, which is all an unprivileged
+ * caller may map. The child has its own copy of the caller's mounts,
+ * which the kernel locks to their places, and a host name of its own, so
+ * what the body mounts or names ends with it and is never seen outside.
+ * Its memory is a copy of the caller's, as after a fork: the body reads
+ * what the test set up before, and what it writes stays in the child.
+ * The body starts in the caller's current directory, on a stack of
+ * SANDBOX_STACK_SIZE bytes.
  *
  * The flags (0, or SANDBOX_* or'd):
  *
  *   SANDBOX_DENY_SETGROUPS  writes "deny" to the child's /proc/PID/setgroups
- *       before its gid map. An unprivileged caller can write a gid map only
- *       after that, and then setgroups fails with EPERM in the sandbox, so
- *       the caller's supplementary groups stay: the sandbox shows each as
- *       the overflow gid, but for the one the map gives.
+ *       before its gid map: lc_userns_set_maps's LC_USERNS_DENY_SETGROUPS.
+ *       An unprivileged caller can write a gid map only after that, and
+ *       then setgroups fails with EPERM in the sandbox, so the caller's
+ *       supplementary groups stay: the sandbox shows each as the overflow
+ *       gid, but for the one the map gives.
  *   SANDBOX_NO_GID_MAP  writes no gid map, so no gid is mapped in the
  *       sandbox: its own gids show as the overflow gid, setgroups fails with
  *       EPERM, and making a file on a tmpfs it mounted fails with EOVERFLOW.
  *
  * With neither, the gid map is written as it is, which needs CAP_SETGID
  * over the caller's user namespace: for an unprivileged caller the kernel
- * refuses it with EPERM, and the test fails.
+ * refuses it with EPERM, and the test fails, with no map written, as
+ * lc_userns_set_maps writes the gid map before the uid map.
  *
  * SANDBOX_RUN_WITH(body, arg, options) takes a sandbox_options for the
- * rest: more clone flags, such as CLONE_NEWNET, the id maps, and the time
- * the body may take.
+ * rest: more clone flags, such as CLONE_NEWNET, the id maps, as arrays of
+ * lc_id_range, and the time the body may take.
  *
  * The body checks with the TEST_* macros, as a test does, and its failures
  * and skip count for the test that runs it. A body that ends the process
  * itself, with lc_kernel_exit or by an exec, gives its exit status as the
  * body would: 0 passed, 1 failed, 77 skipped. Any other status, a signal
- * that kills the child, an id map the kernel refuses, and a body still
- * running after options.seconds (SANDBOX_SECONDS by default) fail the test
- * with a line that says which. The test forks a keeper, which runs under a
- * setitimer watchdog as the other suites run their children: the keeper
- * makes the child, writes its maps, starts it and waits for it. When the
- * watchdog fires, the keeper kills the child, which takes every process of
- * the child's pid namespace with it, so a hung body does not hang the
- * suite.
+ * that kills the child, id maps that lc_userns_set_maps or the kernel
+ * refuses, and a body still running after options.seconds
+ * (SANDBOX_SECONDS by default) fail the test with a line that says which.
+ * The test forks a keeper, which runs under a setitimer watchdog as the
+ * other suites run their children: the keeper makes the child, writes its
+ * maps, starts it and waits for it. When the watchdog fires, the keeper
+ * kills the child, which takes every process of the child's pid namespace
+ * with it, so a hung body does not hang the suite.
  *
  * Where a user namespace cannot be made, as under qemu-user, whose clone
  * refuses the namespace flags, or where AppArmor's
@@ -82,6 +85,7 @@
 #include <lightc/result.h>
 #include <lightc/signal.h>
 #include <lightc/syscall.h>
+#include <lightc/userns.h>
 
 /* --- The interface --- */
 
@@ -91,28 +95,20 @@
 /* The seconds a body may run by default. */
 #define SANDBOX_SECONDS         10
 
-/* The most lines an id map of sandbox_options may have. */
-#define SANDBOX_MAP_LINES       8
-
 /* The size of the stack the body runs on. */
 #define SANDBOX_STACK_SIZE      (1 << 20)
 
-/* One line of an id map: count ids from inside, in the sandbox's user
- * namespace, are the ids from outside on, in the caller's. */
+/* The id maps are lc_id_range arrays, of up to LC_USERNS_MAP_MAX_LINES
+ * lines each: count ids from inside, in the sandbox's user namespace, are
+ * the ids from outside on, in the caller's. */
 typedef struct {
-    uint32_t inside;
-    uint32_t outside;
-    uint32_t count;
-} sandbox_id_range;
-
-typedef struct {
-    uint32_t                flags;          /* SANDBOX_* */
-    int64_t                 clone_flags;    /* more CLONE_* flags, or 0 */
-    const sandbox_id_range *uids;           /* NULL: uid 0 is the caller's euid */
-    size_t                  uid_count;
-    const sandbox_id_range *gids;           /* NULL: gid 0 is the caller's egid */
-    size_t                  gid_count;
-    int64_t                 seconds;        /* 0: SANDBOX_SECONDS */
+    uint32_t           flags;          /* SANDBOX_* */
+    int64_t            clone_flags;    /* more CLONE_* flags, or 0 */
+    const lc_id_range *uids;           /* NULL: uid 0 is the caller's euid */
+    size_t             uid_count;
+    const lc_id_range *gids;           /* NULL: gid 0 is the caller's egid */
+    size_t             gid_count;
+    int64_t            seconds;        /* 0: SANDBOX_SECONDS */
 } sandbox_options;
 
 #define SANDBOX_RUN(body, arg, flag_bits) \
@@ -294,49 +290,6 @@ static int _sandbox_child(void *unused) {
     return 0;
 }
 
-/* Puts the lines of a map in `text`. False if they do not fit, or there
- * are too many. */
-static inline bool _sandbox_map_text(char *text, size_t size, size_t *length,
-                                     const sandbox_id_range *ranges, size_t count,
-                                     uint32_t default_outside) {
-    sandbox_id_range one = { 0, default_outside, 1 };
-    if (ranges == NULL) {
-        ranges = &one;
-        count = 1;
-    }
-    if (count > SANDBOX_MAP_LINES) return false;
-    lc_format f = lc_format_start(text, size);
-    for (size_t i = 0; i < count; i++) {
-        lc_format_add_unsigned(&f, ranges[i].inside);
-        lc_format_add_char(&f, ' ');
-        lc_format_add_unsigned(&f, ranges[i].outside);
-        lc_format_add_char(&f, ' ');
-        lc_format_add_unsigned(&f, ranges[i].count);
-        lc_format_add_char(&f, '\n');
-    }
-    lc_format_finish(&f);
-    *length = lc_format_length(&f);
-    return !lc_format_has_overflow(&f);
-}
-
-/* Writes `length` bytes of `text` to /proc/<pid>/<name> in one write, as
- * the kernel takes an id map. 0, or a negative errno. */
-static inline lc_sysret _sandbox_write_proc(int32_t pid, const char *name, const char *text, size_t length) {
-    char path[64];
-    lc_format f = lc_format_start(path, sizeof path);
-    lc_format_add_text(&f, "/proc/");
-    lc_format_add_signed(&f, pid);
-    lc_format_add_char(&f, '/');
-    lc_format_add_text(&f, name);
-    lc_format_finish(&f);
-    lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CLOEXEC, 0);
-    if (fd < 0) return fd;
-    lc_sysret n = lc_kernel_write_bytes((int32_t)fd, text, length);
-    lc_kernel_close_file((int32_t)fd);
-    if (n < 0) return n;
-    return n == (lc_sysret)length ? 0 : -LC_ERR_IO;
-}
-
 /* Ends the report as broken, with the reason f holds, and the errno of ret
  * when it is one. */
 static inline void _sandbox_broken(lc_format *f, lc_sysret ret) {
@@ -352,58 +305,76 @@ static inline void _sandbox_broken(lc_format *f, lc_sysret ret) {
 }
 
 /* Adds the lines of a map to f, in quotes, with "; " between them. */
-static inline void _sandbox_add_map(lc_format *f, const char *text, size_t length) {
+static inline void _sandbox_add_map(lc_format *f, const lc_id_range *ranges, size_t count) {
     lc_format_add_text(f, " \"");
-    for (size_t i = 0; i < length; i++) {
-        if (text[i] != '\n') lc_format_add_char(f, text[i]);
-        else if (i + 1 < length) lc_format_add_text(f, "; ");
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0) lc_format_add_text(f, "; ");
+        lc_format_add_unsigned(f, ranges[i].inside);
+        lc_format_add_char(f, ' ');
+        lc_format_add_unsigned(f, ranges[i].outside);
+        lc_format_add_char(f, ' ');
+        lc_format_add_unsigned(f, ranges[i].count);
     }
     lc_format_add_char(f, '"');
 }
 
-/* Writes the child's maps, or stops at the first that fails and says
- * which. True when they are all written. */
+/* Writes the child's maps with lc_userns_set_maps, or says what it refused
+ * and what it wrote before. True when they are all written. */
 static inline bool _sandbox_write_maps(int32_t pid, const sandbox_options *options,
                                        uint32_t uid, uint32_t gid, lc_format *f) {
-    static char text[SANDBOX_MAP_LINES * 36 + 1];
-    size_t length = 0;
-    if (!_sandbox_map_text(text, sizeof text, &length, options->uids, options->uid_count, uid)) {
-        lc_format_add_text(f, "the uid map has more lines than SANDBOX_MAP_LINES");
-        _sandbox_broken(f, 0);
-        return false;
+    lc_id_range own_uid = { 0, uid, 1 }, own_gid = { 0, gid, 1 };
+    const lc_id_range *uids = options->uids, *gids = options->gids;
+    size_t uid_count = options->uid_count, gid_count = options->gid_count;
+    if (uids == NULL) {
+        uids = &own_uid;
+        uid_count = 1;
     }
-    lc_sysret ret = _sandbox_write_proc(pid, "uid_map", text, length);
-    if (ret < 0) {
-        lc_format_add_text(f, "the kernel refused the uid map");
-        _sandbox_add_map(f, text, length);
-        _sandbox_broken(f, ret);
-        return false;
+    if (gids == NULL) {
+        gids = &own_gid;
+        gid_count = 1;
     }
-    if (options->flags & SANDBOX_DENY_SETGROUPS) {
-        ret = _sandbox_write_proc(pid, "setgroups", "deny", 4);
-        if (ret < 0) {
-            lc_format_add_text(f, "cannot write deny to setgroups");
-            _sandbox_broken(f, ret);
-            return false;
+    if (options->flags & SANDBOX_NO_GID_MAP) {
+        gids = NULL;
+        gid_count = 0;
+    }
+    bool deny = (options->flags & SANDBOX_DENY_SETGROUPS) != 0;
+    lc_result r = lc_userns_set_maps(pid, uids, uid_count, gids, gid_count,
+                                     deny ? LC_USERNS_DENY_SETGROUPS : 0);
+    if (r.error == 0) return true;
+
+    lc_format_add_text(f, "lc_userns_set_maps refused the maps, uid map");
+    _sandbox_add_map(f, uids, uid_count);
+    if (gids != NULL) {
+        lc_format_add_text(f, " and gid map");
+        _sandbox_add_map(f, gids, gid_count);
+    } else {
+        lc_format_add_text(f, " and no gid map");
+    }
+    if (deny) lc_format_add_text(f, ", with setgroups denied");
+    lc_format_add_text(f, ", after writing ");
+    if (r.value == 0) {
+        lc_format_add_text(f, "nothing");
+    } else {
+        const char *sep = "";
+        if (r.value & LC_USERNS_WROTE_SETGROUPS) {
+            lc_format_add_text(f, "setgroups");
+            sep = " and ";
+        }
+        if (r.value & LC_USERNS_WROTE_GID_MAP) {
+            lc_format_add_text(f, sep);
+            lc_format_add_text(f, "the gid map");
+            sep = " and ";
+        }
+        if (r.value & LC_USERNS_WROTE_UID_MAP) {
+            lc_format_add_text(f, sep);
+            lc_format_add_text(f, "the uid map");
         }
     }
-    if (options->flags & SANDBOX_NO_GID_MAP) return true;
-    if (!_sandbox_map_text(text, sizeof text, &length, options->gids, options->gid_count, gid)) {
-        lc_format_add_text(f, "the gid map has more lines than SANDBOX_MAP_LINES");
-        _sandbox_broken(f, 0);
-        return false;
-    }
-    ret = _sandbox_write_proc(pid, "gid_map", text, length);
-    if (ret < 0) {
-        lc_format_add_text(f, "the kernel refused the gid map");
-        _sandbox_add_map(f, text, length);
-        if (ret == -LC_ERR_PERM && !(options->flags & SANDBOX_DENY_SETGROUPS))
-            lc_format_add_text(f, ", which an unprivileged caller may write only after "
-                                  "SANDBOX_DENY_SETGROUPS");
-        _sandbox_broken(f, ret);
-        return false;
-    }
-    return true;
+    if (r.error == LC_ERR_PERM && gids != NULL && !deny && !(r.value & LC_USERNS_WROTE_GID_MAP))
+        lc_format_add_text(f, ", where an unprivileged caller may write a gid map only after "
+                              "SANDBOX_DENY_SETGROUPS");
+    _sandbox_broken(f, -(lc_sysret)r.error);
+    return false;
 }
 
 /* The keeper, a forked child of the test: makes the sandbox's child under

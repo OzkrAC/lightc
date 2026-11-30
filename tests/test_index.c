@@ -44,6 +44,7 @@
 #include <lightc/string.h>
 #include <lightc/syscall.h>
 #include <lightc/time.h>
+#include <lightc/userns.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
@@ -789,6 +790,16 @@ static void case_lc_wait_status_exit_code(void) {
     (void)lc_wait_status_exit_code(&s);
 }
 
+/* lightc/userns.h: the maps of the suite's own process, which the kernel
+ * never lets anyone write, so the call opens both files, writes the gid
+ * map, which fails, and closes them. */
+
+static void case_lc_userns_set_maps(void) {
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    enter();
+    (void)lc_userns_set_maps(0, one, 1, one, 1, 0);
+}
+
 /* lightc/memory.h: the startup data is the child's copy of the suite's,
  * which _start initialized. Each case of an arena function makes its own
  * arena first. lc_runtime_init gets a stack of its own, which it keeps a
@@ -924,6 +935,8 @@ static const index_case cases[] = {
     CASE(lc_event_fd_create), CASE(lc_event_fd_write), CASE(lc_event_fd_read),
     CASE(lc_pidfd_open), CASE(lc_pidfd_send_signal), CASE(lc_process_wait), CASE(lc_process_wait_pid),
     CASE(lc_wait_status_exit_code),
+
+    CASE(lc_userns_set_maps),
     CASE(lc_runtime_page_size), CASE(lc_runtime_init), CASE(lc_runtime_argc), CASE(lc_runtime_argv),
     CASE(lc_runtime_envp), CASE(lc_auxv_get), CASE(lc_env_get), CASE(lc_allocate_pages),
     CASE(lc_free_pages), CASE(lc_arena_create), CASE(lc_arena_destroy), CASE(lc_arena_allocate),
@@ -941,6 +954,7 @@ static const char *const covered[] = {
     "lightc/event.h",
     "lightc/memory.h",
     "lightc/process.h",
+    "lightc/userns.h",
 };
 
 /* --- Running a case --- */
@@ -1109,6 +1123,7 @@ static void test_probe_h(void)    { check_header("lightc/probe.h"); }
 static void test_event_h(void)    { check_header("lightc/event.h"); }
 static void test_memory_h(void)   { check_header("lightc/memory.h"); }
 static void test_process_h(void)  { check_header("lightc/process.h"); }
+static void test_userns_h(void)   { check_header("lightc/userns.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1167,5 +1182,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_event_h);
     TEST_RUN(test_memory_h);
     TEST_RUN(test_process_h);
+    TEST_RUN(test_userns_h);
     return test_main();
 }

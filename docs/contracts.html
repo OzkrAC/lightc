@@ -145,6 +145,18 @@ A writer's buffer is the program's memory: a fork copies it, so flush a writer b
 
 An answer is that of the moment of the call, and another process can change it right after. A program that goes on to use the file does so and checks what that returns, as an open with `O_CREAT | O_EXCL` fails when a file is there, rather than acting on an answer it got before. `<lightc/io.h>`'s File Helpers section gives the rest.
 
+## User namespaces {#userns}
+
+| Default | Enforced by |
+|---|---|
+| `lc_userns_set_maps` checks both maps before any system call, and refuses with `LC_ERR_INVAL`, writing nothing: two ranges of one map that share an id inside or outside, a range of count 0, an empty map, a range whose last id would be 4294967295 or past it, more than 340 lines, and a text of more than 4095 bytes. Each is the kernel's own check, which a test holds lightc to; the last is the kernel's on 4 KiB pages, which lightc keeps on every page size, so a map one machine takes, every machine takes. | `test_userns`: `test_userns_overlapping_ranges`, `test_userns_empty_maps_and_zero_counts`, `test_userns_wrapping_ranges`, `test_userns_line_limit`, `test_userns_text_limit`, `test_userns_refused_maps_write_nothing`, `test_userns_checks_agree_with_the_kernel` |
+| Each map is one `write(2)` of all its lines, to a file of `/proc` opened without `O_CREAT`, and every file of the call is open before the first write, so one that cannot be opened stops the call with nothing written. | `test_userns`: `test_userns_child_sees_uid_0`, `test_userns_maps_itself_with_pid_0`, and in the faultinject build `test_userns_opens_every_file_before_writing` |
+| `deny` goes to setgroups only when `LC_USERNS_DENY_SETGROUPS` asks, and before the gid map. The gid map goes before the uid map, so an unprivileged caller that leaves out the flag, whose gid map the kernel refuses, writes nothing and can call again with it. | `test_userns`: `test_userns_deny_is_a_flag` |
+| The result's `value` has a bit for each file written, after a failure too, so the caller knows what the target keeps: a call with only what is left maps it in full. | `test_userns`: `test_userns_partial_failure_says_what_was_written` |
+| The rootless fixture of `tests/sandbox.h` maps its children with `lc_userns_set_maps`, and runs a static lightc program as pid 1 of a tmpfs root it pivots into. | `test_userns`: `test_userns_fixture_runs_init_in_tmpfs_root`, `test_sandbox` |
+
+`<lightc/userns.h>` gives who may map which ids, and the error of each step.
+
 ## Logging {#logging}
 
 | Default | Enforced by |

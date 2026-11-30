@@ -146,6 +146,10 @@ lc_heap_stats.large_allocations offset 64 size 8: uint64_t
 lc_heap_stats.large_cache_hits offset 72 size 8: uint64_t
 lc_heap_stats.large_cache_count offset 80 size 8: uint64_t
 lc_heap_stats.heap_pages_reclaimed offset 88 size 8: uint64_t
+lc_id_range size 12 align 4
+lc_id_range.inside offset 0 size 4: uint32_t
+lc_id_range.outside offset 4 size 4: uint32_t
+lc_id_range.count offset 8 size 4: uint32_t
 lc_kernel_sigaction size 32 align 8
 lc_kernel_sigaction.handler offset 0 size 8: void *
 lc_kernel_sigaction.flags offset 8 size 8: uint64_t

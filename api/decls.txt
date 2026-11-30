@@ -610,6 +610,8 @@ lightc/time.h: [[nodiscard]] lc_result lc_timer_fd_create(int32_t clock_id, int3
 lightc/time.h: [[nodiscard]] lc_result lc_timer_fd_read(int32_t fd);
 lightc/time.h: [[nodiscard]] lc_result lc_timer_fd_set(int32_t fd, int64_t first_ns, int64_t interval_ns, int32_t flags);
 lightc/types.h: typedef int64_t lc_sysret;
+lightc/userns.h: typedef struct { ... } lc_id_range;
+lightc/userns.h: [[nodiscard]] lc_result lc_userns_set_maps(int32_t pid, const lc_id_range *uids, size_t uid_count, const lc_id_range *gids, size_t gid_count, int32_t flags);
 lightc/version.h: [[gnu::const]] static inline int32_t lc_version(void);
 lightdata/array.h: typedef struct { ... } lc_array;
 lightdata/array.h: void lc_array_clear(lc_array *arr);

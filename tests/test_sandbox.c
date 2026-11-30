@@ -350,8 +350,8 @@ static void chosen_ids_body(void *arg) {
 
 static void test_sandbox_chosen_ids(void) {
     TEST_REQUIRE(sandbox_caller_ids(&caller_uid, &caller_gid));
-    sandbox_id_range uids[1] = { { 7, caller_uid, 1 } };
-    sandbox_id_range gids[1] = { { 7, caller_gid, 1 } };
+    lc_id_range uids[1] = { { 7, caller_uid, 1 } };
+    lc_id_range gids[1] = { { 7, caller_gid, 1 } };
     sandbox_options options = {
         .flags = SANDBOX_DENY_SETGROUPS, .uids = uids, .uid_count = 1, .gids = gids, .gid_count = 1,
     };
@@ -464,13 +464,27 @@ static void test_sandbox_reports(void) {
     code = run_demo(&exiting);
     CHECK_DEMO(code == 1 && demo_printed("SANDBOX_RUN: the body's process exited with status 3"));
 
-    /* A map the kernel refuses fails the test before the body runs: two
-     * lines of one inside id overlap, which nobody may map. */
-    sandbox_id_range overlapping[2] = { { 0, caller_uid, 1 }, { 0, caller_uid + 1, 1 } };
+    /* Maps that lc_userns_set_maps refuses fail the test before the body
+     * runs: two lines of one inside id overlap, which nobody may map, so it
+     * writes nothing. */
+    lc_id_range overlapping[2] = { { 0, caller_uid, 1 }, { 0, caller_uid + 1, 1 } };
     demo refused = { passing_body, { .flags = SANDBOX_DENY_SETGROUPS, .uids = overlapping, .uid_count = 2 } };
     code = run_demo(&refused);
-    CHECK_DEMO(code == 1 && demo_printed("SANDBOX_RUN: the kernel refused the uid map") &&
-               demo_printed("(EINVAL)"));
+    CHECK_DEMO(code == 1 &&
+               demo_printed("SANDBOX_RUN: lc_userns_set_maps refused the maps, uid map \"0 ") &&
+               demo_printed(", after writing nothing: -22 (EINVAL)"));
+
+    /* When the kernel refuses a later file, the line says what
+     * lc_userns_set_maps wrote before it: an unprivileged caller may map
+     * no uid but its own, and the gid map goes before the uid map. Root
+     * may map any uid, so there this demo does not run. */
+    if (caller_uid != 0) {
+        lc_id_range other_uid[1] = { { 0, caller_uid + 1, 1 } };
+        demo partial = { passing_body, { .flags = SANDBOX_DENY_SETGROUPS, .uids = other_uid, .uid_count = 1 } };
+        code = run_demo(&partial);
+        CHECK_DEMO(code == 1 && demo_printed("SANDBOX_RUN: lc_userns_set_maps refused the maps") &&
+                   demo_printed(", after writing setgroups and the gid map: -1 (EPERM)"));
+    }
 
     /* A body that hangs is killed when its watchdog fires, with every
      * process of its pid namespace, and the test fails. */

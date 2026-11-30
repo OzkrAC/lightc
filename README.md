@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (629 tests in 36 suites)
+ninja test           # build and run the test suites (643 tests in 37 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork stress test (tests/stress_fork.c)
@@ -39,6 +39,8 @@ The size of the tiny hello above and the test count in this block are measured, 
 Each test of a suite or regress program runs in a child process of its own, which `TEST_RUN` of `tests/test.h` forks and waits for, so a test does not see what the tests before it changed, and a test run alone by name runs as it does in the whole suite. A test that dies by a signal fails with a line that names it, as in `killed by SIGSEGV`, and one still running after 10 s is killed and fails with a line that says how long it ran; either way the suite goes on to its next test. The few tests that can take longer under an emulator have a longer limit of their own. `LIGHTC_TEST_CASE_TIMEOUT=SECONDS` replaces every limit for a run, and `0` sets none, as for a run under a debugger.
 
 `test_sandbox` runs each of its tests in user, mount, pid and UTS namespaces of its own, which need no privilege. Where they cannot be made, as under qemu-user, or where AppArmor gives them no capabilities, as Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1` does by default, every test of it skips, which fails `ninja test`. Lift that with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, as CI does, or set `LIGHTC_TEST_ALLOW_SKIP=test_sandbox`.
+
+`test_userns` maps children in new user namespaces too, and there its tests of them skip; its tests of `lc_userns_set_maps`'s checks make no namespace and run.
 
 `configure` builds for the target of `CC` (default `gcc`), x86_64 or aarch64, and takes `ar`, `strip` and `objcopy` with `CC`'s prefix when those are installed. It reads `CC`, `AR`, `STRIP`, `OBJCOPY`, `CFLAGS`, `LDFLAGS` and `SYSROOT` from the environment; the comment at the top of `configure` says what each does. `ARCH` is still read, but it must equal the compiler's arch. A cross build for aarch64, where `ninja all tests` builds the default target and the test suites without running anything:
 
@@ -90,6 +92,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `signal.h` | Signal handling (portable across x86_64/aarch64) |
 | `event.h` | Event counters on `eventfd`: a write adds to a 64-bit counter and a read takes it, to wake a thread or an event loop, from a signal handler too; close-on-exec unless asked otherwise, as are `signal.h`'s signalfd and `time.h`'s timerfd |
 | `process.h` | Processes by pidfd: `lc_pidfd_open`, and `lc_pidfd_send_signal`, which never signals a process that took the pid over; waits that reap a child through its pidfd (`lc_process_wait`) or by pid (`lc_process_wait_pid`) and decode how it ended into an `lc_wait_status`, its exit status or the signal that killed it and whether it dumped core, and `lc_wait_status_exit_code`, the exit status a shell gives it |
+| `userns.h` | User-namespace id maps: `lc_userns_set_maps` checks a child's uid and gid maps as the kernel would, then writes each in one write, and denies it setgroups only when asked |
 | `lifecycle.h` | `atexit` handler chain with SIGTERM integration, and `lc_atfork`'s hooks around each fork |
 | `library.h` | Runtime shared library loading (ELF parser; self-contained libraries without TLS) |
 | `fault.h` | Fault rules that make chosen system calls fail, and chaos points: only in the faultinject build, and empty in the others |

@@ -488,6 +488,9 @@ lc_tls_get	mmap	x86_64 aarch64
 lc_tls_set	arch_prctl	x86_64
 lc_tls_set	gettid	x86_64 aarch64
 lc_tls_set	mmap	x86_64 aarch64
+lc_userns_set_maps	close	x86_64 aarch64
+lc_userns_set_maps	openat	x86_64 aarch64
+lc_userns_set_maps	write	x86_64 aarch64
 lc_writer_create	arch_prctl	x86_64
 lc_writer_create	exit_group	x86_64 aarch64
 lc_writer_create	gettid	x86_64 aarch64

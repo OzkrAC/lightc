@@ -290,6 +290,11 @@
  *   LC_DT_UNKNOWN          the d_type of a file whose type getdents64
  *                          does not know: 0 in the kernel's
  *                          include/linux/fs_types.h, which is not UAPI.
+ *   LC_USERNS_MAP_MAX_LINES
+ *                          the most lines of a uid or gid map, the kernel's
+ *                          UID_GID_MAP_MAX_EXTENTS, 340 since Linux 4.15,
+ *                          in include/linux/user_namespace.h, which is not
+ *                          UAPI. test_userns checks it against the kernel.
  *   DT_INIT_ARRAY, DT_FINI_ARRAY, DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ,
  *   DT_RELRSZ, DT_RELR, DT_RELRENT, DT_FLAGS, DF_STATIC_TLS, DT_GNU_HASH,
  *   STT_GNU_IFUNC, R_X86_64_*, R_AARCH64_*
@@ -313,6 +318,8 @@
     X(LC_SHUT_READ) X(LC_SHUT_WRITE) X(LC_SHUT_BOTH)                        \
     /* <lightc/io.h> */                                                     \
     X(LC_DT_UNKNOWN)                                                        \
+    /* <lightc/userns.h> */                                                 \
+    X(LC_USERNS_MAP_MAX_LINES)                                              \
     /* src/kernel.h */                                                      \
     X(DT_INIT_ARRAY) X(DT_FINI_ARRAY) X(DT_INIT_ARRAYSZ) X(DT_FINI_ARRAYSZ) \
     X(DT_RELRSZ) X(DT_RELR) X(DT_RELRENT) X(DT_FLAGS) X(DF_STATIC_TLS)      \
@@ -341,6 +348,12 @@
      * into open flags and steps of its own */                              \
     X(LC_FILE_WRITE_NOFOLLOW) X(LC_FILE_WRITE_EXISTING)                     \
     X(LC_FILE_WRITE_ATOMIC) X(LC_FILE_WRITE_NO_SYNC)                        \
+    /* <lightc/userns.h>: lc_userns_set_maps's flag, which names a step of  \
+     * its own, the bits of what it wrote, and its bound on a map's text,   \
+     * the smallest page less one, whichever page the kernel has */         \
+    X(LC_USERNS_DENY_SETGROUPS) X(LC_USERNS_WROTE_SETGROUPS)                \
+    X(LC_USERNS_WROTE_GID_MAP) X(LC_USERNS_WROTE_UID_MAP)                   \
+    X(LC_USERNS_MAP_MAX_BYTES)                                              \
     /* <lightc/version.h> */                                                \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
