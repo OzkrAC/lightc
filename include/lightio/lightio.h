@@ -48,7 +48,13 @@ void lio_loop_destroy(lio_loop *loop);
 /* Run the loop until lio_loop_stop, or until io_uring fails with an error it
  * cannot wait out, such as EBADF; lio_loop_error then gives the errno. It
  * returns at once for a stop made before it, and soon after one made while
- * it runs, idle or not, from any thread or signal handler. */
+ * it runs, idle or not, from any thread or signal handler.
+ *
+ * It also returns once an error of its listener's has stopped its
+ * accepting and its connections have finished, as lio_tcp_serve says. A
+ * stop ends a run whose accept is backing off as soon as any other: the
+ * run cancels the backoff's timeout, and returns with none in flight,
+ * unless io_uring has failed. */
 void lio_loop_run(lio_loop *loop);
 
 /* Ask the loop to stop, from any thread or from a signal handler. The loop's
@@ -68,7 +74,12 @@ void lio_loop_stop(lio_loop *loop);
  * alone, and the call still returns only after lio_loop_stop. The one
  * exception: lio_loop_run_threaded also returns, its workers stopped, when
  * the read of the eventfd it waits in fails, as when the program closed that
- * fd, and this is then that read's errno. */
+ * fd, and this is then that read's errno.
+ *
+ * When an error stopped the loop's accepting, as lio_tcp_serve says, it is
+ * that errno, however the run then returned, unless io_uring failed too;
+ * and so it is for each later run of the loop, until lio_tcp_serve gives it
+ * a new listener. */
 int32_t lio_loop_error(const lio_loop *loop);
 
 /* Run the loop's listener on thread_count worker threads until lio_loop_stop,
@@ -95,7 +106,26 @@ int32_t lio_loop_error(const lio_loop *loop);
 
 /* --- TCP Server --- */
 
-/* Listen on port and call handler for each connection (one coroutine each). */
+/* Listen on port and call handler for each connection (one coroutine each).
+ *
+ * The loop keeps one accept in flight on the listener, and an accept that
+ * fails is dealt with by its errno:
+ *   - ECONNABORTED and EINTR end that try: the loop accepts again at once.
+ *   - EMFILE, ENFILE, ENOBUFS and ENOMEM last until an fd or memory is
+ *     freed: the loop waits before it tries again, with an IORING_OP_TIMEOUT
+ *     of 10 ms after the first such failure, twice as long after each next
+ *     one up to 100 ms, and 10 ms again once an accept succeeds. Any other
+ *     errno backs off the same. It serves its connections meanwhile, and a
+ *     connection that comes waits in the listener's backlog, so at the fd
+ *     limit the loop serves the next one within 100 ms of an fd's freeing,
+ *     without spinning.
+ *   - EINVAL, EBADF and ENOTSOCK are the listener's own, as when it was
+ *     shut down, closed or replaced by a file that is no socket: the loop
+ *     stops accepting, serves its connections until they finish, and then
+ *     its run returns, with that errno for lio_loop_error. A worker of
+ *     lio_loop_run_threaded so ends alone, as on an io_uring error. The
+ *     loop stops accepting so too should a backoff's timeout fail, with
+ *     the timeout's errno, rather than try again at once. */
 [[nodiscard]] lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler);
 
 /* --- Async I/O (call from within a handler coroutine) --- */

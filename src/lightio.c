@@ -25,6 +25,25 @@
  * of these. */
 #define LIO_TAG_ACCEPT    0xFFFFFFFFULL   /* the accept on the listener */
 #define LIO_TAG_WAKE      0xFFFFFFFEULL   /* the read of the loop's eventfd */
+#define LIO_TAG_BACKOFF   0xFFFFFFFDULL   /* the timeout before the accept's next try */
+#define LIO_TAG_CANCEL    0xFFFFFFFCULL   /* a cancel of one of the loop's own operations */
+
+/* The backoff of an accept that failed for want of an fd or of memory:
+ * 10 ms after the first such failure, twice as long after each next one,
+ * up to 100 ms, and back to 10 ms once an accept succeeds. */
+#define LIO_BACKOFF_FIRST_MS  10
+#define LIO_BACKOFF_LAST_MS   100
+
+/* Where the loop's accepting stands. The accept and the backoff's timeout
+ * are never in flight together: the timeout is armed once the accept has
+ * failed, and the accept again once the timeout has completed. */
+typedef enum {
+    LIO_ACCEPT_IDLE,         /* neither is in flight: the next pass arms the accept */
+    LIO_ACCEPT_ARMED,        /* the accept is in flight */
+    LIO_ACCEPT_BACKOFF_DUE,  /* it failed, with an error to wait out: the next pass arms the timeout */
+    LIO_ACCEPT_BACKING_OFF,  /* the timeout is in flight */
+    LIO_ACCEPT_STOPPED,      /* it failed with an error of the listener's: none is armed again */
+} lio_accept_state;
 
 /* Slot states */
 #define SLOT_FREE     0
@@ -84,6 +103,18 @@ struct lio_loop {
     uint16_t             server_port;
     lio_handler          accept_handler;
 
+    /* Accepting, which lio_accept_arm and lio_take_completions move on.
+     * accept_state says what is in flight; accept_error is the errno that
+     * stopped accepting, or 0; backoff_ms is the length of the next
+     * backoff, and backoff_spec the time its timeout reads, as the kernel
+     * takes the timeout. cancels counts the loop's cancels in flight. Only
+     * the thread that runs the loop reads or writes these. */
+    lio_accept_state     accept_state;
+    int32_t              accept_error;
+    int32_t              backoff_ms;
+    lio_kernel_timespec  backoff_spec;
+    uint32_t             cancels;
+
     /* Timeout support — one timespec per slot (for lio_sleep) */
     lio_kernel_timespec  timeout_specs[LIO_MAX_SLOTS];
 
@@ -118,11 +149,95 @@ static void set_current_loop(lio_loop *loop) {
  * Internal helpers
  * ======================================================================== */
 
+/* Stage an operation of the loop's own, at offset 0. With the queue full,
+ * a flush makes room, as for a connection's read. False when the second
+ * try fails too: then nothing was staged. */
+static bool lio_stage(lio_loop *loop, uint8_t opcode, int32_t fd, uint64_t addr,
+                      uint32_t len, uint32_t op_flags, uint64_t tag) {
+    lc_result r = lc_async_submit_raw(loop->ring, opcode, fd, addr, len, 0, op_flags, tag);
+    if (lc_is_err(r)) {
+        lc_async_flush(loop->ring);
+        r = lc_async_submit_raw(loop->ring, opcode, fd, addr, len, 0, op_flags, tag);
+    }
+    return lc_is_ok(r);
+}
+
 /* Queue an accept on the loop's server socket. Its op flags are accept4's:
  * the accepted socket is close-on-exec, as every socket lightc makes. */
-static lc_result submit_accept(lio_loop *loop) {
-    return lc_async_submit_raw(loop->ring, IORING_OP_ACCEPT, loop->server_fd,
-                               0, 0, 0, SOCK_CLOEXEC, LIO_TAG_ACCEPT);
+static bool submit_accept(lio_loop *loop) {
+    return lio_stage(loop, IORING_OP_ACCEPT, loop->server_fd, 0, 0, SOCK_CLOEXEC, LIO_TAG_ACCEPT);
+}
+
+/* Cancel the loop's operation of `tag`, with IORING_OP_ASYNC_CANCEL, which
+ * finds it by its tag. That operation then completes with -ECANCELED,
+ * unless it has completed already, and the cancel completes too, tagged
+ * LIO_TAG_CANCEL: with 0 when it found the operation, -ENOENT when the
+ * operation had completed and -EALREADY when it was completing. cancels
+ * counts the cancels in flight. False when it could not be staged. */
+static bool lio_cancel(lio_loop *loop, uint64_t tag) {
+    if (!lio_stage(loop, IORING_OP_ASYNC_CANCEL, -1, tag, 0, 0, LIO_TAG_CANCEL)) return false;
+    loop->cancels++;
+    return true;
+}
+
+/* Whether the loop accepts connections: it has a listener, and no error of
+ * the listener's has stopped its accepting. */
+static bool lio_accepting(const lio_loop *loop) {
+    return loop->server_fd >= 0 && loop->accept_state != LIO_ACCEPT_STOPPED;
+}
+
+/* What an accept that failed with `error` leaves the loop to do:
+ *   - ECONNABORTED and EINTR end that one try, as the connection it was
+ *     taking went away or a signal came: the accept is armed again at once.
+ *   - EINVAL, EBADF and ENOTSOCK are the listener's own: it no longer
+ *     listens, as after shutdown(2), or its fd is closed, or is no socket,
+ *     as after a dup2 of another file onto it. Each would come back at once
+ *     on every try, so the loop stops accepting.
+ *   - EMFILE, ENFILE, ENOBUFS and ENOMEM last until something frees an fd
+ *     or memory, which the loop cannot see: it waits a backoff out before
+ *     the next try. So does any other errno, which may last too: a backoff
+ *     keeps a connection waiting 100 ms at most, where an error that lasts,
+ *     tried again at once, spins the loop at full CPU. At the fd limit, an
+ *     accept fails so at once, as the kernel takes the fd before it looks
+ *     for a connection, which waits in the listener's backlog meanwhile. */
+static lio_accept_state lio_accept_failed(int32_t error) {
+    switch (error) {
+    case LC_ERR_CONNABORTED:
+    case LC_ERR_INTR:
+        return LIO_ACCEPT_IDLE;
+    case LC_ERR_INVAL:
+    case LC_ERR_BADF:
+    case LC_ERR_NOTSOCK:
+        return LIO_ACCEPT_STOPPED;
+    default:
+        return LIO_ACCEPT_BACKOFF_DUE;
+    }
+}
+
+/* Arm what accepting needs next, before the loop waits: the accept, or the
+ * backoff's timeout, as accept_state says. Each is staged here and goes to
+ * the kernel with the flush after; one that cannot be staged leaves the
+ * state as it was, and the next pass tries again, as lio_wake_arm does.
+ * The loop arms them only in a pass that saw no stop, as it did the
+ * accept's re-arm before. A stop that comes during the pass ends the wait
+ * after it: lio_backoff_disarm then takes the timeout back, and the accept
+ * stays in flight for the next run, as one does when no connection comes. */
+static void lio_accept_arm(lio_loop *loop) {
+    if (loop->server_fd < 0) return;
+    if (loop->accept_state == LIO_ACCEPT_IDLE) {
+        if (submit_accept(loop)) loop->accept_state = LIO_ACCEPT_ARMED;
+    } else if (loop->accept_state == LIO_ACCEPT_BACKOFF_DUE) {
+        /* A relative timeout that no count of completions ends: len 1, off
+         * 0 and no flags, as lio_sleep's. It completes with -ETIME. */
+        int32_t ms = loop->backoff_ms;
+        loop->backoff_spec.tv_sec  = ms / 1000;
+        loop->backoff_spec.tv_nsec = (int64_t)(ms % 1000) * 1000000;
+        if (lio_stage(loop, IORING_OP_TIMEOUT, -1, (uint64_t)(uintptr_t)&loop->backoff_spec,
+                      1, 0, LIO_TAG_BACKOFF)) {
+            loop->accept_state = LIO_ACCEPT_BACKING_OFF;
+            loop->backoff_ms = ms >= LIO_BACKOFF_LAST_MS / 2 ? LIO_BACKOFF_LAST_MS : ms * 2;
+        }
+    }
 }
 
 static int32_t alloc_slot(lio_loop *loop, int32_t fd) {
@@ -230,6 +345,12 @@ lc_result_ptr lio_loop_create_ex(void) {
     loop->server_fd     = -1;
     loop->accept_handler = NULL;
 
+    /* Nothing in flight: a run's first pass arms the accept */
+    loop->accept_state = LIO_ACCEPT_IDLE;
+    loop->accept_error = 0;
+    loop->backoff_ms   = LIO_BACKOFF_FIRST_MS;
+    loop->cancels      = 0;
+
     return lc_ok_ptr(loop);
 }
 
@@ -316,12 +437,15 @@ static void lio_wake_arm(lio_loop *loop) {
 }
 
 /* Take the completions a wait returned. An accept's starts a coroutine for
- * the connection, and arms the next accept unless the loop is stopping; a
- * connection's makes its coroutine READY to resume; the eventfd read's says
- * it is no longer in flight, so the loop arms another before it waits
- * again. Returns the errno a read of the eventfd failed with, as when the
- * program closed the fd, or 0: the loop stops on one, as nothing could
- * wake it any more. EINTR is not one. */
+ * the connection, or, when it failed, moves accepting on as
+ * lio_accept_failed says; the backoff timeout's ends the backoff; a
+ * cancel's is counted; a connection's makes its coroutine READY to resume;
+ * the eventfd read's says it is no longer in flight. It submits nothing:
+ * the loop arms the next accept, timeout or read in the pass before its
+ * next wait, so the disarms, which take completions too, arm none. Returns
+ * the errno a read of the eventfd failed with, as when the program closed
+ * the fd, or 0: the loop stops on one, as nothing could wake it any more.
+ * EINTR is not one. */
 static int32_t lio_take_completions(lio_loop *loop, const lc_async_result *results, uint32_t n) {
     int32_t wake_error = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -330,20 +454,37 @@ static int32_t lio_take_completions(lio_loop *loop, const lc_async_result *resul
             int32_t got = results[i].result;
             if (got < 0 && got != -LC_ERR_INTR && wake_error == 0) wake_error = -got;
         } else if (results[i].tag == LIO_TAG_ACCEPT) {
-            /* New connection accepted */
-            int32_t client_fd = results[i].result;
-            if (client_fd >= 0) {
-                int32_t slot = alloc_slot(loop, client_fd);
+            int32_t got = results[i].result;
+            if (got >= 0) {
+                /* A connection: the next accept is armed at once */
+                loop->accept_state = LIO_ACCEPT_IDLE;
+                loop->backoff_ms = LIO_BACKOFF_FIRST_MS;
+                int32_t slot = alloc_slot(loop, got);
                 if (slot >= 0) {
                     init_coroutine_for_slot(loop, slot);
                 } else {
-                    lc_kernel_close_file(client_fd);
+                    lc_kernel_close_file(got);
                 }
+            } else {
+                loop->accept_state = lio_accept_failed(-got);
+                if (loop->accept_state == LIO_ACCEPT_STOPPED) loop->accept_error = -got;
             }
-            /* Re-submit accept for next connection */
-            if (!lio_stop_requested(loop)) {
-                (void)submit_accept(loop);
+        } else if (results[i].tag == LIO_TAG_BACKOFF) {
+            /* -ETIME when the backoff ran out, -ECANCELED when
+             * lio_backoff_disarm took it back: either way the next pass,
+             * of this run or the next, arms the accept. Any other errno
+             * means the timeout could not run, and the next would fail as
+             * it did, at once: then the loop stops accepting, with that
+             * errno, rather than try again and again at full CPU. */
+            int32_t got = results[i].result;
+            if (got >= 0 || got == -LC_ERR_TIME || got == -LC_ERR_CANCELED) {
+                loop->accept_state = LIO_ACCEPT_IDLE;
+            } else {
+                loop->accept_state = LIO_ACCEPT_STOPPED;
+                loop->accept_error = -got;
             }
+        } else if (results[i].tag == LIO_TAG_CANCEL) {
+            if (loop->cancels > 0) loop->cancels--;
         } else {
             /* I/O completion — resume the waiting coroutine */
             uint32_t slot = (uint32_t)results[i].tag;
@@ -369,6 +510,25 @@ static void lio_wake_disarm(lio_loop *loop) {
     if (!loop->wake_armed) return;
     if (lc_is_err(lc_event_fd_write(loop->wake_fd, 1))) return;
     while (loop->wake_armed) {
+        lc_async_result results[64];
+        lc_result waited = lc_async_wait_ex(loop->ring, results, 64);
+        (void)lio_take_completions(loop, results, (uint32_t)waited.value);
+        if (!lio_can_retry(waited.error)) return;
+    }
+}
+
+/* Leave no backoff timeout in flight as lio_loop_run returns, so that none
+ * outlives the run: a cancel takes it back, and the wait reaps its
+ * completion and the cancel's, and takes what completes with them as the
+ * loop does, for the next run, which then arms the accept at once. It
+ * cancels rather than waits the backoff out, so that a stop ends a run that
+ * is backing off as soon as one that is not. Should the cancel not be
+ * staged, the wait reaps the timeout as it runs out, LIO_BACKOFF_LAST_MS
+ * at most. It gives up when the ring fails, as the loop does. */
+static void lio_backoff_disarm(lio_loop *loop) {
+    if (loop->accept_state != LIO_ACCEPT_BACKING_OFF) return;
+    (void)lio_cancel(loop, LIO_TAG_BACKOFF);
+    while (loop->accept_state == LIO_ACCEPT_BACKING_OFF || loop->cancels > 0) {
         lc_async_result results[64];
         lc_result waited = lc_async_wait_ex(loop->ring, results, 64);
         (void)lio_take_completions(loop, results, (uint32_t)waited.value);
@@ -420,11 +580,14 @@ void lio_loop_run(lio_loop *loop) {
             break;
         }
 
-        /* Nothing left to do */
-        if (loop->active_count == 0 && loop->server_fd < 0) break;
+        /* Nothing left to do: no connection, and no listener, or one whose
+         * error stopped accepting */
+        if (loop->active_count == 0 && !lio_accepting(loop)) break;
 
-        /* 2. Keep the eventfd's read in flight, and flush io_uring submissions */
+        /* 2. Keep the eventfd's read in flight, arm the accept or its
+         * backoff, and flush io_uring submissions */
         lio_wake_arm(loop);
+        lio_accept_arm(loop);
         lc_result flushed = lc_async_flush_ex(loop->ring);
         if (!lio_can_retry(flushed.error)) {
             loop->error = flushed.error;
@@ -449,7 +612,13 @@ void lio_loop_run(lio_loop *loop) {
         }
     }
 
+    lio_backoff_disarm(loop);
     lio_wake_disarm(loop);
+
+    /* The errno that stopped accepting, unless io_uring's made the run
+     * return: kept across runs, so a run of a loop whose listener failed
+     * returns it too. */
+    if (loop->error == 0) loop->error = loop->accept_error;
 
     /* Cleared as the run returns: a stop made until now is the one it
      * returns for, and one made after is kept for the next run. */
@@ -488,8 +657,10 @@ lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler) {
     loop->server_port    = port;
     loop->accept_handler = handler;
 
-    /* Submit initial accept via io_uring */
-    (void)submit_accept(loop);
+    /* The run's first pass arms the accept. A new listener is tried even
+     * if an error of the last one stopped accepting. */
+    if (loop->accept_state == LIO_ACCEPT_STOPPED) loop->accept_state = LIO_ACCEPT_IDLE;
+    loop->accept_error = 0;
 
     return lc_ok(0);
 }
@@ -658,12 +829,13 @@ static void lio_worker_loop_free(lio_loop *loop) {
 }
 
 /* A worker: its loop, which the caller made, accepts on the shared server
- * fd until the caller stops it, or until its ring fails, with the errno
- * kept in the loop. The loop is the caller's, which frees it after the
- * join. */
+ * fd until the caller stops it, or until its ring fails, or until an error
+ * of the listener's has stopped its accepting and its connections have
+ * finished, with the errno kept in the loop. Its run arms the accept, and
+ * backs it off, as any run does. The loop is the caller's, which frees it
+ * after the join. */
 static int32_t lio_worker_thread(void *arg) {
     lio_loop *loop = (lio_loop *)arg;
-    (void)submit_accept(loop);
     lio_loop_run(loop);
     return 0;
 }

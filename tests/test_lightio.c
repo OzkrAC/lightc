@@ -557,6 +557,158 @@ static void test_lightio_closed_eventfd_stops_the_loop(void) {
     expect_returns_in_child(eventfd_closed_while_the_run_waits);
 }
 
+/* ===== A listener's error is kept until a new listener =====
+ *
+ * An accept that fails with an error of the listener's, here EBADF, as
+ * the program closed it, stops the loop's accepting: a run with no
+ * connection returns at once, with that errno for lio_loop_error, and so
+ * does the next run of the loop, which does not try the listener again.
+ * lio_tcp_serve gives the loop a new listener, and a run then serves it,
+ * and returns with 0 once stopped. tests/regress/lio-2 checks the other
+ * errors. It runs in a child under a watchdog of 5 s, which exits with 0
+ * when each step did as it should, or with the step that did not.
+ */
+
+static lio_loop *relisten_loop;
+
+static int32_t run_relisten_loop(void *arg) {
+    (void)arg;
+    lio_loop_run(relisten_loop);
+    return 0;
+}
+
+/* The lowest free fd: the next socket's. */
+static int32_t next_fd(void) {
+    lc_sysret probe = lc_kernel_open_file("/dev/null", O_RDONLY, 0);
+    if (probe >= 0) lc_kernel_close_file((int32_t)probe);
+    return (int32_t)probe;
+}
+
+static int32_t listener_error_kept_until_relisten(void) {
+    relisten_loop = lio_loop_create();
+    if (!relisten_loop) return 10;
+    int32_t listener = next_fd();
+    if (listener < 0 || lc_is_err(lio_tcp_serve(relisten_loop, 0, echo_handler))) return 11;
+    lc_kernel_close_file(listener);
+    for (int32_t run = 0; run < 2; run++) {
+        lio_loop_run(relisten_loop);   /* returns at once, or the watchdog ends the child */
+        if (lio_loop_error(relisten_loop) != LC_ERR_BADF) return 12 + run;
+    }
+    listener = next_fd();
+    if (listener < 0 || lc_is_err(lio_tcp_serve(relisten_loop, 0, echo_handler))) return 14;
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) return 15;
+    lc_thread server;
+    if (lc_is_err(lc_thread_create(&server, run_relisten_loop, NULL))) return 16;
+    const char msg[] = "again";
+    bool echoed = echo_once(lc_network_to_host_16(bound.port), msg, sizeof msg - 1);
+    stop_and_join(relisten_loop, &server);
+    if (!echoed) return 17;
+    return lio_loop_error(relisten_loop) == 0 ? 0 : 18;
+}
+
+static void test_lightio_listener_error_kept_until_relisten(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(listener_error_kept_until_relisten);
+}
+
+/* ===== A run after a stop accepts again =====
+ *
+ * A connection that comes as the loop stops completes its accept while the
+ * stop is pending. The loop armed no accept after one then, and no run
+ * armed one, so a loop run again after such a stop served the connections
+ * it had and accepted no more. Each run now arms the accept in its first
+ * pass. Here the first client's handler stops the loop, then keeps the
+ * loop's thread busy until a second client has connected and 20 ms more,
+ * so the second's accept completes with the stop pending. The next run
+ * must serve the second, then accept and serve a third. It runs in a child
+ * under a watchdog of 5 s, which exits with 0 when each step did as it
+ * should, or with the step that did not.
+ */
+
+#define AGAIN_WAIT_MS 2000
+
+static lio_loop *again_loop;
+static _Atomic(int32_t) again_stopping;    /* the first handler stopped the loop */
+static _Atomic(int32_t) again_connected;   /* the second client connected */
+
+static void stop_or_echo(lio_stream *stream) {
+    char buf[16];
+    int32_t n = lio_read(stream, buf, sizeof buf);
+    if (n <= 0) return;
+    if (!lc_string_equal(buf, (size_t)n, "stop", 4)) {
+        (void)lio_write(stream, buf, (uint32_t)n);
+        return;
+    }
+    lio_loop_stop(again_loop);
+    atomic_store(&again_stopping, 1);
+    /* Busy on the loop's thread, which so waits for no completion */
+    while (!atomic_load(&again_connected)) { }
+    int64_t until = lc_time_now_monotonic() + 20 * 1000000;
+    while (lc_time_now_monotonic() < until) { }
+}
+
+static int32_t run_again_loop(void *arg) {
+    (void)arg;
+    lio_loop_run(again_loop);
+    return 0;
+}
+
+/* A client of port whose receives wait AGAIN_WAIT_MS at most, or -1. */
+static int32_t again_client(uint16_t port) {
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, port);
+    if (lc_is_err(c)) return -1;
+    struct { int64_t seconds, microseconds; } wait = { AGAIN_WAIT_MS / 1000, 0 };
+    (void)lc_socket_set_option((int32_t)c.value, LC_SOL_SOCKET, 20 /* SO_RCVTIMEO */,
+                               &wait, sizeof wait);
+    return (int32_t)c.value;
+}
+
+/* Whether fd gets the echo of msg back, AGAIN_WAIT_MS at most. */
+static bool again_echoed(int32_t fd, const char *msg) {
+    char buf[16];
+    lc_result got = lc_socket_receive(fd, buf, sizeof buf);
+    return lc_is_ok(got) && lc_string_equal(buf, (size_t)got.value, msg, lc_string_length(msg));
+}
+
+static int32_t accepts_again_after_a_stop(void) {
+    again_loop = lio_loop_create();
+    if (!again_loop) return 10;
+    int32_t listener = next_fd();
+    if (listener < 0 || lc_is_err(lio_tcp_serve(again_loop, 0, stop_or_echo))) return 11;
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) return 12;
+    uint16_t port = lc_network_to_host_16(bound.port);
+    lc_thread server;
+    if (lc_is_err(lc_thread_create(&server, run_again_loop, NULL))) return 13;
+
+    int32_t first = again_client(port);
+    if (first < 0 || lc_is_err(lc_socket_send(first, "stop", 4))) return 14;
+    while (!atomic_load(&again_stopping)) lc_time_sleep_milliseconds(1);
+    int32_t second = again_client(port);
+    if (second < 0 || lc_is_err(lc_socket_send(second, "two", 3))) return 15;
+    atomic_store(&again_connected, 1);
+    lc_thread_join(&server);   /* the first run returns, for the stop */
+    if (lio_loop_error(again_loop) != 0) return 16;
+
+    if (lc_is_err(lc_thread_create(&server, run_again_loop, NULL))) return 17;
+    bool second_served = again_echoed(second, "two");
+    int32_t third = again_client(port);
+    bool third_served = third >= 0 && lc_is_ok(lc_socket_send(third, "three", 5)) &&
+                        again_echoed(third, "three");
+    stop_and_join(again_loop, &server);
+    if (!second_served) return 18;
+    if (!third_served) return 19;   /* no accept was armed */
+    return 0;
+}
+
+static void test_lightio_accepts_again_after_a_stop(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(accepts_again_after_a_stop);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -576,6 +728,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_threaded_counts_its_workers);
     TEST_RUN(test_lightio_loop_fds);
     TEST_RUN(test_lightio_closed_eventfd_stops_the_loop);
+    TEST_RUN(test_lightio_listener_error_kept_until_relisten);
+    TEST_RUN(test_lightio_accepts_again_after_a_stop);
 
     return test_main();
 }

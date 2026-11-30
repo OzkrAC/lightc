@@ -90,6 +90,10 @@ typedef struct {
 #define IORING_OP_SEND     26
 #define IORING_OP_RECV     27
 
+/* Cancels the operation whose user_data is the SQE's addr, a timeout too
+ * (Linux 5.5): lightio's loop takes its accept's backoff back with it */
+#define IORING_OP_ASYNC_CANCEL  14
+
 #define IORING_ENTER_GETEVENTS  (1U << 0)
 
 /* io_uring_params.features */

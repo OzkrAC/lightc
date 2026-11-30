@@ -169,6 +169,12 @@ Create a loop as `lio_loop_create` does, and say why one cannot be made.
 [[nodiscard]] lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler);
 ```
 Listen on `port` and run `handler` in a fresh coroutine for each accepted connection. Returns an error if the socket could not be created, bound or listened.
+
+The loop keeps one accept in flight on the listener, and deals with an accept that fails by its errno, so that none spins the loop, as one tried again at once would when it fails at once each time. `ECONNABORTED` and `EINTR` end that try and leave the listener as it was: the loop accepts again at once.
+
+`EMFILE`, `ENFILE`, `ENOBUFS` and `ENOMEM` last until an fd or memory is freed, and any errno not named here may last too, so for each the loop waits, with an `IORING_OP_TIMEOUT`, before it tries again: 10 ms after the first such failure, twice as long after each next one up to 100 ms, and 10 ms again once an accept succeeds. It serves its connections meanwhile, and one that comes waits in the listener's backlog. At the fd limit, where each accept fails at once, the loop so uses next to no CPU, and serves the next connection within 100 ms of an fd's freeing.
+
+`EINVAL`, `EBADF` and `ENOTSOCK` are the listener's own: it no longer listens, as after `shutdown(2)`, or its fd is closed, or is no socket. The loop stops accepting, serves its connections until they finish, and then its run returns, with that errno for `lio_loop_error`, as each later run does until `lio_tcp_serve` gives the loop a new listener. A backoff's timeout that fails stops the accepting too, with the timeout's errno. `regress/lio-2` checks each class that can be made to happen: the fd limit, single and threaded, a listener shut down while it serves, and one closed or replaced by `/dev/null` before the run.
 :::
 
 :::member{#lio_loop_run}
@@ -185,6 +191,8 @@ int32_t       lio_loop_error(const lio_loop *loop);
 `lio_loop_stop` may be called from any thread, and from a signal handler, whatever the thread it interrupts is doing, even running that loop: it sets an atomic flag and writes the loop's eventfd, takes no lock and allocates nothing. While `lio_loop_run` waits, it keeps an `IORING_OP_READ` of the eventfd in flight, so the write ends the wait, and it looks at the flag on entry, after running the coroutines that are ready, and after each wait. A stop made while no run is going is kept: the next run returns at once. A run clears the flag as it returns, so a stop ends one run only.
 
 `lio_loop_run_threaded` waits for the stop in `read(2)` of the loop's eventfd, then stops each worker's loop the same way and joins the workers. No connection to its own listener is needed, so it stops on port 0 too, and in a network namespace whose loopback is down. A stop made before the call is kept: the workers start, stop at once and are joined.
+
+A run also returns once an error of its listener's has stopped its accepting and its connections have finished, as [`lio_tcp_serve`](#lio_tcp_serve) says; a worker of `lio_loop_run_threaded` so ends alone. A stop ends a run whose accept is backing off as soon as any other: the run cancels the backoff's timeout with `IORING_OP_ASYNC_CANCEL`, and returns with none in flight, unless io_uring has failed.
 
 **Returns** — `lio_loop_run_threaded`: once stopped, `value` is the number of workers that started. When none starts it returns at once, with the errno of the first that failed, such as `LC_ERR_MFILE` for a loop at the fd limit or `LC_ERR_AGAIN` for a thread, and with `LC_ERR_BADF` when the loop has no listener, as when `lio_tcp_serve` was not called or failed. `lio_loop_error` then gives the same errno.
 :::

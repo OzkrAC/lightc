@@ -12,7 +12,7 @@
 # line each. Adding a test to either suite adds one here. The job's
 # LIGHTC_TEST_ALLOW_SKIP names both, so tests/run.sh lets them skip every test.
 test_async      14
-test_lightio    9
+test_lightio    11
 
 # The tmpfs mount case: unshare(CLONE_NEWUSER) fails in a threaded process,
 # and qemu-user runs threads of its own. The fchmodat case's check of the
@@ -64,6 +64,11 @@ regress/v-lio-noserver-spin      2
 # names them.
 regress/lio-1                    4
 regress/lio-5                    5
+
+# lio-2 runs lightio loops at the fd limit and on broken listeners, which
+# need io_uring, so under qemu-user each of its tests skips, and the job's
+# LIGHTC_TEST_ALLOW_SKIP names it.
+regress/lio-2                    6
 
 # qemu-user 8.2 hangs the child of a fork made while another thread was
 # starting one, at the child's first thread start, and HEAP-fork-locks
