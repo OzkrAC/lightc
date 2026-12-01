@@ -835,6 +835,8 @@ static void case_lc_time_format_iso8601(void) { lc_date_time dt = lc_time_from_u
 static void case_lc_time_sleep_milliseconds(void) { enter(); lc_time_sleep_milliseconds(1); }
 static void case_lc_time_sleep_microseconds(void) { enter(); lc_time_sleep_microseconds(1); }
 static void case_lc_time_sleep_until(void) { enter(); lc_time_sleep_until(1); }
+static void case_lc_time_monotonic_ms(void) { enter(); (void)lc_time_monotonic_ms(); }
+static void case_lc_time_boottime_ms(void) { enter(); (void)lc_time_boottime_ms(); }
 static int32_t timer_fd(void) { return (int32_t)lc_timer_fd_create(LC_CLOCK_MONOTONIC, LC_TIMER_FD_NONBLOCK).value; }
 static void case_lc_timer_fd_create(void) { enter(); (void)lc_timer_fd_create(LC_CLOCK_MONOTONIC, LC_TIMER_FD_NONBLOCK); }
 static void case_lc_timer_fd_set(void) { int32_t fd = timer_fd(); enter(); (void)lc_timer_fd_set(fd, 1000000000, 0, 0); }
@@ -958,6 +960,9 @@ static void case_lc_wait_status_exit_code(void) {
     enter();
     (void)lc_wait_status_exit_code(&s);
 }
+/* lc_process_start_time reads the case's own /proc/self/stat. */
+static void case_lc_proc_path(void) { char b[64]; enter(); (void)lc_proc_path(b, sizeof b, 0, "stat"); }
+static void case_lc_process_start_time(void) { enter(); (void)lc_process_start_time(0); }
 
 /* lc_close_range closes fds far above any the case has; lc_close_all_except
  * every one but the standard three, none of which the case needs after
@@ -1253,6 +1258,7 @@ static const index_case cases[] = {
     CASE(lc_time_format_date), CASE(lc_time_format_time), CASE(lc_time_format_iso8601),
     CASE(lc_time_sleep_milliseconds), CASE(lc_time_sleep_microseconds), CASE(lc_time_now_ns),
     CASE(lc_time_sleep_until),
+    CASE(lc_time_monotonic_ms), CASE(lc_time_boottime_ms),
     CASE(lc_timer_fd_create), CASE(lc_timer_fd_set), CASE(lc_timer_fd_read),
 
     CASE(lc_signal_handle), CASE(lc_signal_block), CASE(lc_signal_unblock), CASE(lc_on_crash),
@@ -1274,6 +1280,7 @@ static const index_case cases[] = {
     CASE(lc_poll), CASE(lc_wait_fd),
     CASE(lc_pidfd_open), CASE(lc_pidfd_send_signal), CASE(lc_process_wait), CASE(lc_process_wait_pid),
     CASE(lc_wait_status_exit_code),
+    CASE(lc_proc_path), CASE(lc_process_start_time),
     CASE(lc_close_range), CASE(lc_close_all_except), CASE(lc_process_spawn),
 
     CASE(lc_userns_set_maps),

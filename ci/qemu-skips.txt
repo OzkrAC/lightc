@@ -108,6 +108,16 @@ test_netlink    4
 # in the job's LIGHTC_TEST_ALLOW_SKIP.
 test_mount      9
 
+# test_time's test that sees the boot clock run ahead of the monotonic one
+# in a time namespace, which a user namespace of its own lets it make, and
+# its test that gives lc_process_start_time stat lines of its own, on a
+# tmpfs mounted on /proc in a sandbox of tests/sandbox.h, skip, as
+# qemu-user's clone refuses the namespace flags: two. Its other tests run:
+# qemu-user writes /proc/self/stat itself, with a start time, but leaves a
+# child's /proc/<pid>/stat to the host's kernel, so the start time of a
+# child named ") (" is read from the line the kernel writes.
+test_time       2
+
 # The regress programs of the async ring's and lightio's defects need
 # io_uring, and async-1 seccomp too, and LOG-ts-uninit needs seccomp, so
 # under qemu-user each of their tests skips. The job's

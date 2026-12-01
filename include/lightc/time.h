@@ -38,9 +38,47 @@ int64_t lc_time_now_unix(void);
 /* Get a monotonic timestamp in nanoseconds (for measuring elapsed time). */
 int64_t lc_time_now_monotonic(void);
 
-/* Read the clock `clock_id`, LC_CLOCK_REALTIME or LC_CLOCK_MONOTONIC, in
- * nanoseconds. 0 when the clock cannot be read. */
+/* Read the clock `clock_id`, LC_CLOCK_REALTIME, LC_CLOCK_MONOTONIC or
+ * LC_CLOCK_BOOTTIME, in nanoseconds. 0 when the clock cannot be read. */
 int64_t lc_time_now_ns(int32_t clock_id);
+
+/*
+ * Milliseconds: lc_time_monotonic_ms and lc_time_boottime_ms read their
+ * clock as lc_time_now_ns does, in whole milliseconds, rounded down, for a
+ * program that keeps its timeouts in milliseconds:
+ *
+ *   int64_t deadline = lc_time_monotonic_ms() + 1500;
+ *   while (!done() && lc_time_monotonic_ms() < deadline) ...
+ *
+ * Both count from boot, and setting the wall clock moves neither.
+ * CLOCK_MONOTONIC stops while the machine is suspended, and CLOCK_BOOTTIME
+ * goes on: it is CLOCK_MONOTONIC plus the time spent suspended, so it runs
+ * ahead of it after a suspend, and level with it before one. A lifetime
+ * that a suspend must not stretch, such as a time to live, is counted on
+ * CLOCK_BOOTTIME; a wait for work on this machine, which a suspend stops
+ * too, on CLOCK_MONOTONIC, as the deadlines below are. A time namespace
+ * adds an offset of its own to each clock, so there either can be ahead
+ * of the other by any amount.
+ *
+ * The result is an int64_t of milliseconds, which would last 292 million
+ * years: the kernel keeps each clock in signed 64-bit nanoseconds, which
+ * no clock passes until 292 years after boot, so neither ever wraps.
+ *
+ * Each gives 0 when its clock cannot be read, as lc_time_now_ns does:
+ * neither clock fails on the kernels lightc runs on, but a seccomp filter
+ * can refuse clock_gettime, and a caller that must tell the two apart
+ * calls lc_kernel_get_clock. Each makes one clock_gettime system call and
+ * touches no state, so a signal handler and the child of a raw clone can
+ * call it.
+ */
+
+/* Read CLOCK_MONOTONIC in whole milliseconds: the time since boot, less
+ * the time spent suspended. 0 when the clock cannot be read. */
+int64_t lc_time_monotonic_ms(void);
+
+/* Read CLOCK_BOOTTIME in whole milliseconds: the time since boot, the time
+ * spent suspended included. 0 when the clock cannot be read. */
+int64_t lc_time_boottime_ms(void);
 
 /* --- Conversion --- */
 
@@ -144,7 +182,7 @@ void lc_time_sleep_microseconds(int64_t us);
  * Create a timer descriptor on the clock clock_id. value = fd. The clock
  * is LC_CLOCK_MONOTONIC, for intervals, or LC_CLOCK_REALTIME, the wall
  * clock, which <lightc/syscall.h> defines; the kernel also takes
- * CLOCK_BOOTTIME (7), which goes on during a suspend. Its timer is
+ * LC_CLOCK_BOOTTIME, which goes on during a suspend. Its timer is
  * disarmed until lc_timer_fd_set arms it. It is close-on-exec unless flags
  * has LC_TIMER_FD_INHERIT, and its reads wait for an expiration unless
  * flags has LC_TIMER_FD_NONBLOCK. Another clock or flag gives LC_ERR_INVAL.

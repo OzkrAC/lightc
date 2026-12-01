@@ -256,6 +256,19 @@ lightc keeps no random state: every byte is the kernel's, so a fork copies nothi
 
 A write into the file in place shows in a live map, and a read of a page that a truncation left wholly past the file's end is killed by SIGBUS, as in any map of a file: a program that maps a file that others may change has them replace it by rename. `<lightc/io.h>`'s section Mapped Files gives the rest: the steps, the flags, the errors and what each kind of file gives. `lc_file_map` and `lc_file_unmap` use only the caller's stack, so a signal handler and the child of a raw clone can call them.
 
+## Clocks in milliseconds and a process's start time {#proc}
+
+| Default | Enforced by |
+|---|---|
+| `lc_time_monotonic_ms` and `lc_time_boottime_ms` read `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, in whole milliseconds rounded down, and give 0 when the clock cannot be read, as `lc_time_now_ns` does. The boot clock is the monotonic one plus the time spent suspended, so it is never behind it outside a time namespace, and goes on by at least as much; in one, each clock has its own offset. | `test_time`: `test_monotonic_ms_reads_the_monotonic_clock`, `test_boottime_ms_reads_the_boot_clock`, `test_boottime_runs_ahead_of_monotonic`, `test_boottime_ahead_in_a_time_namespace` |
+| `lc_process_start_time` gives field 22 of `/proc/<pid>/stat`, counting the fields from the last `)` of the line, so a name that holds `) (`, numbers or a newline cannot move it: a child that names itself so with `prctl(PR_SET_NAME)` has a start time of the boot clock between its parent's readings of it around the fork. It is in clock ticks of the reader's time namespace, so a process in one reads its own 3600 s of ticks later than its parent does from outside, where the namespace's boot clock is 3600 s ahead. | `test_time`: `test_start_time_of_a_child_named_with_parens`, `test_boottime_ahead_in_a_time_namespace` |
+| It reads the first 1024 bytes of the file and parses no byte past them. A line with no `)`, fewer than 22 fields, an empty field, or a field 22 that is not a number from 0 to `INT64_MAX` with a space or a newline after it within those bytes, gives `LC_ERR_BADMSG`, never a number cut short. | `test_time`: `test_start_time_parses_after_the_last_paren`, on lines written to a tmpfs on `/proc` in a sandbox |
+| A process that has ended keeps its start time until it is reaped; a pid that `/proc` has no directory for, or whose process is reaped between the open and the read, gives `LC_ERR_SRCH`, and a pid below 0 `LC_ERR_INVAL`. Every other error of the open or the read comes back as it is, and the fd is closed. | `test_time`: `test_start_time_of_a_zombie_and_of_a_process_gone`, and in the faultinject build `test_start_time_errors_of_its_calls` |
+| `lc_proc_path` writes `/proc/<pid>/<name>`, or `/proc/self/<name>` for pid 0, joining name as `lc_path_join` does, and never cuts it: a path that does not fit gives `LC_ERR_NAMETOOLONG` with the length it needs and the empty string, and no byte past the size is written. A `..` in name, an empty name and a pid below 0 give `LC_ERR_INVAL`. | `test_time`: `test_proc_path`, `test_proc_path_refuses`, `test_proc_path_never_cuts_or_overruns` |
+| The four allocate nothing and touch no state of the library, so a signal handler and the child of a raw clone can call them: `lc_proc_path` makes no system call, `lc_process_start_time` makes `openat`, `read` and `close`, and the clocks one `clock_gettime`. | `test_index`: `test_time_h`, `test_process_h` |
+
+`<lightc/time.h>` says which clock to count a lifetime or a wait on, and `<lightc/process.h>` how a start time tells a process from a later one that took its pid.
+
 ## Logging {#logging}
 
 | Default | Enforced by |

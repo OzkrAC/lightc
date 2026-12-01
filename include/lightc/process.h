@@ -168,6 +168,98 @@ typedef struct {
  */
 [[nodiscard]] int32_t lc_wait_status_exit_code(const lc_wait_status *status);
 
+/* --- A process's files in /proc: lc_proc_path and lc_process_start_time --- */
+
+/*
+ * /proc/<pid> is the directory of process pid's files: lc_proc_path writes
+ * the path of one, and lc_process_start_time reads when the process
+ * started from one, its stat file.
+ *
+ * Pid 0 is the caller, as /proc/self. That names it in the pid namespace
+ * of the /proc mounted at /proc, as the pids /proc lists are, which is not
+ * the pid namespace that lc_kernel_get_process_id answers in where a
+ * process has a pid namespace of its own but its parent's /proc. A pid
+ * below 0 gives LC_ERR_INVAL.
+ *
+ * A pid is free again once its process is reaped, and a later process can
+ * take it, so a pid alone does not tell one process from another; its
+ * start time does. A program that keeps a pid with its start time can
+ * check later that the pid still names that process by reading the start
+ * time again: a process that took the pid over started later. The kernel
+ * gives out the pids in turn, so two processes could share a pid and a
+ * start time only if every other pid were given out between their starts,
+ * within one clock tick. A process that has ended but is not yet reaped, a
+ * zombie, keeps its pid and its start time. A pidfd of lc_pidfd_open names
+ * one process whatever becomes of its pid, with no such check, once it is
+ * open.
+ *
+ * Neither function allocates or touches any state of lightc's:
+ * lc_proc_path makes no system call, and lc_process_start_time makes
+ * openat, read and close, on some 1.1 KiB of the caller's stack, so a
+ * signal handler and the child of a raw clone can call both.
+ */
+
+/*
+ * Write into buf the path of the file name in the /proc directory of
+ * process pid: "/proc/<pid>/<name>", or "/proc/self/<name>" for pid 0.
+ *
+ * name is joined to "/proc/<pid>" as lc_path_join of <lightc/path.h> joins
+ * its b, so the slashes at its start are one: "stat" and "/stat" both give
+ * "/proc/<pid>/stat", and "ns/user" gives "/proc/<pid>/ns/user". A ".." in
+ * name, which could lead out of the process's directory, and an empty name
+ * give LC_ERR_INVAL. A NULL name, or "/", gives the directory itself,
+ * "/proc/<pid>".
+ *
+ * The buffer rules are those of <lightc/path.h>: value = the path's
+ * length, without its NUL. A path that does not fit in size bytes with its
+ * NUL is not cut: the error is LC_ERR_NAMETOOLONG, with the length it
+ * needs in value. On any error buf holds the empty string, and a size of 0
+ * writes nothing, so buf may then be NULL, to measure. The directory is of
+ * 16 bytes at most, "/proc/2147483647", so 18 bytes and name's length hold
+ * any path. buf must not overlap name.
+ *
+ * It looks at nothing: the process may have ended, or never been.
+ */
+[[nodiscard]] lc_result lc_proc_path(char *buf, size_t size, int32_t pid, const char *name);
+
+/*
+ * Read when the process pid started: field 22 of /proc/<pid>/stat, in
+ * clock ticks since boot.
+ *
+ * value = the start time, from 0 up. A clock tick is a second divided by
+ * lc_auxv_get(LC_AT_CLKTCK) of <lightc/memory.h>, which is 100 on x86_64
+ * and aarch64, and the clock is CLOCK_BOOTTIME, as lc_time_boottime_ms
+ * reads it in the caller's time namespace: the process has run for
+ * lc_time_boottime_ms() - value * 1000 / ticks_per_second ms, to within a
+ * tick. The overview above says how a start time tells a process from a
+ * later one that took its pid.
+ *
+ * The line's second field is the process's name, in parentheses, which
+ * may hold any byte but NUL, ')', spaces and newlines among them, as a
+ * process can name itself "a) (b" with prctl(PR_SET_NAME). The fields
+ * after the name are numbers and one letter, with no ')', so they are
+ * counted from the last ')' of the line. It reads the first 1024 bytes of
+ * the file, which hold field 22 whatever the name, of fewer than 64 bytes,
+ * and parses no byte past what it read.
+ *
+ * Errors, with value 0:
+ *   LC_ERR_INVAL   pid is below 0; no system call is made.
+ *   LC_ERR_SRCH    /proc has no process pid: it has been reaped, or never
+ *                  was. /proc gives ENOENT for the open of a process that
+ *                  is gone, and ESRCH for the read of one reaped after the
+ *                  open: both are LC_ERR_SRCH. A /proc mounted with
+ *                  hidepid=invisible gives it too, for another user's
+ *                  process, as does a /proc that is not mounted.
+ *   LC_ERR_BADMSG  what it read is no stat line: it has no ')', or fewer
+ *                  than 22 fields, or a field 22 that is not a number from
+ *                  0 to INT64_MAX, as lc_parse_uint64 of <lightc/parse.h>
+ *                  reads one, followed by a space or a newline.
+ *   any other      that of the open or the read, such as LC_ERR_PERM for
+ *                  another user's process where /proc is mounted with
+ *                  hidepid=noaccess, or LC_ERR_MFILE.
+ */
+[[nodiscard]] lc_result lc_process_start_time(int32_t pid);
+
 /* --- Closing fds: lc_close_range and lc_close_all_except --- */
 
 /* Flags for lc_close_range and lc_close_all_except, and for the

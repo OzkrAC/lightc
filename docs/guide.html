@@ -468,3 +468,35 @@ The bits say what the CPU and the kernel allow, not all a kernel needs: AMX's ti
 
 {.source}
 Header: `include/lightc/cpu.h`. Source: `src/cpu.c`. `tests/test_cpu.c` compares the set with `/proc/cpuinfo`, runs an instruction of each feature it has, and takes each tier out; `LIGHTC_TEST_CPU_DISABLE` runs the whole suite with features taken out in `main`.
+
+## Clocks in milliseconds and a process's start time {#proc}
+
+`time.h` reads two clocks in whole milliseconds, for a program that keeps its timeouts so. Both count from boot, and setting the wall clock moves neither.
+
+| Function | Clock |
+|---|---|
+| `lc_time_monotonic_ms()` | `CLOCK_MONOTONIC`, which stops while the machine is suspended: for a wait on work of this machine, as `lc_poll`'s deadlines are |
+| `lc_time_boottime_ms()` | `CLOCK_BOOTTIME`, the same plus the time spent suspended, so it runs ahead of the monotonic clock after a suspend: for a lifetime that a suspend must not stretch, such as a time to live |
+
+Each returns an `int64_t`, which never wraps, and 0 when its clock cannot be read, as `lc_time_now_ns` does: neither fails on the kernels lightc runs on, but a seccomp filter can refuse `clock_gettime`. `LC_CLOCK_BOOTTIME` of `syscall.h` names the boot clock for `lc_time_now_ns` and `lc_timer_fd_create`.
+
+`process.h` reads a process's files in `/proc`:
+
+| Function | Result |
+|---|---|
+| `lc_proc_path(buf, size, pid, name)` | `/proc/<pid>/<name>`, or `/proc/self/<name>` for pid 0, with `name` joined as `lc_path_join` joins, so `"stat"` and `"/stat"` are one; a `NULL` name gives the directory. It never cuts a path that does not fit, and gives `LC_ERR_NAMETOOLONG` with the length it needs, as `path.h` does |
+| `lc_process_start_time(pid)` | field 22 of `/proc/<pid>/stat`, when the process started, in clock ticks of `CLOCK_BOOTTIME` since boot: `lc_auxv_get(LC_AT_CLKTCK)` a second, 100 on x86_64 and aarch64. The fields are counted from the last `)` of the line, as a process can name itself `a) (b`; `LC_ERR_SRCH` once the process is reaped, and `LC_ERR_BADMSG` for a line it cannot read |
+
+A pid is free again once its process is reaped, so a pid alone does not tell one process from a later one that took it. A pid and its start time do:
+
+```c
+lc_result then = lc_process_start_time(pid);   /* kept with pid */
+...
+lc_result now = lc_process_start_time(pid);
+bool same = now.error == 0 && then.error == 0 && now.value == then.value;
+```
+
+A process that has ended but is not yet reaped keeps its start time. Neither function allocates or touches any state of the library, so a signal handler and the child of a raw clone can call both. [Contracts](contracts.html#proc) gives the rules each is held to.
+
+{.source}
+Headers: `include/lightc/time.h`, `process.h`. Source: `src/time.c`, `src/proc.c`.

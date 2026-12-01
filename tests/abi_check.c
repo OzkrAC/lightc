@@ -278,6 +278,8 @@ struct sockaddr {
     X(LC_SIG_BLOCK, SIG_BLOCK) X(LC_SIG_UNBLOCK, SIG_UNBLOCK)               \
     X(LC_SIG_SETMASK, SIG_SETMASK) X(LC_CLOCK_REALTIME, CLOCK_REALTIME)     \
     X(LC_CLOCK_MONOTONIC, CLOCK_MONOTONIC) X(LC_TIMER_ABSTIME, TIMER_ABSTIME) \
+    /* <lightc/syscall.h>: the clock that goes on through a suspend */      \
+    X(LC_CLOCK_BOOTTIME, CLOCK_BOOTTIME)                                    \
     /* <lightc/syscall.h>: getrandom's flags */                             \
     X(LC_GRND_NONBLOCK, GRND_NONBLOCK) X(LC_GRND_INSECURE, GRND_INSECURE)   \
     /* <lightc/signal.h> */                                                 \

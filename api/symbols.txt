@@ -232,7 +232,9 @@ T lc_print_signed
 T lc_print_string
 T lc_print_unsigned
 T lc_probe_kernel
+T lc_proc_path
 T lc_process_spawn
+T lc_process_start_time
 T lc_process_wait
 T lc_process_wait_pid
 T lc_random_bytes
@@ -342,6 +344,7 @@ T lc_thread_join_result
 T lc_thread_live_count
 T lc_thread_min_stack_size
 T lc_thread_start
+T lc_time_boottime_ms
 T lc_time_elapsed_microseconds
 T lc_time_elapsed_milliseconds
 T lc_time_elapsed_nanoseconds
@@ -350,6 +353,7 @@ T lc_time_format_date
 T lc_time_format_iso8601
 T lc_time_format_time
 T lc_time_from_unix
+T lc_time_monotonic_ms
 T lc_time_now
 T lc_time_now_monotonic
 T lc_time_now_ns

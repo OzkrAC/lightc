@@ -732,6 +732,11 @@ static inline lc_sysret lc_kernel_futex_wake(int32_t *addr, int32_t count) {
 #define LC_CLOCK_REALTIME  0
 #define LC_CLOCK_MONOTONIC 1
 
+/* CLOCK_BOOTTIME: CLOCK_MONOTONIC and the time the machine has spent
+ * suspended, so it goes on through a suspend, where CLOCK_MONOTONIC
+ * stops. <lightc/time.h>'s lc_time_boottime_ms reads it. */
+#define LC_CLOCK_BOOTTIME  7
+
 /* lc_kernel_clock_sleep's flag: the time is a deadline on the clock */
 #define LC_TIMER_ABSTIME   1
 

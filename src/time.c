@@ -101,6 +101,17 @@ int64_t lc_time_now_ns(int32_t clock_id) {
     return ts.seconds * 1000000000LL + ts.nanoseconds;
 }
 
+/* lc_time_now_ns gives 0 for a clock it cannot read, which stays 0 here.
+ * Its nanoseconds hold any time the kernel's clocks can: those are signed
+ * 64-bit nanoseconds too. */
+int64_t lc_time_monotonic_ms(void) {
+    return lc_time_now_ns(LC_CLOCK_MONOTONIC) / 1000000;
+}
+
+int64_t lc_time_boottime_ms(void) {
+    return lc_time_now_ns(LC_CLOCK_BOOTTIME) / 1000000;
+}
+
 /* ------------------------------------------------------------------ */
 /* Conversion                                                         */
 /* ------------------------------------------------------------------ */

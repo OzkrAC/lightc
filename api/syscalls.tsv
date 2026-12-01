@@ -492,6 +492,9 @@ lc_process_spawn	setsid	x86_64 aarch64
 lc_process_spawn	unshare	x86_64 aarch64
 lc_process_spawn	waitid	x86_64 aarch64
 lc_process_spawn	write	x86_64 aarch64
+lc_process_start_time	close	x86_64 aarch64
+lc_process_start_time	openat	x86_64 aarch64
+lc_process_start_time	read	x86_64 aarch64
 lc_process_wait	waitid	x86_64 aarch64
 lc_process_wait_pid	waitid	x86_64 aarch64
 lc_random_bytes	getrandom	x86_64 aarch64
@@ -623,9 +626,11 @@ lc_thread_join	futex	x86_64 aarch64
 lc_thread_join	munmap	x86_64 aarch64
 lc_thread_join_result	futex	x86_64 aarch64
 lc_thread_join_result	munmap	x86_64 aarch64
+lc_time_boottime_ms	clock_gettime	x86_64 aarch64
 lc_time_elapsed_microseconds	clock_gettime	x86_64 aarch64
 lc_time_elapsed_milliseconds	clock_gettime	x86_64 aarch64
 lc_time_elapsed_nanoseconds	clock_gettime	x86_64 aarch64
+lc_time_monotonic_ms	clock_gettime	x86_64 aarch64
 lc_time_now	clock_gettime	x86_64 aarch64
 lc_time_now_monotonic	clock_gettime	x86_64 aarch64
 lc_time_now_ns	clock_gettime	x86_64 aarch64
