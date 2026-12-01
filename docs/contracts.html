@@ -29,6 +29,7 @@ What a program built on lightc can count on, and what it must do itself. Each de
 | `thread_local`, constructors and destructors fail the link with a `lightc:` message from the linker script: nothing makes a TLS block or runs `.init_array` and `.fini_array`. Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. | `ci/consumer.sh` |
 | The headers and `liblightc.a` must be of one minor version. Each object compiled with the headers refers to the ABI tag `lc_abi_MAJOR_MINOR`, which only the library of that version defines, so a mix fails to link instead of running with structs of another layout. | `ci/consumer.sh` |
 | Against an install, `LC_STATS` is the library's: `<lightc/config.h>`, which `ninja install` writes, stops a build that sets another. A program built with another `NDEBUG` than the library agrees with it on every struct's layout, as no struct has a field that `NDEBUG` or `LC_STATS` adds. | `ci/consumer.sh`, `regress/ARENA-abi-lcstats` |
+| Conversions of `_Float16` and `__bf16`, and `__builtin_popcount`, `popcountl` and `popcountll`, link: `liblightc.a` defines the helpers of libgcc's that GCC and clang call for them, which [the guide](guide.html#f16) lists. No other helper of libgcc's is there: `long double` arithmetic on aarch64, `__int128` division, and `__builtin_parity` under `-mgeneral-regs-only` on aarch64 fail the link. | `tests/test_compiler_rt.c` |
 
 `_start` passes `main` the environment as its third argument, `int main(int argc, char **argv, char **envp)`: there is no global `environ`.
 

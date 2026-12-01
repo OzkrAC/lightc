@@ -451,6 +451,28 @@ They are functions of `liblightc.a`, as the exponentials are, and `liblightc.a` 
 {.source}
 Header `include/lightc/math.h`, whose functions are each `static inline` but for the exponentials and logarithms, the sines and the cosines, and the functions of `src/math_hyp.c`; the standard names in `src/math_exact.c`, the exponentials and logarithms in `src/math_exp.c`, the sines and cosines in `src/math_trig.c`, and `tanhf`, `erff`, `powf`, `log1pf` and `expm1f` in `src/math_hyp.c`, which builds on the tables and reductions of `src/math_exp.c` through `src/math_internal.h`. `tests/test_math.c` is built twice, as `test_math` and, with `-O3 -ffast-math`, as `test_math_fast`; `tests/test_math_builtins.c` four times, at `-O0` and `-O2`, with and without `-fno-math-errno`.
 
+## 16-bit floats and popcount {#f16}
+
+A program on lightc can use `_Float16` and `__bf16`, as GCC and clang give them, and `__builtin_popcount`, `__builtin_popcountl` and `__builtin_popcountll`, with no header of lightc's. Where the target has no instruction for a conversion or a count, the compiler calls a helper of libgcc's, and a lightc link takes no libgcc, so `liblightc.a` defines these helpers, under libgcc's names and with its signatures, as it defines `memcpy`. No lightc header declares them, and a program never calls them by name.
+
+| Helper | What it does | Called |
+|---|---|---|
+| `__extendhfsf2`, `__truncsfhf2` | `_Float16` to `float`, and back | by GCC and clang on x86_64 without F16C; aarch64's `fcvt` converts |
+| `__extendhfdf2`, `__truncdfhf2` | `_Float16` to `double`, and back | by GCC on x86_64, and `__truncdfhf2` by clang; GCC converts an `int` to a `_Float16` through a `double` |
+| `__extendbfsf2`, `__truncsfbf2` | `__bf16` to `float`, and back | by GCC on both arches, and `__truncsfbf2` by clang on x86_64 |
+| `__truncdfbf2`, `__trunchfbf2` | `double` and `_Float16` to `__bf16` | by GCC on both arches, and `__truncdfbf2` by clang on x86_64; an `int` goes through a `double` |
+| `__popcountdi2` | the bits set in 64 bits | by GCC for each of the three builtins on x86_64 without POPCNT, and on aarch64 under `-mgeneral-regs-only` |
+| `__popcountsi2` | the bits set in 32 bits | libgcc's name on 32-bit targets, which GCC calls on neither arch |
+
+Each conversion gives what IEEE 754 gives in the default rounding mode, as F16C's `vcvtps2ph` and `vcvtph2ps` and aarch64's `fcvt` and `bfcvt` do. A narrowing rounds once, to nearest with ties to even, a `double` directly and not through a `float`, which would round twice; a value half a unit beyond the largest finite one or more is an infinity; a result too small for the smallest subnormal is a zero, and no subnormal is flushed, in either direction. Each zero keeps its sign. A NaN gives a quiet NaN of its sign whose payload is the top bits of its own fraction, so a quiet NaN converts to a wider type and back to its own bits, and a signalling one comes back quiet. The helpers work on the bits, so they round to nearest whatever the rounding mode, and raise no FP flag, where libgcc's honour the mode and raise flags. GCC takes a signalling NaN for a quiet one unless `-fsignaling-nans`: it may fold a conversion and its inverse to nothing, and it converts a `__bf16` to a `float` with a shift in some places, as clang always does, which keeps a signalling NaN signalling.
+
+`liblightc.a` has no other helper of libgcc's: `long double` arithmetic on aarch64, where it is binary128, `__int128` division, the shifts of an `__int128` that GCC makes calls of at `-Os` on aarch64, and `__builtin_parity` under `-mgeneral-regs-only` on aarch64 still fail the link.
+
+`tests/test_compiler_rt.c` converts every one of the 65,536 patterns of each type to `float` and to `double` and back, and floats and doubles on every exponent and around every tie, against a reference written from the definition and, where the CPU has them, against F16C, `fcvt` and `bfcvt`; it counts bits against a count of one bit at a time. It calls the helpers by name and through the conversions and builtins of the language, so it links only if `liblightc.a` defines each one. configure checks with every build, through `tools/math-objects.sh`, that the object of the helpers calls none of them, which a conversion written in C there would.
+
+{.source}
+Source: `src/compiler_rt.c`.
+
 ## Random bytes {#random}
 
 `random.h` draws from the kernel's pool with `getrandom`, for what must not be guessed: temporary names, hash seeds, keys and nonces. lightc keeps no random state of its own, so there is nothing to seed, and a fork copies nothing that two processes would then share. Both functions are `[[nodiscard]]` and return an `lc_result` whose `value` is 0.
