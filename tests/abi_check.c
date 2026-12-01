@@ -512,6 +512,23 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     /* <lightc/assert.h>: an assertion and a panic, which print where and   \
      * end the process by SIGABRT */                                        \
     X(lc_assert) X(lc_panic)                                                \
+    /* <lightc/cpu.h>: the bits of a set of CPU features, which lightc      \
+     * reads from cpuid, XCR0 and the HWCAP bits that src/kernel.h's enum   \
+     * gives, and the bits of each x86-64 level */                          \
+    X(LC_CPU_X86_SSE3) X(LC_CPU_X86_SSSE3) X(LC_CPU_X86_SSE4_1)             \
+    X(LC_CPU_X86_SSE4_2) X(LC_CPU_X86_POPCNT) X(LC_CPU_X86_AVX)             \
+    X(LC_CPU_X86_AVX2) X(LC_CPU_X86_FMA) X(LC_CPU_X86_F16C)                 \
+    X(LC_CPU_X86_BMI2) X(LC_CPU_X86_AVX512F) X(LC_CPU_X86_AVX512BW)         \
+    X(LC_CPU_X86_AVX512DQ) X(LC_CPU_X86_AVX512VL) X(LC_CPU_X86_AVX512_VNNI) \
+    X(LC_CPU_X86_AVX512_BF16) X(LC_CPU_X86_AVX512_FP16)                     \
+    X(LC_CPU_X86_AVX_VNNI) X(LC_CPU_X86_AMX_TILE) X(LC_CPU_X86_AMX_INT8)    \
+    X(LC_CPU_X86_AMX_BF16) X(LC_CPU_X86_ERMS) X(LC_CPU_X86_FSRM)            \
+    X(LC_CPU_AARCH64_FP) X(LC_CPU_AARCH64_ASIMD) X(LC_CPU_AARCH64_FPHP)     \
+    X(LC_CPU_AARCH64_ASIMDHP) X(LC_CPU_AARCH64_ASIMDDP)                     \
+    X(LC_CPU_AARCH64_ASIMDFHM) X(LC_CPU_AARCH64_I8MM)                       \
+    X(LC_CPU_AARCH64_BF16) X(LC_CPU_AARCH64_SVE) X(LC_CPU_AARCH64_SVE2)     \
+    X(LC_CPU_AARCH64_SME) X(LC_CPU_ALL) X(LC_CPU_X86_64_V2_FEATURES)        \
+    X(LC_CPU_X86_64_V3_FEATURES) X(LC_CPU_X86_64_V4_FEATURES)               \
     /* <lightdata/list.h> */                                                \
     X(lc_list_entry) X(lc_list_for_each) X(lc_list_for_each_safe)
 
@@ -995,6 +1012,34 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef MOUNT_ATTR_SIZE_VER0
 #undef MADV_WILLNEED
 
+/*
+ * src/kernel.h's HWCAP_* and HWCAP2_*, the bits of AT_HWCAP and AT_HWCAP2
+ * that cpu.c reads, are enum constants, not macros, as only aarch64's UAPI
+ * has <asm/hwcap.h>: on aarch64 each UAPI value is captured and its macro
+ * #undef'd here, so that the enum gets its names, and compared below.
+ */
+#if defined(__aarch64__)
+#include <asm/hwcap.h>       /* HWCAP_*, HWCAP2_* */
+#define AARCH64_HWCAPS(X)                                                   \
+    X(HWCAP_FP) X(HWCAP_ASIMD) X(HWCAP_FPHP) X(HWCAP_ASIMDHP)               \
+    X(HWCAP_ASIMDDP) X(HWCAP_SVE) X(HWCAP_ASIMDFHM) X(HWCAP2_SVE2)          \
+    X(HWCAP2_I8MM) X(HWCAP2_BF16) X(HWCAP2_SME)
+#define CAPTURE_HWCAP(name) UAPI_##name = (name),
+enum { AARCH64_HWCAPS(CAPTURE_HWCAP) };
+#undef CAPTURE_HWCAP
+#undef HWCAP_FP
+#undef HWCAP_ASIMD
+#undef HWCAP_FPHP
+#undef HWCAP_ASIMDHP
+#undef HWCAP_ASIMDDP
+#undef HWCAP_SVE
+#undef HWCAP_ASIMDFHM
+#undef HWCAP2_SVE2
+#undef HWCAP2_I8MM
+#undef HWCAP2_BF16
+#undef HWCAP2_SME
+#endif
+
 /* src/kernel.h, with its Elf64_* typedefs renamed lightc_Elf64_*, its
  * struct statx renamed lightc_statx, its struct statx_timestamp
  * lightc_statx_timestamp and its struct iovec lightc_iovec */
@@ -1059,6 +1104,12 @@ UAPI_CONSTANTS_X86_64(CHECK)
 #endif
 UAPI_RENAMED(CHECK_AS)
 UAPI_FUNCTIONS(CHECK_FUNCTION)
+#if defined(__aarch64__)
+/* Each side an enum constant of its own enum: compared as numbers. */
+#define CHECK_HWCAP(name) \
+    _Static_assert((long long)(name) == (long long)UAPI_##name, #name " differs from the UAPI value");
+AARCH64_HWCAPS(CHECK_HWCAP)
+#endif
 
 /* --- Syscall numbers --- */
 

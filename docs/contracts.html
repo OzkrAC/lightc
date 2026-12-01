@@ -178,6 +178,18 @@ An answer is that of the moment of the call, and another process can change it r
 
 The answers are the text's. A symlink can lead out of any directory, so a path that these functions place under a root can name a file outside it. To open a path confined to a directory, whatever links it holds, use `lc_openat_in` of `<lightc/io.h>`, which resolves it with `openat2`'s `RESOLVE_IN_ROOT`. `<lightc/path.h>` gives each function's answer for every edge: the empty path, `/`, slashes at the end, `.` and `..`.
 
+## CPU features {#cpu}
+
+| Default | Enforced by |
+|---|---|
+| `lc_cpu_features` gives the features `/proc/cpuinfo` names, by the names `<lightc/cpu.h>` gives each, less what the override took out and what needs a feature the set lacks. | `test_cpu`: `test_features_match_cpuinfo`, on the CI hosts of both arches |
+| A feature that uses wider registers counts only when XCR0 shows the kernel saves them: AVX, AVX-512 and AMX. Each feature the set holds runs an instruction of its own, but AMX_INT8 and AMX_BF16, which need a tile configuration. | `test_cpu`: `test_set_has_the_state_it_needs`, `test_each_feature_runs` |
+| `lc_cpu_x86_64_level` is the highest x86-64 psABI level whose features the CPU has, by the set and by what the set has no bit for; 0 on aarch64. | `test_cpu`: `test_level_agrees_with_features` |
+| The set is fixed by the first read, in any thread, a signal handler or a child of a raw clone, and never changes after: threads that race for the first read agree, a fork child keeps it, and `lc_cpu_features_disable` then fails with `LC_ERR_BUSY` and changes nothing. No call makes a system call or reads the thread pointer. | `test_cpu`: `test_threads_agree_on_the_first_read`, `test_fork_child_gets_the_same_set`, `test_child_without_thread_pointer_fixes_the_set`, `test_clone_vm_child_fixes_the_set_for_its_parent`, `test_signal_handler_fixes_the_set`, `test_override_after_the_set_is_fixed_is_refused`; `test_index`: `test_cpu_h` |
+| The override only takes features out: each with every feature that needs it, and the level follows, so taking out the features of the levels above one leaves that level. A feature the CPU lacks stays out, calls add up, and a bit outside `LC_CPU_ALL` gives `LC_ERR_INVAL` and takes nothing out. | `test_cpu`: `test_override_drops_each_tier`, `test_override_takes_out_what_needs_it`, `test_override_never_adds`, `test_override_calls_add_up`, `test_override_refuses_bits_outside_all` |
+
+lightc reads no environment variable for the override: a program calls `lc_cpu_features_disable` before it first reads the set, and nothing in lightc reads it before `main`. The bits say what the CPU and the kernel allow; AMX's tile data also needs the process to ask Linux for it, which lightc does not do.
+
 ## User namespaces {#userns}
 
 | Default | Enforced by |

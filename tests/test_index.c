@@ -50,6 +50,7 @@
 #include <lightc/userns.h>
 #include <lightc/path.h>
 #include <lightc/parse.h>
+#include <lightc/cpu.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
@@ -1147,6 +1148,19 @@ static void case_lc_parse_duration_ms(void) {
     (void)v;
 }
 
+/* lightc/cpu.h: the suite never reads the set, so the child of each case
+ * fixes it itself: from cpuid and xgetbv on x86_64, and from the auxv that
+ * lightc keeps from startup on aarch64, with no system call. */
+
+static void case_lc_cpu_features(void) { enter(); (void)lc_cpu_features(); }
+static void case_lc_cpu_x86_64_level(void) { enter(); (void)lc_cpu_x86_64_level(); }
+static void case_lc_cpu_features_disable(void) {
+    enter();
+    (void)lc_cpu_features_disable(LC_CPU_X86_AVX2 | LC_CPU_AARCH64_ASIMDDP);
+    (void)lc_cpu_features();
+    (void)lc_cpu_features_disable(0);
+}
+
 /* --- The table --- */
 
 typedef struct {
@@ -1273,6 +1287,7 @@ static const index_case cases[] = {
     CASE(lc_string_contains), CASE(lc_string_has_control),
     CASE(lc_bytes_copy), CASE(lc_bytes_move), CASE(lc_bytes_fill), CASE(lc_bytes_compare),
     CASE(lc_parse_int64), CASE(lc_parse_uint64), CASE(lc_parse_duration_ms),
+    CASE(lc_cpu_features), CASE(lc_cpu_x86_64_level), CASE(lc_cpu_features_disable),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -1292,6 +1307,7 @@ static const char *const covered[] = {
     "lightc/string.h",
     "lightc/parse.h",
     "lightc/assert.h",
+    "lightc/cpu.h",
 };
 
 /* --- Running a case --- */
@@ -1467,6 +1483,7 @@ static void test_random_h(void)   { check_header("lightc/random.h"); }
 static void test_string_h(void)   { check_header("lightc/string.h"); }
 static void test_parse_h(void)    { check_header("lightc/parse.h"); }
 static void test_assert_h(void)   { check_header("lightc/assert.h"); }
+static void test_cpu_h(void)      { check_header("lightc/cpu.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1532,5 +1549,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_string_h);
     TEST_RUN(test_parse_h);
     TEST_RUN(test_assert_h);
+    TEST_RUN(test_cpu_h);
     return test_main();
 }

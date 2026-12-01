@@ -224,6 +224,30 @@ struct iovec {
 #define ARCH_SET_FS 0x1002
 #endif
 
+/* --- Hardware capabilities (<asm/hwcap.h>, aarch64 only), for cpu.c: the
+ * bits of AT_HWCAP and AT_HWCAP2 that <lightc/cpu.h>'s features come from.
+ * Enum constants, not macros: tests/abi_check.c checks each against the
+ * UAPI's on aarch64, the one arch whose UAPI has the header, and
+ * ci/abilint.sh has a list of macros of one arch for x86_64 only. --- */
+
+#if defined(__aarch64__)
+enum {
+    HWCAP_FP       = 1 << 0,
+    HWCAP_ASIMD    = 1 << 1,
+    HWCAP_FPHP     = 1 << 9,
+    HWCAP_ASIMDHP  = 1 << 10,
+    HWCAP_ASIMDDP  = 1 << 20,
+    HWCAP_SVE      = 1 << 22,
+    HWCAP_ASIMDFHM = 1 << 23,
+};
+enum {
+    HWCAP2_SVE2    = 1 << 1,
+    HWCAP2_I8MM    = 1 << 13,
+    HWCAP2_BF16    = 1 << 14,
+    HWCAP2_SME     = 1 << 23,
+};
+#endif
+
 /* --- Signals (<asm/signal.h>), for signal.c --- */
 
 /* SA_RESTORER flag — required on x86_64, not used on aarch64 */

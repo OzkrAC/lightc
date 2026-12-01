@@ -438,3 +438,33 @@ name[16] = '\0';
 
 {.source}
 Header: `include/lightc/random.h`. Source: `src/random.c`.
+
+## CPU features {#cpu}
+
+lightc builds for baseline x86-64 and armv8-a, and runs no IFUNC resolver, so a program that wants AVX2 or dot products compiles each kernel with `__attribute__((target(...)))` and picks one through a function pointer, once, by `lc_cpu_features()` of `cpu.h`. It gives a set of `LC_CPU_X86_*` and `LC_CPU_AARCH64_*` bits, named as Linux names them in `/proc/cpuinfo`, and the same set at every call for the life of the process.
+
+| Arch | Features | Read from |
+|---|---|---|
+| x86_64 | SSE3, SSSE3, SSE4_1, SSE4_2, POPCNT, AVX, AVX2, FMA, F16C, BMI2; AVX512F, AVX512BW, AVX512DQ, AVX512VL, AVX512_VNNI, AVX512_BF16, AVX512_FP16, AVX_VNNI; AMX_TILE, AMX_INT8, AMX_BF16; ERMS, FSRM | `cpuid` leaves 1, 7 (subleaves 0 and 1), 0xD and 0x80000001, and XCR0 by `xgetbv` |
+| aarch64 | FP, ASIMD, FPHP, ASIMDHP, ASIMDDP, ASIMDFHM, I8MM, BF16, SVE, SVE2, SME | `AT_HWCAP` and `AT_HWCAP2`, as `lc_auxv_get` keeps them |
+
+A feature whose registers the kernel must save counts only when XCR0 shows it saves them: bits 1 and 2 for AVX and what builds on it, 5 to 7 for AVX-512, 17 and 18 for AMX, so a VM that hides the AVX-512 state hides AVX-512. A feature also counts only with what it needs, by the table in `<lightc/cpu.h>`: no AVX2 without AVX, no SVE2 without SVE. `lc_cpu_x86_64_level()` gives the x86-64 psABI's level of the set, 1 to 4 for x86-64 to x86-64-v4, and 0 on aarch64; `LC_CPU_X86_64_V2_FEATURES` to `_V4_FEATURES` are the bits each level adds.
+
+```c
+static void (*dot)(const float *, const float *, float *, size_t) = dot_sse2;
+
+int main(void) {
+    /* A run that tests the baseline kernels takes the rest out before the first read. */
+    if (force_baseline && lc_cpu_features_disable(LC_CPU_ALL).error) return 1;
+    lc_cpu_feature_set cpu = lc_cpu_features();
+    if ((cpu & LC_CPU_X86_AVX2) && (cpu & LC_CPU_X86_FMA)) dot = dot_avx2;
+    ...
+}
+```
+
+The first call of `lc_cpu_features` or `lc_cpu_x86_64_level`, in any thread, works the set out and fixes it, with one compare-and-swap; threads that race for it all get what was published. `lc_cpu_features_disable(features)` takes features out before that, with every feature that needs one of them, so that CI can run each tier of a program's kernels on one machine: it never adds one, the level follows, and once the set is fixed it fails with `LC_ERR_BUSY` and changes nothing. lightc reads no environment variable for it; a program that wants one reads its own and calls it first thing in `main`. None of them makes a system call, takes a lock, allocates or reads the thread pointer, so a signal handler and the child of a raw clone can call them; a child of `fork` gets the parent's set, or the features taken out so far.
+
+The bits say what the CPU and the kernel allow, not all a kernel needs: AMX's tile data also needs the process to ask Linux for it with `arch_prctl(ARCH_REQ_XCOMP_PERM)`, and SVE and SME code reads its vector length with `prctl`.
+
+{.source}
+Header: `include/lightc/cpu.h`. Source: `src/cpu.c`. `tests/test_cpu.c` compares the set with `/proc/cpuinfo`, runs an instruction of each feature it has, and takes each tier out; `LIGHTC_TEST_CPU_DISABLE` runs the whole suite with features taken out in `main`.
