@@ -137,6 +137,7 @@ T lc_hashmap_set
 T lc_heap_allocate
 T lc_heap_allocate_zeroed
 T lc_heap_bootstrap_main_tls
+B lc_heap_debug_pages_visited # only without NDEBUG
 T lc_heap_fork_child
 T lc_heap_fork_parent
 T lc_heap_fork_prepare

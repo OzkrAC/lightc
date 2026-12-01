@@ -402,6 +402,18 @@ static void heap_state_broken(const char *message, size_t length) {
 #define HEAP_CHECK_STATE(cond, message) ((void)0)
 #endif
 
+/* A test hook, in debug builds only, which no header declares: the pages
+ * that walks of a thread's page lists have visited, in every thread, so
+ * that tests/heap_policy.h bounds a walk by the pages it visits, not by
+ * its time, which depends on the cache. The allocation walk and
+ * remove_page_from_list count; a walk that a later change adds counts too. */
+#if LC_HEAP_DEBUG
+_Atomic(uint64_t) lc_heap_debug_pages_visited;
+#define HEAP_COUNT_VISIT() atomic_fetch_add_explicit(&lc_heap_debug_pages_visited, 1, memory_order_relaxed)
+#else
+#define HEAP_COUNT_VISIT() ((void)0)
+#endif
+
 [[gnu::const]]
 static uint8_t *segment_data_start(lc_heap_segment *seg) {
     return (uint8_t *)seg + ALLOC_PAGE_SIZE;
@@ -809,6 +821,7 @@ static lc_heap_page *get_fresh_page(uint32_t bucket, int32_t owner_tid) {
 static void remove_page_from_list(lc_heap_page **list_head, lc_heap_page *page) {
     lc_heap_page **pp = list_head;
     while (*pp != NULL) {
+        HEAP_COUNT_VISIT();
         if (*pp == page) {
             *pp = page->next;
             page->next = NULL;
@@ -1312,6 +1325,7 @@ lc_result_ptr lc_heap_allocate(size_t size) {
     /* Walk our page list, drain remote frees, find a page with free blocks */
     lc_heap_page *page = local->pages[bucket];
     while (page != NULL) {
+        HEAP_COUNT_VISIT();
         drain_remote_frees(page);
         if (page->used_count < page->block_count)
             break;

@@ -1,0 +1,1 @@
+-Wl,--wrap=lc_time_start_timer -Wl,--wrap=lc_time_elapsed_nanoseconds

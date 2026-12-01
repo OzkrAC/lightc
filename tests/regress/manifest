@@ -112,3 +112,17 @@ RT-on-crash             gating
 
 # 2.17: the httpd example's defects, folded in one
 EX-httpd-robustness     gating
+
+# 3.1: bench.h's sub-nanosecond resolution
+BENCH-resolution        gating
+
+# 3.1: the heap policy defects of Phase 3, pending until their items fix
+# them. Each program runs its id's guards of tests/heap_policy.h with the
+# gate on; the item that fixes the id marks it gating here, and turns the
+# gate on in tests/heap_policy.h, so test_heap_policy gates it too.
+HEAP-reclaim-thrash     pending
+HEAP-fifo-walk          pending
+HEAP-large-bestfit      pending
+HEAP-large-retention    pending
+HEAP-large-shrink       pending
+HEAP-stats-peak         pending
