@@ -507,6 +507,19 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_LOG_BUFFER_SIZE)                                                   \
     /* <lightc/fault.h>, in the faultinject build */                        \
     X(LC_FAULT_MAX_RULES)                                                   \
+    /* <lightc/format.h>: the one-call formatter, its line's size, and the  \
+     * helpers that make its array of arguments */                          \
+    X(LC_FORMAT) X(LC_FORMAT_ADD) X(LC_PRINT_LINE) X(LC_PRINT_LINE_MAX)     \
+    X(LC_FORMAT_ARG) X(LC_FORMAT_ARGS_) X(LC_FORMAT_LIST_)                  \
+    X(LC_FORMAT_PICK_) X(LC_FORMAT_TOO_MANY_)                               \
+    X(LC_FORMAT_1_) X(LC_FORMAT_2_) X(LC_FORMAT_3_) X(LC_FORMAT_4_)         \
+    X(LC_FORMAT_5_) X(LC_FORMAT_6_) X(LC_FORMAT_7_) X(LC_FORMAT_8_)         \
+    X(LC_FORMAT_9_) X(LC_FORMAT_10_) X(LC_FORMAT_11_) X(LC_FORMAT_12_)      \
+    X(LC_FORMAT_13_) X(LC_FORMAT_14_) X(LC_FORMAT_15_) X(LC_FORMAT_16_)     \
+    X(LC_FORMAT_17_) X(LC_FORMAT_18_) X(LC_FORMAT_19_) X(LC_FORMAT_20_)     \
+    X(LC_FORMAT_21_) X(LC_FORMAT_22_) X(LC_FORMAT_23_) X(LC_FORMAT_24_)     \
+    X(LC_FORMAT_25_) X(LC_FORMAT_26_) X(LC_FORMAT_27_) X(LC_FORMAT_28_)     \
+    X(LC_FORMAT_29_) X(LC_FORMAT_30_) X(LC_FORMAT_31_) X(LC_FORMAT_32_)     \
     /* <lightc/math.h> */                                                   \
     X(lc_isnan) X(lc_isinf) X(lc_isfinite) X(lc_signbit)                    \
     X(LC_INFINITY) X(LC_NAN) X(LC_PI) X(LC_PI_F) X(LC_E) X(LC_E_F)          \

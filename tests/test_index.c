@@ -1124,6 +1124,13 @@ static void case_lc_string_has_control(void) {
     b = lc_string_has_control("web\n", 4);
     (void)b;
 }
+static void case_lc_string_copy(void) {
+    char dst[4];
+    volatile int64_t v;
+    enter();
+    v = lc_string_copy(dst, sizeof dst, "lightc", 6).value;
+    (void)v;
+}
 static void case_lc_bytes_copy(void) { char a[8] = "lightc", b[8]; enter(); (void)lc_bytes_copy(b, a, sizeof a); }
 static void case_lc_bytes_move(void) { char a[8] = "lightc"; enter(); (void)lc_bytes_move(a + 1, a, 6); }
 static void case_lc_bytes_fill(void) { char a[8]; enter(); (void)lc_bytes_fill(a, 0x5a, sizeof a); }
@@ -1305,6 +1312,7 @@ static const index_case cases[] = {
     CASE(lc_string_length), CASE(lc_string_equal), CASE(lc_string_compare), CASE(lc_string_starts_with),
     CASE(lc_string_ends_with), CASE(lc_string_find_byte), CASE(lc_string_find_substring),
     CASE(lc_string_contains), CASE(lc_string_has_control),
+    CASE(lc_string_copy),
     CASE(lc_bytes_copy), CASE(lc_bytes_move), CASE(lc_bytes_fill), CASE(lc_bytes_compare),
     CASE(lc_parse_int64), CASE(lc_parse_uint64), CASE(lc_parse_duration_ms),
     CASE(lc_cpu_features), CASE(lc_cpu_x86_64_level), CASE(lc_cpu_features_disable),

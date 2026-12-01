@@ -98,6 +98,7 @@ T lc_file_unmap
 T lc_file_write_all
 T lc_file_write_all_at
 T lc_file_write_all_flags
+T lc_format_add_args
 T lc_format_add_binary
 T lc_format_add_bool
 T lc_format_add_byte_hex
@@ -118,9 +119,11 @@ T lc_format_add_string_right
 T lc_format_add_text
 T lc_format_add_unsigned
 T lc_format_add_unsigned_padded
+T lc_format_args
 T lc_format_finish
 T lc_format_has_overflow
 T lc_format_length
+T lc_format_print_line
 T lc_format_start
 T lc_free_pages
 T lc_hashmap_contains
@@ -321,6 +324,7 @@ T lc_spinlock_release
 T lc_spinlock_try_acquire
 T lc_string_compare
 T lc_string_contains
+T lc_string_copy
 T lc_string_ends_with
 T lc_string_equal
 T lc_string_find_byte

@@ -176,6 +176,7 @@ lc_file_write_all_flags	renameat2	x86_64 aarch64
 lc_file_write_all_flags	statx	x86_64 aarch64
 lc_file_write_all_flags	unlinkat	x86_64 aarch64
 lc_file_write_all_flags	write	x86_64 aarch64
+lc_format_print_line	write	x86_64 aarch64
 lc_free_pages	munmap	x86_64 aarch64
 lc_hashmap_destroy	arch_prctl	x86_64
 lc_hashmap_destroy	exit_group	x86_64 aarch64

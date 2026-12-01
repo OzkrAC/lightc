@@ -25,10 +25,7 @@ static int32_t log_stress_thread(void *arg) {
     for (int i = 0; i < LOGS_PER_THREAD; i++) {
         lc_log_entry entry;
         lc_log_begin(&entry, LC_LOG_INFO);
-        lc_format_add_text(&entry.fmt, "thread ");
-        lc_format_add_signed(&entry.fmt, id);
-        lc_format_add_text(&entry.fmt, " message ");
-        lc_format_add_signed(&entry.fmt, i);
+        LC_FORMAT_ADD(&entry.fmt, "thread ", id, " message ", i);
         lc_log_commit(&entry);
     }
     return 0;
@@ -51,11 +48,7 @@ int main(int argc, char **argv, char **envp) {
     lc_print_string(STDOUT, S("log_formatted"));
     lc_log_entry entry;
     lc_log_begin(&entry, LC_LOG_INFO);
-    lc_format_add_text(&entry.fmt, "request #");
-    lc_format_add_unsigned(&entry.fmt, 42);
-    lc_format_add_text(&entry.fmt, " took ");
-    lc_format_add_unsigned(&entry.fmt, 7);
-    lc_format_add_text(&entry.fmt, "ms");
+    LC_FORMAT_ADD(&entry.fmt, "request #", 42, " took ", 7, "ms");
     lc_log_commit(&entry);
     say_pass_fail(true);
 
@@ -77,7 +70,7 @@ int main(int argc, char **argv, char **envp) {
     lc_print_string(STDOUT, S("log_filtered_begin"));
     lc_log_begin(&entry, LC_LOG_DEBUG);
     /* This should be a no-op since debug is below min level */
-    lc_format_add_text(&entry.fmt, "this is expensive formatting that gets skipped");
+    LC_FORMAT_ADD(&entry.fmt, "this is expensive formatting that gets skipped");
     lc_log_commit(&entry);
     say_pass_fail(true);
 
@@ -95,8 +88,7 @@ int main(int argc, char **argv, char **envp) {
         lc_log(LC_LOG_INFO, "logged to file");
 
         lc_log_begin(&entry, LC_LOG_WARN);
-        lc_format_add_text(&entry.fmt, "value=");
-        lc_format_add_unsigned(&entry.fmt, 123);
+        LC_FORMAT_ADD(&entry.fmt, "value=", 123);
         lc_log_commit(&entry);
 
         lc_kernel_close_file(log_fd);
@@ -168,11 +160,10 @@ int main(int argc, char **argv, char **envp) {
             ok = all_valid && (line_count == expected_lines);
 
             if (!ok) {
-                lc_print_string(STDOUT, S(" ("));
-                lc_print_signed(STDOUT, line_count);
-                lc_print_string(STDOUT, S("/"));
-                lc_print_signed(STDOUT, expected_lines);
-                lc_print_string(STDOUT, S(" lines)"));
+                char counts[64];
+                lc_result counted = LC_FORMAT(counts, sizeof counts, " (", line_count,
+                                              "/", expected_lines, " lines)");
+                lc_print_string(STDOUT, counts, (size_t)counted.value);
             }
 
             lc_heap_free(data);

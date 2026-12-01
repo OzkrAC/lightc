@@ -280,6 +280,7 @@ The kernel's real page size, captured from `AT_PAGESZ` at startup (`memory.h`). 
 | `lc_bytes_copy(dst, src, n)` | copy `n` bytes |
 | `lc_bytes_fill(dst, byte, n)` | fill `n` bytes |
 | `lc_bytes_compare(a, b, n)` | compare `n` bytes |
+| `lc_string_copy(dst, size, src, len)` | copy `len` bytes and a NUL, cut to fit: [Building text](#format) |
 
 {.source}
 Headers: `include/lightc/result.h`, `lifecycle.h`, `syscall.h`, `types.h`, `version.h`, `string.h`. Source: `src/lifecycle.c`, `src/memory.c`, `arch/<arch>/start.S`, `arch/<arch>/syscall.S`.
@@ -330,6 +331,40 @@ uint16_t port = (uint16_t)r.value;
 
 {.source}
 Headers: `include/lightc/parse.h`, `string.h`. Source: `src/parse.c`, `src/string.c`.
+
+## Building text {#format}
+
+`format.h` builds text from text and values in one call, with no format string. `LC_FORMAT(buf, size, ...)` formats its arguments into a buffer, `LC_PRINT_LINE(fd, ...)` writes them to an fd as one line, and `LC_FORMAT_ADD(&fmt, ...)` adds them to an `lc_format` in progress, as for a list built in a loop. `_Generic` finds each argument's type, and the type how it is formatted, so no format can disagree with its arguments, and a type the table does not name does not compile.
+
+| Argument | Formatted as |
+|---|---|
+| `char *`, `const char *`: a string literal and a `char` array too | its text; `NULL` is `(null)` |
+| `bool` | `true` or `false` |
+| `char` | the character itself |
+| signed and unsigned integers of every width, and enums | decimal |
+| `float`, `double` | as printf's `%f`: six digits after the point, rounded from the double's exact value as glibc rounds, so `0.0078125` is `0.007812` |
+| any other pointer | `0x` and its address in hex |
+
+```c
+char text[64];
+LC_FORMAT(text, sizeof text, "pid ", pid, " exited with ", code);   /* "pid 1234 exited with 0" */
+LC_PRINT_LINE(STDERR, "Error: cannot remove the cgroup ", path, " (errno ", -rc, ")");
+```
+
+A character constant such as `'x'` is an `int` in C, so it formats as `120`: write `"x"` or `(char)'x'`. A comparison is an `int` too, `1` or `0`, and `(bool)(a == b)` gives `true` or `false`. A `uint8_t *` is a pointer, not text. The macros take 1 to 32 arguments, each evaluated once; 33 stop the compile with a static assertion that says so, and a struct or a `long double` stops it at `lc_format_arg_pointer`, with the type in the message.
+
+`LC_FORMAT` gives an `lc_result`: `.value` is the length of the text the buffer holds, without its NUL, which is the length to write, and `.error` is `LC_ERR_NAMETOOLONG` when the text and its NUL did not fit. The text is then cut after `size - 1` bytes, with a NUL still after it, so the buffer always holds a string, and a message need not check. `LC_PRINT_LINE` formats the line in a buffer of `LC_PRINT_LINE_MAX`, 1024 bytes, on the stack, and writes it with one `write`, which a pipe takes whole, so lines from several processes do not mix; a longer line is cut to 1020 bytes and ends in `...` and its newline, with `LC_ERR_NAMETOOLONG`, and a write that fails gives its errno.
+
+`string.h`'s `lc_string_copy(dst, size, src, length)` copies `length` bytes and reads none past them, so `src` needs no NUL, and always ends `dst` with one when `size` is above 0. A text that does not fit is cut to `size - 1` bytes with `LC_ERR_NAMETOOLONG`, and `.value` is always the length `dst` holds, never more. `dst` and `src` may overlap.
+
+```c
+char name[16];
+lc_result r = lc_string_copy(name, sizeof name, field, field_length);
+if (r.error) return r;   /* LC_ERR_NAMETOOLONG: name holds the first 15 bytes */
+```
+
+{.source}
+Headers: `include/lightc/format.h`, `string.h`. Source: `src/format.c`, `src/string.c`.
 
 ## Math {#math}
 

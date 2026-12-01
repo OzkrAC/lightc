@@ -66,3 +66,14 @@ bool lc_string_has_control(const char *text, size_t length) {
     }
     return false;
 }
+
+lc_result lc_string_copy(char *dst, size_t size, const char *src, size_t length) {
+    if (size == 0) return lc_err(LC_ERR_NAMETOOLONG);
+    size_t copied = length < size ? length : size - 1;
+    if (copied > 0) __builtin_memmove(dst, src, copied);
+    dst[copied] = '\0';
+    return (lc_result){
+        .value = (int64_t)copied,
+        .error = copied < length ? LC_ERR_NAMETOOLONG : LC_OK,
+    };
+}
