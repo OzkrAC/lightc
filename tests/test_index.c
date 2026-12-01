@@ -32,6 +32,7 @@
 
 #include "test.h"
 #include <lightc/assert.h>
+#include <lightc/async.h>
 #include <lightc/event.h>
 #include <lightc/heap.h>
 #include <lightc/io.h>
@@ -1161,6 +1162,18 @@ static void case_lc_cpu_features_disable(void) {
     (void)lc_cpu_features_disable(0);
 }
 
+/* lightc/async.h: only lc_async_ring_fd has a case, so the header is not in
+ * covered below. The ring is made before enter(), as making it takes
+ * io_uring_setup and the heap; without io_uring the case calls nothing. */
+static void case_lc_async_ring_fd(void) {
+    lc_result_ptr ring = lc_async_ring_create(4);
+    volatile int32_t fd;
+    enter();
+    if (lc_ptr_is_err(ring)) return;
+    fd = lc_async_ring_fd(ring.value);
+    (void)fd;
+}
+
 /* --- The table --- */
 
 typedef struct {
@@ -1288,6 +1301,8 @@ static const index_case cases[] = {
     CASE(lc_bytes_copy), CASE(lc_bytes_move), CASE(lc_bytes_fill), CASE(lc_bytes_compare),
     CASE(lc_parse_int64), CASE(lc_parse_uint64), CASE(lc_parse_duration_ms),
     CASE(lc_cpu_features), CASE(lc_cpu_x86_64_level), CASE(lc_cpu_features_disable),
+
+    CASE(lc_async_ring_fd),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -1484,6 +1499,8 @@ static void test_string_h(void)   { check_header("lightc/string.h"); }
 static void test_parse_h(void)    { check_header("lightc/parse.h"); }
 static void test_assert_h(void)   { check_header("lightc/assert.h"); }
 static void test_cpu_h(void)      { check_header("lightc/cpu.h"); }
+/* async.h, which is not in covered, has one case: lc_async_ring_fd's. */
+static void test_async_h(void)    { check_header("lightc/async.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1550,5 +1567,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_parse_h);
     TEST_RUN(test_assert_h);
     TEST_RUN(test_cpu_h);
+    TEST_RUN(test_async_h);
     return test_main();
 }

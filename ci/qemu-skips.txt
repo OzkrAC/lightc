@@ -24,12 +24,12 @@ test_lightio    13
 test_syscall    4
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
-# function under one, so its nineteen tests that do skip, one for each
-# header it covers: string.h, path.h, parse.h, assert.h and cpu.h, whose
-# functions make no system call or only end the process, are among them.
-# The twentieth, that every covered function has a case, needs no filter
-# and runs.
-test_index      19
+# function under one, so its twenty tests that do skip, one for each
+# header it covers and one for async.h's lc_async_ring_fd: string.h,
+# path.h, parse.h, assert.h and cpu.h, whose functions make no system call
+# or only end the process, are among them. The twenty-first, that every
+# covered function has a case, needs no filter and runs.
+test_index      20
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'
@@ -165,6 +165,18 @@ regress/HEAP-thread-exit-leak    3
 # qemu-user makes CLONE_VFORK a fork, whose child shares no memory and does
 # not hold its parent, so test_heap's three tests of a vfork skip.
 test_heap                        3
+
+# test_httpd and EX-httpd-robustness start examples/httpd.c's server, which
+# needs io_uring, which qemu-user lacks, so each of their tests that starts
+# one skips, and so does the regress program's test of a short send, which
+# makes a ring: eleven of test_httpd's twelve and six of the regress
+# program's nine. The others run, so neither is in the job's
+# LIGHTC_TEST_ALLOW_SKIP: each one's test of the ports that the server
+# refuses before it makes its ring, and the regress program's tests of the
+# slot race and of build_response, which call the server's functions in
+# the program's own process.
+test_httpd                       11
+regress/EX-httpd-robustness      6
 
 # test_lifecycle's test of a shutdown signal in the init of a pid namespace
 # makes one with unshare(CLONE_NEWUSER | CLONE_NEWPID), which fails in a

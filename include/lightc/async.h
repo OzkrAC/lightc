@@ -61,6 +61,20 @@ typedef struct lc_async_ring lc_async_ring;
  * is taken for the parent. */
 void lc_async_ring_destroy(lc_async_ring *ring);
 
+/* Get the io_uring fd of the ring, for a call of the kernel's on the ring
+ * that this header does not make. The ring keeps it: lc_async_ring_destroy
+ * closes it, so the caller does not.
+ *
+ * One such call is an io_uring_enter with IORING_ENTER_GETEVENTS, a
+ * min_complete of 1 and nothing to submit, which waits for a completion and
+ * touches nothing of the ring's in this process's memory. So a thread can
+ * wait so without the lock under which the threads that share the ring
+ * call the lc_async_* functions, as examples/httpd.c's main thread does,
+ * where lc_async_wait, which submits too, would have to hold it and keep
+ * the others from submitting while it waits; it then takes the lock to
+ * peek. It makes no system call and cannot fail. */
+int32_t lc_async_ring_fd(const lc_async_ring *ring);
+
 /* Queue a read operation. Does not submit to kernel yet.
  * tag: user-defined value returned in the completion result.
  * offset: file offset (-1 for current position). */

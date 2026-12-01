@@ -109,3 +109,6 @@ RT-shutdown-status      gating
 
 # 2.12: the crash trampoline on alternate stacks, lc_assert and lc_panic
 RT-on-crash             gating
+
+# 2.17: the httpd example's defects, folded in one
+EX-httpd-robustness     gating

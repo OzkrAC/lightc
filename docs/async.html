@@ -54,6 +54,15 @@ Create or tear down a ring. `queue_size` is the submission-queue depth (rounded 
 The ring's three mappings, of the submission queue, the completion queue and the entries, are marked `MADV_DONTFORK`, and the call fails with the errno of `madvise` when one cannot be. So a child of `fork` gets no copy of them. A copy was the parent's ring itself, shared: a child that used it took the parent's completions, and its submissions raced the parent's with no lock between the two. Now a call that reads the ring in the child faults, with `SIGSEGV`. The child still inherits the ring's fd, which is [close-on-exec](contracts.html#fds), and with it keeps the ring, and any request in flight on it, alive past the parent's `lc_async_ring_destroy`, which only closes the parent's fd: a program that destroys a ring must first see each of its requests complete, cancelled or not, as `lio_loop_destroy` does, or the kernel may still write into the request's buffer. `lc_async_ring_destroy` in such a child unmaps nothing, as the mappings' addresses may hold what the child has mapped since: it closes the child's copy of the fd and frees the struct. It tells the child by its process id, so a child with its parent's, as one in a new pid namespace of a parent that is pid 1 in its own may be, is taken for the parent. `test_async`'s `test_async_ring_not_in_a_forked_child` checks this.
 :::
 
+:::member{#lc_async_ring_fd}
+```c
+int32_t lc_async_ring_fd(const lc_async_ring *ring);
+```
+The ring's io_uring fd, for a call of the kernel's on the ring that `async.h` does not make. The ring keeps it: `lc_async_ring_destroy` closes it, so the caller does not. One such call is an `io_uring_enter` with `IORING_ENTER_GETEVENTS`, a `min_complete` of 1 and nothing to submit: it waits for a completion and touches nothing of the ring in the process's memory, so a thread can wait so without the lock under which the threads that share a ring call the `lc_async_*` functions, where `lc_async_wait`, which submits too, would have to hold it and keep the others from submitting. `examples/httpd.c`'s main thread waits so, then takes the lock to peek.
+
+**Returns** — the fd. It makes no system call and cannot fail.
+:::
+
 :::member{#lc_async_submit_read}
 ```c
 [[nodiscard]] lc_result lc_async_submit_read (lc_async_ring *ring, int32_t fd, void *buf,

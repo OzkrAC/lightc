@@ -7,6 +7,7 @@ lightc/async.h: typedef struct { ... } lc_async_result;
 lightc/async.h: typedef struct lc_async_ring lc_async_ring;
 lightc/async.h: [[nodiscard]] lc_result_ptr lc_async_ring_create(uint32_t queue_size);
 lightc/async.h: void lc_async_ring_destroy(lc_async_ring *ring);
+lightc/async.h: int32_t lc_async_ring_fd(const lc_async_ring *ring);
 lightc/async.h: [[nodiscard]] lc_result lc_async_submit_raw(lc_async_ring *ring, uint8_t opcode, int32_t fd, uint64_t addr, uint32_t len, uint64_t offset, uint32_t op_flags, uint64_t tag);
 lightc/async.h: [[nodiscard]] lc_result lc_async_submit_read(lc_async_ring *ring, int32_t fd, void *buf, uint32_t count, uint64_t offset, uint64_t tag);
 lightc/async.h: [[nodiscard]] lc_result lc_async_submit_receive(lc_async_ring *ring, int32_t fd, void *buf, uint32_t count, int32_t flags, uint64_t tag);

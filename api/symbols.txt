@@ -40,6 +40,7 @@ T lc_async_get_free_slots
 T lc_async_peek
 T lc_async_ring_create
 T lc_async_ring_destroy
+T lc_async_ring_fd
 T lc_async_submit_raw
 T lc_async_submit_read
 T lc_async_submit_receive

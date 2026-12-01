@@ -265,6 +265,10 @@ void lc_async_ring_destroy(lc_async_ring *ring) {
     lc_heap_free(ring);
 }
 
+int32_t lc_async_ring_fd(const lc_async_ring *ring) {
+    return ring->fd;
+}
+
 /* Internal: prepare an SQE for a read or write operation */
 static lc_result submit_rw(lc_async_ring *ring, uint8_t opcode, int32_t fd,
                            uint64_t addr, uint32_t len, uint64_t offset, uint64_t tag) {
