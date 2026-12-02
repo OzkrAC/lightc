@@ -1656,6 +1656,693 @@ static void test_heap_adopted_page_joins_the_adopters_reserve(void) {
 #endif
 }
 
+/* ===== Full pages, the collect list and orphan lists =====
+ *
+ * The allocation walk moves a page it finds full to its class's full list,
+ * which no walk visits, and a free that makes room in it brings it back:
+ * the owner's own free moves it to the head at once, and the first remote
+ * free queues it, by its block, on the owner's collect list, which the
+ * owner applies when its walk finds no room, before it takes a reserve page,
+ * adopts one or takes a fresh one. A free into a page of a thread that has
+ * exited joins the page's orphan list once one of them has queued the page
+ * on the heap's list of orphan frees. These tests tell pages apart by their
+ * addresses; where the library has the debug heap's counters, they count
+ * the pages the walks visit and the pages in use too, and where it keeps
+ * LC_STATS, the pages given back and the blocks in use. Each uses a class
+ * that no other test allocates from: 1000-byte requests take the 1024-byte
+ * class, 64 blocks a page; 2000, the 2048-byte class, 32 a page; 800, the
+ * 896-byte class, 73 a page; 600, the 640-byte class, 102 a page; 400, the
+ * 448-byte class, 146 a page; 100, the 128-byte class, 512 a page.
+ */
+#define FULL_LIMIT_MS 8000
+
+/* The debug heap's counters (src/heap.c): pages visited by its walks and
+ * collects, and pages held by a class. Without LC_HEAP_DEBUG the library
+ * has neither, and their addresses are NULL. */
+[[gnu::weak]] extern _Atomic(uint64_t) lc_heap_debug_pages_visited;
+[[gnu::weak]] extern _Atomic(int64_t) lc_heap_debug_pages_in_use;
+
+static bool full_counted(void) {
+    return &lc_heap_debug_pages_visited != NULL && &lc_heap_debug_pages_in_use != NULL;
+}
+
+static uint64_t full_visits(void) {
+    return full_counted() ? atomic_load_explicit(&lc_heap_debug_pages_visited, memory_order_relaxed) : 0;
+}
+
+static int64_t full_in_use(void) {
+    return full_counted() ? atomic_load_explicit(&lc_heap_debug_pages_in_use, memory_order_relaxed) : 0;
+}
+
+static uint64_t full_active_allocations(void) {
+    lc_heap_stats stats;
+    lc_heap_get_stats(&stats);
+    return stats.active_allocations;
+}
+
+/* Waits, sleeping, until `flag` is `value`, for FULL_LIMIT_MS at most. */
+static bool full_wait_flag(_Atomic(int32_t) *flag, int32_t value) {
+    int64_t start = lc_time_start_timer();
+    while (atomic_load_explicit(flag, memory_order_acquire) != value) {
+        if (lc_time_elapsed_milliseconds(start) > FULL_LIMIT_MS) return false;
+        lc_time_sleep_microseconds(100);
+    }
+    return true;
+}
+
+/* Fills `pages` fresh pages of `size`, `per_page` blocks each, into
+ * `blocks`: block i is on page i / per_page. The walk of the allocation
+ * that starts each page after the first has moved the page before it,
+ * full, to the full list; the last page, the head, is full. */
+static bool full_fill(void **blocks, size_t size, uint32_t per_page, uint32_t pages) {
+    for (uint32_t i = 0; i < pages * per_page; i++) {
+        lc_result_ptr r = lc_heap_allocate(size);
+        if (lc_ptr_is_err(r)) return false;
+        blocks[i] = r.value;
+        if (i > 0 && same_page(r.value, blocks[i - 1]) != (i % per_page != 0)) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    void   **blocks;
+    uint32_t count;
+} full_remote_frees;
+
+static int32_t full_remote_freer(void *arg) {
+    full_remote_frees *f = arg;
+    for (uint32_t i = 0; i < f->count; i++) lc_heap_free(f->blocks[i]);
+    return 0;
+}
+
+/* Frees `count` blocks from a thread of its own, which the pages' owner is
+ * not, and returns when it has exited. */
+static bool full_free_from_a_thread(void **blocks, uint32_t count) {
+    full_remote_frees f = { blocks, count };
+    lc_thread t;
+    if (lc_is_err(lc_thread_create(&t, full_remote_freer, &f))) return false;
+    lc_thread_join(&t);
+    return true;
+}
+
+#define FL_SIZE   1000
+#define FL_BLOCKS 64
+#define FL_PAGES  16
+
+static void *fl_blocks[(FL_PAGES + 1) * FL_BLOCKS];
+
+/*
+ * The owner's free into a page on the full list moves it to the head in
+ * one step, and the next allocation takes the block just freed, visiting
+ * that page alone; once it is full again, the walk visits it and the page
+ * behind it once, moves both to the full list, and takes a fresh page.
+ */
+static void test_heap_full_page_comes_back_on_a_free_of_its_owner(void) {
+    TEST_REQUIRE(full_fill(fl_blocks, FL_SIZE, FL_BLOCKS, FL_PAGES));
+    void *freed = fl_blocks[3 * FL_BLOCKS + 5];
+    uint64_t v0 = full_visits();
+    lc_heap_free(freed);
+    lc_result_ptr r = lc_heap_allocate(FL_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == freed);
+    fl_blocks[3 * FL_BLOCKS + 5] = r.value;
+    uint64_t v1 = full_visits();
+
+    r = lc_heap_allocate(FL_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    fl_blocks[FL_PAGES * FL_BLOCKS] = r.value;
+    for (uint32_t p = 0; p < FL_PAGES; p++) TEST_ASSERT(!same_page(r.value, fl_blocks[p * FL_BLOCKS]));
+    uint64_t v2 = full_visits();
+
+    /* The new head has room: one page visited, not the sixteen full ones. */
+    r = lc_heap_allocate(FL_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    fl_blocks[FL_PAGES * FL_BLOCKS + 1] = r.value;
+    TEST_ASSERT(same_page(r.value, fl_blocks[FL_PAGES * FL_BLOCKS]));
+    uint64_t v3 = full_visits();
+    if (full_counted()) {
+        TEST_ASSERT_EQ(v1 - v0, (uint64_t)1);
+        TEST_ASSERT_EQ(v2 - v1, (uint64_t)2);
+        TEST_ASSERT_EQ(v3 - v2, (uint64_t)1);
+    }
+    for (uint32_t i = 0; i < FL_PAGES * FL_BLOCKS + 2; i++) lc_heap_free(fl_blocks[i]);
+}
+
+#define CL_SIZE   2000
+#define CL_BLOCKS 32
+#define CL_PAGES  16
+
+static void *cl_blocks[CL_PAGES * CL_BLOCKS];
+
+/*
+ * Another thread's free into a page on the full list queues it on the
+ * owner's collect list: the owner's next allocation that finds no room in
+ * its list applies the list, and takes the block from that page, not from
+ * a fresh one, having visited one page in its walk and one in the collect
+ * rather than every full page. A second free into a queued page goes onto
+ * the page's remote list, which the collect drains too.
+ */
+static void test_heap_remote_free_into_a_full_page_queues_it(void) {
+    TEST_REQUIRE(full_fill(cl_blocks, CL_SIZE, CL_BLOCKS, CL_PAGES));
+    int64_t in_use = full_in_use();
+    void *one[1] = { cl_blocks[5 * CL_BLOCKS + 7] };
+    TEST_REQUIRE(full_free_from_a_thread(one, 1));
+    uint64_t v0 = full_visits();
+    lc_result_ptr r = lc_heap_allocate(CL_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == one[0]);
+    cl_blocks[5 * CL_BLOCKS + 7] = r.value;
+    uint64_t v1 = full_visits();
+
+    void *two[2] = { cl_blocks[9 * CL_BLOCKS + 1], cl_blocks[9 * CL_BLOCKS + 30] };
+    TEST_REQUIRE(full_free_from_a_thread(two, 2));
+    for (int k = 0; k < 2; k++) {
+        r = lc_heap_allocate(CL_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        TEST_ASSERT(r.value == two[k]);   /* the lowest free block first */
+        cl_blocks[9 * CL_BLOCKS + (k == 0 ? 1 : 30)] = r.value;
+    }
+    uint64_t v2 = full_visits();
+    if (full_counted()) {
+        TEST_ASSERT_EQ(v1 - v0, (uint64_t)2);   /* the head, full, then the collect's page */
+        TEST_ASSERT_EQ(v2 - v1, (uint64_t)3);   /* the same, then the head with room */
+        TEST_ASSERT_EQ(full_in_use(), in_use);
+    }
+    for (uint32_t i = 0; i < CL_PAGES * CL_BLOCKS; i++) lc_heap_free(cl_blocks[i]);
+}
+
+/*
+ * A page that leaves the full list and empties goes to the reserve by the
+ * rules of any page. Another thread frees every block of two full pages,
+ * 1 and 2: the first free into each queues it, the others go onto its
+ * remote list. The owner's next allocation finds no room, and the collect
+ * takes page 2's block first, the newest on the list: page 2 goes to the
+ * head, empty, then page 1, which displaces it, and page 2 joins the
+ * reserve. Once page 1 is full again, the next allocation takes page 2
+ * back from the reserve, and no page went back to its segment.
+ */
+static void test_heap_collected_page_that_empties_joins_the_reserve(void) {
+    TEST_REQUIRE(full_fill(cl_blocks, CL_SIZE, CL_BLOCKS, 4));
+    void *page1 = cl_blocks[CL_BLOCKS];
+    void *page2 = cl_blocks[2 * CL_BLOCKS];
+    TEST_REQUIRE(full_free_from_a_thread(&cl_blocks[CL_BLOCKS], 2 * CL_BLOCKS));
+    uint64_t before = pages_reclaimed();
+    int64_t in_use = full_in_use();
+    uint64_t v0 = full_visits();
+    for (uint32_t i = 0; i < CL_BLOCKS; i++) {
+        lc_result_ptr r = lc_heap_allocate(CL_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        TEST_ASSERT(same_page(r.value, page1));
+        cl_blocks[CL_BLOCKS + i] = r.value;
+    }
+    TEST_ASSERT(cl_blocks[CL_BLOCKS] == page1);
+    uint64_t v1 = full_visits();
+    lc_result_ptr r = lc_heap_allocate(CL_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == page2);
+    cl_blocks[2 * CL_BLOCKS] = r.value;
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), before);
+#else
+    (void)before;
+#endif
+    if (full_counted()) {
+        /* The walk's head, then two collected pages; one page a block
+         * after that; and the walk of the last allocation, page 1. */
+        TEST_ASSERT_EQ(v1 - v0, (uint64_t)(3 + CL_BLOCKS - 1));
+        TEST_ASSERT_EQ(full_visits() - v1, (uint64_t)1);
+        TEST_ASSERT_EQ(full_in_use(), in_use);
+    }
+    for (uint32_t i = 0; i < 2 * CL_BLOCKS + 1; i++) lc_heap_free(cl_blocks[i]);
+    for (uint32_t i = 3 * CL_BLOCKS; i < 4 * CL_BLOCKS; i++) lc_heap_free(cl_blocks[i]);
+}
+
+#define EX_SIZE   800
+#define EX_BLOCKS 73
+
+typedef struct {
+    void            *blocks[4 * EX_BLOCKS];
+    bool             ok;
+    _Atomic(int32_t) filled;
+    _Atomic(int32_t) go;
+} full_exit_work;
+
+static int32_t full_exit_worker(void *arg) {
+    full_exit_work *w = arg;
+    w->ok = full_fill(w->blocks, EX_SIZE, EX_BLOCKS, 4);
+    atomic_store_explicit(&w->filled, 1, memory_order_release);
+    (void)full_wait_flag(&w->go, 1);
+    return 0;
+}
+
+/*
+ * A thread's exit applies its collect list and walks its full list. It
+ * fills four pages, and main frees every block of its page 1 and one of
+ * its page 2, each page queued on the thread's collect list by its first
+ * free; then it exits. The exit applies both blocks: page 1, empty, goes
+ * back, and pages 0, 2 and 3, from the full list and the head, are
+ * abandoned with their blocks, which main's frees then give back. Without
+ * the collect at the exit, page 2 would keep a block for good, and page 1
+ * too.
+ */
+static void test_heap_exit_applies_the_collect_list_and_the_full_list(void) {
+    int64_t in_use = full_in_use();
+    uint64_t active = full_active_allocations();
+    uint64_t before = pages_reclaimed();
+    static full_exit_work w;
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, full_exit_worker, &w));
+    bool filled = full_wait_flag(&w.filled, 1) && w.ok;
+    if (filled) {
+        for (uint32_t i = 0; i < EX_BLOCKS; i++) lc_heap_free(w.blocks[EX_BLOCKS + i]);
+        lc_heap_free(w.blocks[2 * EX_BLOCKS]);
+    }
+    atomic_store_explicit(&w.go, 1, memory_order_release);
+    lc_thread_join(&t);
+    TEST_REQUIRE(filled);
+    uint64_t at_exit = pages_reclaimed();
+    for (uint32_t i = 0; i < EX_BLOCKS; i++) lc_heap_free(w.blocks[i]);
+    for (uint32_t i = 2 * EX_BLOCKS + 1; i < 4 * EX_BLOCKS; i++) lc_heap_free(w.blocks[i]);
+#if LC_STATS
+    TEST_ASSERT_EQ(at_exit - before, (uint64_t)1);
+    TEST_ASSERT_EQ(pages_reclaimed() - at_exit, (uint64_t)3);
+    TEST_ASSERT_EQ(full_active_allocations(), active);
+#else
+    (void)at_exit;
+    (void)before;
+    (void)active;
+#endif
+    if (full_counted()) TEST_ASSERT_EQ(full_in_use(), in_use);
+}
+
+#define FK_SIZE   600
+#define FK_BLOCKS 102
+
+typedef struct {
+    void            *blocks[2 * FK_BLOCKS];
+    bool             ok;
+    _Atomic(int32_t) filled;
+    _Atomic(int32_t) done;
+} full_fork_state;
+
+/* Fills two pages, the first on its full list, and holds them until main
+ * is done, then frees what main has not. */
+static int32_t full_fork_holder(void *arg) {
+    full_fork_state *s = arg;
+    s->ok = full_fill(s->blocks, FK_SIZE, FK_BLOCKS, 2);
+    atomic_store_explicit(&s->filled, 1, memory_order_release);
+    (void)full_wait_flag(&s->done, 1);
+    if (s->ok)
+        for (uint32_t i = 0; i < 2 * FK_BLOCKS; i++)
+            if (s->blocks[i] != NULL) lc_heap_free(s->blocks[i]);
+    return 0;
+}
+
+/*
+ * In the child of a fork, the collect list of a thread the child does not
+ * have is applied before its pages are orphaned. The holder's page 0 is on
+ * its full list, and main's free of one of its blocks queues it on the
+ * holder's collect list; in the child, which has no holder, freeing the
+ * page's other blocks gives the page back. Without the hook's apply of
+ * the list, the queued block would keep its bit for good. The holder
+ * waits, holding no lock and starting no thread, from before the fork to
+ * after it. Only builds with LC_STATS count the pages.
+ */
+static void test_heap_fork_child_applies_another_threads_collect_list(void) {
+#if LC_STATS
+    static full_fork_state s;
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, full_fork_holder, &s));
+    bool filled = full_wait_flag(&s.filled, 1) && s.ok;
+    lc_sysret pid = -1;
+    if (filled) {
+        lc_heap_free(s.blocks[17]);
+        pid = lc_kernel_fork();
+        if (pid == 0) {
+            uint64_t before = pages_reclaimed();
+            for (uint32_t i = 0; i < FK_BLOCKS; i++)
+                if (i != 17) lc_heap_free(s.blocks[i]);
+            lc_kernel_exit(pages_reclaimed() == before + 1 ? 0 : 1);
+        }
+        s.blocks[17] = NULL;
+    }
+    int32_t status = fork_exit_status(pid);
+    atomic_store_explicit(&s.done, 1, memory_order_release);
+    lc_thread_join(&t);
+    TEST_REQUIRE(filled);
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(status, 0);
+#endif
+}
+
+typedef struct {
+    void            *block;
+    _Atomic(int32_t) freed;
+    _Atomic(int32_t) done;
+} full_fork_freer_state;
+
+/* Frees main's block, a remote free, and waits until main is done. */
+static int32_t full_fork_freer(void *arg) {
+    full_fork_freer_state *s = arg;
+    lc_heap_free(s->block);
+    atomic_store_explicit(&s->freed, 1, memory_order_release);
+    (void)full_wait_flag(&s->done, 1);
+    return 0;
+}
+
+/*
+ * In the child of a fork, the forking thread keeps its collect list. Main
+ * fills two pages, the first on its full list, and another thread's free
+ * of one of its blocks queues that page on main's collect list; in the
+ * child, the allocation that finds no room collects it, and takes that
+ * block. The freer waits from before the fork to after it.
+ */
+static void test_heap_fork_child_keeps_its_collect_list(void) {
+    static void *blocks[2 * FK_BLOCKS];
+    TEST_REQUIRE(full_fill(blocks, FK_SIZE, FK_BLOCKS, 2));
+    static full_fork_freer_state s;
+    s.block = blocks[40];
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, full_fork_freer, &s));
+    bool freed = full_wait_flag(&s.freed, 1);
+    lc_sysret pid = -1;
+    if (freed) {
+        pid = lc_kernel_fork();
+        if (pid == 0) {
+            lc_result_ptr r = lc_heap_allocate(FK_SIZE);
+            lc_kernel_exit(lc_ptr_is_ok(r) && r.value == blocks[40] ? 0 : 1);
+        }
+    }
+    int32_t status = fork_exit_status(pid);
+    atomic_store_explicit(&s.done, 1, memory_order_release);
+    lc_thread_join(&t);
+    TEST_REQUIRE(freed);
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(status, 0);
+    lc_result_ptr r = lc_heap_allocate(FK_SIZE);   /* and so does the parent */
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == blocks[40]);
+    blocks[40] = r.value;
+    for (uint32_t i = 0; i < 2 * FK_BLOCKS; i++) lc_heap_free(blocks[i]);
+}
+
+#define AD3_SIZE    400
+#define AD3_BLOCKS  146
+#define AD3_QUARTER (AD3_BLOCKS / 4)
+#define AD3_FIRST   50
+
+typedef struct {
+    void *blocks[2 * AD3_BLOCKS];
+    bool  ok;
+} full_adopt_work;
+
+static int32_t full_adopt_worker(void *arg) {
+    full_adopt_work *w = arg;
+    w->ok = full_fill(w->blocks, AD3_SIZE, AD3_BLOCKS, 2);
+    return 0;
+}
+
+/*
+ * A page that was on its owner's full list when the owner exited is
+ * abandoned full, and adopted once a quarter of its blocks are free; the
+ * adopter's own rules hold for it then: its walk moves the page to the
+ * full list once full, and the adopter's free into it brings it back.
+ */
+static void test_heap_adoption_of_a_page_from_the_full_list(void) {
+    static full_adopt_work w;
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, full_adopt_worker, &w));
+    lc_thread_join(&t);
+    TEST_REQUIRE(w.ok);
+    void *page0 = w.blocks[0];
+    void *page1 = w.blocks[AD3_BLOCKS];
+    for (uint32_t i = AD3_FIRST; i < AD3_FIRST + AD3_QUARTER + 1; i++) lc_heap_free(w.blocks[i]);
+    for (uint32_t i = AD3_FIRST; i < AD3_FIRST + AD3_QUARTER + 1; i++) {
+        lc_result_ptr r = lc_heap_allocate(AD3_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        TEST_ASSERT(r.value == w.blocks[i]);   /* adopted, lowest first */
+        w.blocks[i] = r.value;
+    }
+    /* Page 0 is full again, and page 1 has no room: a fresh page. */
+    lc_result_ptr r = lc_heap_allocate(AD3_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    void *fresh = r.value;
+    TEST_ASSERT(!same_page(fresh, page0) && !same_page(fresh, page1));
+    void *freed = w.blocks[AD3_FIRST + 3];
+    lc_heap_free(freed);   /* its own free now, into a page of its full list */
+    r = lc_heap_allocate(AD3_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == freed);
+    w.blocks[AD3_FIRST + 3] = r.value;
+    lc_heap_free(fresh);
+    for (uint32_t i = 0; i < 2 * AD3_BLOCKS; i++) lc_heap_free(w.blocks[i]);
+}
+
+/*
+ * e16_mt_stress, at four threads: two producers allocate tagged blocks of
+ * mixed sizes, large ones too, and free half of them themselves after
+ * checking their tags; the other half they hand, through slots, each to
+ * its consumer, which checks the tag and frees the block, a remote free.
+ * Every block must keep its tag, every handed block be freed, and the
+ * heap hold no more blocks, nor pages, after the threads have exited than
+ * before. The threads yield when they find no slot to use, so that the
+ * test is short on two CPUs too.
+ */
+#define E16_PRODUCERS 2
+#define E16_SLOTS     256
+#define E16_ROUNDS    20000
+
+static _Atomic(uint8_t *) e16_slot[E16_PRODUCERS][E16_SLOTS];
+static _Atomic(int32_t)   e16_producers_done;
+static _Atomic(uint64_t)  e16_bad, e16_handed, e16_consumed;
+static const size_t e16_sizes[] = { 1, 8, 24, 40, 100, 300, 1000, 3000, 4080, 5000, 20000 };
+#define E16_SIZE_COUNT (sizeof e16_sizes / sizeof e16_sizes[0])
+
+static uint8_t e16_tag(int id, size_t size) {
+    return (uint8_t)(id * 16 + (size & 15));
+}
+
+static int32_t e16_producer(void *arg) {
+    int id = (int)(intptr_t)arg;
+    uint64_t seed = 0x9E3779B97F4A7C15ull * (uint64_t)(id + 1);
+    for (int round = 0; round < E16_ROUNDS; round++) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        size_t size = e16_sizes[seed % E16_SIZE_COUNT];
+        lc_result_ptr r = lc_heap_allocate(size);
+        if (lc_ptr_is_err(r)) {
+            atomic_fetch_add(&e16_bad, 1);
+            continue;
+        }
+        uint8_t *p = r.value;
+        uint8_t tag = e16_tag(id, size);
+        lc_bytes_fill(p, tag, size);
+        if (seed & 1) {
+            for (size_t k = 0; k < size; k++) {
+                if (p[k] != tag) {
+                    atomic_fetch_add(&e16_bad, 1);
+                    break;
+                }
+            }
+            lc_heap_free(p);
+            continue;
+        }
+        if (size >= 8) {
+            uint64_t s64 = size;
+            lc_bytes_copy(p, &s64, 8);
+        }
+        uint32_t k = (uint32_t)(seed >> 20) % E16_SLOTS;
+        for (uint32_t tries = 0;; tries++) {
+            uint8_t *expected = NULL;
+            if (atomic_compare_exchange_weak(&e16_slot[id][k], &expected, p)) break;
+            k = (k + 1) % E16_SLOTS;
+            if (tries % E16_SLOTS == E16_SLOTS - 1) (void)lc_syscall0(SYS_sched_yield);
+        }
+        atomic_fetch_add(&e16_handed, 1);
+    }
+    atomic_fetch_add(&e16_producers_done, 1);
+    return 0;
+}
+
+static int32_t e16_consumer(void *arg) {
+    int id = (int)(intptr_t)arg;
+    for (;;) {
+        bool got = false;
+        for (uint32_t k = 0; k < E16_SLOTS; k++) {
+            uint8_t *p = atomic_exchange(&e16_slot[id][k], NULL);
+            if (p == NULL) continue;
+            got = true;
+            size_t size = 1;
+            if (p[0] != e16_tag(id, 1)) {
+                uint64_t s64;
+                lc_bytes_copy(&s64, p, 8);
+                size = (size_t)s64;
+            }
+            if (size > 20000) {
+                atomic_fetch_add(&e16_bad, 1);
+                continue;
+            }
+            uint8_t tag = e16_tag(id, size);
+            for (size_t b = 8; b < size; b++) {
+                if (p[b] != tag) {
+                    atomic_fetch_add(&e16_bad, 1);
+                    break;
+                }
+            }
+            lc_heap_free(p);
+            atomic_fetch_add(&e16_consumed, 1);
+        }
+        if (got) continue;
+        if (atomic_load(&e16_producers_done) == E16_PRODUCERS) {
+            bool any = false;
+            for (uint32_t k = 0; k < E16_SLOTS; k++)
+                if (atomic_load(&e16_slot[id][k]) != NULL) any = true;
+            if (!any) return 0;
+        }
+        (void)lc_syscall0(SYS_sched_yield);
+    }
+}
+
+static void test_heap_e16_cross_thread_stress(void) {
+    int64_t in_use = full_in_use();
+    uint64_t active = full_active_allocations();
+    lc_thread p[E16_PRODUCERS], c[E16_PRODUCERS];
+    for (int i = 0; i < E16_PRODUCERS; i++)
+        TEST_REQUIRE_OK(lc_thread_create(&c[i], e16_consumer, (void *)(intptr_t)i));
+    for (int i = 0; i < E16_PRODUCERS; i++)
+        TEST_REQUIRE_OK(lc_thread_create(&p[i], e16_producer, (void *)(intptr_t)i));
+    for (int i = 0; i < E16_PRODUCERS; i++) lc_thread_join(&p[i]);
+    for (int i = 0; i < E16_PRODUCERS; i++) lc_thread_join(&c[i]);
+    TEST_ASSERT_EQ(atomic_load(&e16_bad), (uint64_t)0);
+    TEST_ASSERT_EQ(atomic_load(&e16_consumed), atomic_load(&e16_handed));
+    TEST_ASSERT(atomic_load(&e16_handed) > E16_ROUNDS / 2);
+#if LC_STATS
+    TEST_ASSERT_EQ(full_active_allocations(), active);
+#else
+    (void)active;
+#endif
+    if (full_counted()) TEST_ASSERT_EQ(full_in_use(), in_use);
+}
+
+/*
+ * Frees from three threads at once into the pages of a thread that has
+ * exited, as 2.6's second review's bench_consumers does in its mode 1:
+ * they go onto the pages' orphan lists, each page queued on the heap's
+ * list of orphan frees by one of them, and every page must come back once
+ * the threads have exited, in each of a few rounds.
+ */
+#define OR_SIZE    100
+#define OR_PER     512
+#define OR_PAGES   32
+#define OR_FREERS  3
+#define OR_ROUNDS  4
+
+static void *or_blocks[OR_PAGES * OR_PER];
+static lc_barrier or_start;
+
+static int32_t or_producer(void *arg) {
+    bool *ok = arg;
+    *ok = full_fill(or_blocks, OR_SIZE, OR_PER, OR_PAGES);
+    return 0;
+}
+
+static int32_t or_freer(void *arg) {
+    intptr_t k = (intptr_t)arg;
+    lc_barrier_wait(&or_start);
+    for (intptr_t i = k; i < OR_PAGES * OR_PER; i += OR_FREERS) lc_heap_free(or_blocks[i]);
+    return 0;
+}
+
+static void test_heap_orphan_frees_from_threads_at_once(void) {
+    int64_t in_use = full_in_use();
+    for (int round = 0; round < OR_ROUNDS; round++) {
+        uint64_t before = pages_reclaimed();
+        bool ok = false;
+        lc_thread producer;
+        TEST_REQUIRE_OK(lc_thread_create(&producer, or_producer, &ok));
+        lc_thread_join(&producer);
+        TEST_REQUIRE(ok);
+        lc_barrier_init(&or_start, OR_FREERS);
+        lc_thread freers[OR_FREERS];
+        for (intptr_t k = 0; k < OR_FREERS; k++)
+            TEST_REQUIRE_OK(lc_thread_create(&freers[k], or_freer, (void *)k));
+        for (int k = 0; k < OR_FREERS; k++) lc_thread_join(&freers[k]);
+#if LC_STATS
+        TEST_ASSERT(pages_reclaimed() - before >= OR_PAGES);
+#else
+        (void)before;
+#endif
+        if (full_counted()) TEST_ASSERT_EQ(full_in_use(), in_use);
+    }
+}
+
+/*
+ * Remote frees into the full pages of a thread that exits as they come:
+ * the owner fills its pages and exits at once, while two threads free its
+ * blocks, so frees queue its pages on its collect list as its exit
+ * disarms them, waits for the frees that are queuing one and applies the
+ * list, and the frees after the exit are orphan frees. Every block must be
+ * freed once and every page come back, in each of the rounds.
+ */
+#define RX_SIZE   100
+#define RX_PER    512
+#define RX_PAGES  8
+#define RX_ROUNDS 20
+
+typedef struct {
+    void            *blocks[RX_PAGES * RX_PER];
+    bool             ok;
+    _Atomic(int32_t) filled;
+} rx_work;
+
+static rx_work rx;
+
+static int32_t rx_owner(void *arg) {
+    (void)arg;
+    rx.ok = full_fill(rx.blocks, RX_SIZE, RX_PER, RX_PAGES);
+    atomic_store_explicit(&rx.filled, 1, memory_order_release);
+    return 0;
+}
+
+/* Waits for the owner's pages with a yield, not a sleep, so that its frees
+ * start as the owner exits. */
+static int32_t rx_freer(void *arg) {
+    intptr_t k = (intptr_t)arg;
+    int64_t start = lc_time_start_timer();
+    while (atomic_load_explicit(&rx.filled, memory_order_acquire) == 0) {
+        if (lc_time_elapsed_milliseconds(start) > FULL_LIMIT_MS) return 1;
+        (void)lc_syscall0(SYS_sched_yield);
+    }
+    if (!rx.ok) return 0;
+    for (intptr_t i = k; i < RX_PAGES * RX_PER; i += 2) lc_heap_free(rx.blocks[i]);
+    return 0;
+}
+
+static void test_heap_remote_frees_race_their_owners_exit(void) {
+    int64_t in_use = full_in_use();
+    uint64_t active = full_active_allocations();
+    for (int round = 0; round < RX_ROUNDS; round++) {
+        atomic_store(&rx.filled, 0);
+        rx.ok = false;
+        lc_thread owner, freers[2];
+        for (intptr_t k = 0; k < 2; k++) TEST_REQUIRE_OK(lc_thread_create(&freers[k], rx_freer, (void *)k));
+        TEST_REQUIRE_OK(lc_thread_create(&owner, rx_owner, NULL));
+        lc_thread_join(&owner);
+        int32_t s0 = lc_thread_join_result(&freers[0]).value;
+        int32_t s1 = lc_thread_join_result(&freers[1]).value;
+        TEST_REQUIRE(rx.ok);
+        TEST_ASSERT_EQ(s0, 0);
+        TEST_ASSERT_EQ(s1, 0);
+    }
+#if LC_STATS
+    TEST_ASSERT_EQ(full_active_allocations(), active);
+#else
+    (void)active;
+#endif
+    if (full_counted()) TEST_ASSERT_EQ(full_in_use(), in_use);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -1743,6 +2430,18 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_exit_gives_back_the_reserve);
     TEST_RUN(test_heap_fork_child_keeps_its_reserve);
     TEST_RUN(test_heap_adopted_page_joins_the_adopters_reserve);
+
+    /* Full pages, the collect list and orphan lists */
+    TEST_RUN(test_heap_full_page_comes_back_on_a_free_of_its_owner);
+    TEST_RUN(test_heap_remote_free_into_a_full_page_queues_it);
+    TEST_RUN(test_heap_collected_page_that_empties_joins_the_reserve);
+    TEST_RUN(test_heap_exit_applies_the_collect_list_and_the_full_list);
+    TEST_RUN(test_heap_fork_child_applies_another_threads_collect_list);
+    TEST_RUN(test_heap_fork_child_keeps_its_collect_list);
+    TEST_RUN(test_heap_adoption_of_a_page_from_the_full_list);
+    TEST_RUN(test_heap_e16_cross_thread_stress);
+    TEST_RUN(test_heap_orphan_frees_from_threads_at_once);
+    TEST_RUN(test_heap_remote_frees_race_their_owners_exit);
 
     return test_main();
 }

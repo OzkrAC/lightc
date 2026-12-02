@@ -68,7 +68,7 @@
 #define POLICY_GATE_RECLAIM_THRASH  1   /* HEAP-reclaim-thrash: 3.4 */
 #endif
 #ifndef POLICY_GATE_FIFO_WALK
-#define POLICY_GATE_FIFO_WALK       0   /* HEAP-fifo-walk: 3.5 */
+#define POLICY_GATE_FIFO_WALK       1   /* HEAP-fifo-walk: 3.5 */
 #endif
 #ifndef POLICY_GATE_LARGE_BESTFIT
 #define POLICY_GATE_LARGE_BESTFIT   0   /* HEAP-large-bestfit: 3.6 */
@@ -760,6 +760,106 @@ typedef struct {
         return;
     }
     fifo_visits_line("LIFO-1M", r1m.visits);
+}
+
+/* --------------------------------------------------------------------
+ * HEAP-fifo-walk's time (3.5): a FIFO pair at 100k and 1M live within 2x
+ * of one at 1k, which the lines FIFO-time-100k and FIFO-time-1M give. The
+ * rounds above are too short for that: 2000 pairs, under a millisecond,
+ * which one preemption or interrupt doubles, and at 1M live they free the
+ * oldest blocks of the first two of some thousand pages, so they never
+ * reach the queue's steady state. These time each live set over
+ * FIFO_TIME_PAIRS pairs, a whole turn of the 1M queue, after a warming
+ * quarter of that, by the thread's CPU time (CLOCK_THREAD_CPUTIME_ID),
+ * which leaves out the time the thread waits while another job holds its
+ * CPU: a window is some 20 to 30 ms in release and 250 ms in debug,
+ * natively, many scheduler ticks. Even so they gate nothing, as 3.5
+ * found the margin too thin under load: beside a ninja -j4 build on the
+ * same 4 CPUs, 20 runs in release reached 1.65x at 1M live (1.14x in
+ * debug), and one of 10 runs of the suite while other jobs shared the
+ * machine measured 2.29x, 39.8 ns a pair at 1M against 17.3 at 1k: the
+ * 1M queue misses the caches at every turn, and its time follows the
+ * memory bandwidth that other jobs take. The page-visit counts above
+ * gate the walk instead. POLICY_GATE_FIFO_TIME turns the gate on.
+ * Before 3.2, the walk of every full page made a FIFO pair at 1M live 59
+ * times slower than at 1k in debug.
+ * -------------------------------------------------------------------- */
+
+#ifndef POLICY_GATE_FIFO_TIME
+#define POLICY_GATE_FIFO_TIME 0
+#endif
+#define FIFO_TIME_PAIRS (1 << 20)
+#define FIFO_TIME_BOUND "<= 2.00x a pair at 1k live"
+/* CLOCK_THREAD_CPUTIME_ID, which no header of lightc names. */
+#define POLICY_CLOCK_THREAD_CPUTIME 3
+
+/* Fills a live set of n blocks of 48 B, and returns the thread's CPU time
+ * of FIFO_TIME_PAIRS FIFO pairs on it, in nanoseconds: 0 when the clock
+ * cannot be read, -1 when an allocation failed. */
+[[maybe_unused]] static int64_t fifo_time_run(size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        lc_result_ptr r = lc_heap_allocate(48);
+        if (lc_ptr_is_err(r)) {
+            for (size_t j = 0; j < i; j++) lc_heap_free(fifo_live[j]);
+            return -1;
+        }
+        fifo_live[i] = r.value;
+    }
+    size_t head = 0;
+    int64_t ns = 0;
+    for (int pass = 0; pass < 2 && ns >= 0; pass++) {
+        size_t pairs = pass == 0 ? FIFO_TIME_PAIRS / 4 : FIFO_TIME_PAIRS;
+        int64_t start = lc_time_now_ns(POLICY_CLOCK_THREAD_CPUTIME);
+        for (size_t k = 0; k < pairs; k++) {
+            lc_heap_free(fifo_live[head]);
+            lc_result_ptr r = lc_heap_allocate(48);
+            if (lc_ptr_is_err(r)) {
+                fifo_live[head] = NULL;
+                ns = -1;
+                break;
+            }
+            fifo_live[head] = r.value;
+            head = head + 1 == n ? 0 : head + 1;
+        }
+        int64_t end = lc_time_now_ns(POLICY_CLOCK_THREAD_CPUTIME);
+        if (ns >= 0) ns = start > 0 && end > start ? end - start : 0;
+    }
+    for (size_t i = 0; i < n; i++) lc_heap_free(fifo_live[i]);
+    return ns;
+}
+
+[[maybe_unused]] static void fifo_time_detail(size_t n, int64_t ns) {
+    _test_print_text("  FIFO 48 B, ");
+    lc_print_unsigned(TEST_FD, n);
+    _test_print_text(" live, over ");
+    lc_print_signed(TEST_FD, FIFO_TIME_PAIRS);
+    _test_print_text(" pairs: ");
+    policy_print_ratio(ns, FIFO_TIME_PAIRS, 2);
+    _test_print_text(" ns a pair of the thread's CPU time\n");
+}
+
+[[maybe_unused]] static void fifo_time_line(const char *name, int64_t ns, int64_t base) {
+    policy_begin(FIFO_ID, name);
+    policy_print_ratio(ns, base, 2);
+    _test_print_text("x the time a pair at 1k live");
+    POLICY_VERDICT(POLICY_GATE_FIFO_TIME, ns <= 2 * base, FIFO_TIME_BOUND, "3.5");
+}
+
+/* e3_fifo's FIFO at 1k, 100k and 1M live, timed over a long window. */
+[[maybe_unused]] static void test_fifo_walk_time(void) {
+    int64_t t1k = fifo_time_run(1000);
+    int64_t t100k = fifo_time_run(100000);
+    int64_t t1m = fifo_time_run(1000000);
+    TEST_REQUIRE(t1k >= 0 && t100k >= 0 && t1m >= 0);
+    if (t1k == 0 || t100k == 0 || t1m == 0) {
+        policy_not_measured(FIFO_ID, "FIFO-time", "the thread's CPU time could not be read");
+        POLICY_NOTHING_MEASURED(POLICY_GATE_FIFO_TIME, "the thread's CPU time could not be read");
+    }
+    fifo_time_detail(1000, t1k);
+    fifo_time_detail(100000, t100k);
+    fifo_time_detail(1000000, t1m);
+    fifo_time_line("FIFO-time-100k", t100k, t1k);
+    fifo_time_line("FIFO-time-1M", t1m, t1k);
 }
 
 /* ====================================================================

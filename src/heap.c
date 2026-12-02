@@ -169,20 +169,22 @@ typedef struct lc_free_node {
  *                   and its memory has been given back with MADV_DONTNEED,
  *                   unless it was never used.
  *   PAGE_OWNED      On its owner's list for its class, local->pages[bucket],
- *                   with owner_tid the owner's thread id. Only the owner
- *                   allocates from it, frees into its bitmap and drains its
- *                   remote frees, without a lock. Another thread that frees
- *                   one of its blocks pushes the block onto remote_free_list.
- *                   The owner's free into a page that was full moves it to
- *                   the head of its list, unlinked by a walk of the list,
- *                   until the full state below makes that O(1).
- *   PAGE_FULL       Not used yet, but for a later change: an owned page
- *                   that the allocation walk found full, moved to the
- *                   owner's full list for its class so that the walk does
- *                   not visit it again. The owner's free into it moves it
- *                   back to the head of its class; a remote free into it
- *                   queues it once on the owner's atomic collect list, which
- *                   the owner drains before it takes a fresh page.
+ *                   the list the allocation walk looks at, with owner_tid
+ *                   the owner's thread id. Only the owner allocates from it,
+ *                   frees into its bitmap and drains its remote frees,
+ *                   without a lock. Another thread that frees one of its
+ *                   blocks pushes the block onto remote_free_list. The
+ *                   owner's free into a page that was full moves it to the
+ *                   head of its list.
+ *   PAGE_FULL       On its owner's full list for its class,
+ *                   local->full[bucket]: an owned page that the allocation
+ *                   walk found full, which no walk visits again until a
+ *                   free makes room in it (see Full pages and the collect
+ *                   list). Only the owner touches it, as an owned page. The
+ *                   owner's free into it moves it back to the head of its
+ *                   class; a remote free into it queues it once on the
+ *                   owner's atomic collect list, which the owner applies
+ *                   before it takes a reserve page or a fresh one.
  *   PAGE_RESERVE    Empty, and kept by its owner instead of going back to its
  *                   segment: an emptied page that is not the head of its
  *                   class, in local->reserve[bucket], at most
@@ -207,9 +209,9 @@ typedef struct lc_free_node {
  *                   blocks are free, and on abandoned_full[bucket] otherwise.
  *                   owner_tid is HEAP_NO_OWNER, which no thread id equals,
  *                   and remote_free_list holds PAGE_ABANDONED_MARK, so a free
- *                   into it pushes nothing onto the page: it is an orphan
- *                   free (below). Only a holder of heap_global_lock touches
- *                   its bitmap, used_count, state or links.
+ *                   into it is an orphan free (below). Only a holder of
+ *                   heap_global_lock touches its bitmap, used_count, state
+ *                   or links.
  *
  * The transitions, and what guards each:
  *
@@ -219,12 +221,23 @@ typedef struct lc_free_node {
  *                       adopt. heap_global_lock. When no segment has a free
  *                       page, heap_new_page maps a new segment with the lock
  *                       released, and links it under the lock.
+ *   OWNED -> FULL       the allocation walk, for a page it finds full once
+ *                       it has drained its remote frees (page_to_full): the
+ *                       owner moves it to the full list and arms it. No
+ *                       lock.
+ *   FULL -> OWNED       a free that makes room in it, applied by the owner:
+ *                       its own free into the page, or the collect of a
+ *                       block that a remote free queued (page_to_head). The
+ *                       page goes to the head of its class's list. No lock.
  *   OWNED -> RESERVE    the owner's free that empties a page other than the
- *                       head of its class's list, or that moves a full page
- *                       to the head in place of an empty one
+ *                       head of its class's list, or that moves a page that
+ *                       was full to the head in place of an empty one
  *                       (maybe_reclaim_page), when the class's reserve has
- *                       room. The owner unlinks the page from its list. No
- *                       lock: no other thread can touch an empty page.
+ *                       room; so too the collect of a block. The owner
+ *                       unlinks the page from its list. No lock: no other
+ *                       thread can touch an empty page. A full page that
+ *                       empties leaves the full list as above first, so it
+ *                       comes here by the same rules.
  *   RESERVE -> OWNED    an allocation that finds no page with a free block in
  *                       its own list takes the newest reserve page of its
  *                       class, before it adopts a page or takes a fresh one,
@@ -237,15 +250,17 @@ typedef struct lc_free_node {
  *                       madvises the page while it is its own still, then
  *                       page_free_mark gives it back to its segment under
  *                       heap_global_lock.
- *   OWNED -> ABANDONED  the owner's exit, for each of its pages that still
- *                       holds a block once its remote frees are drained:
- *                       under heap_global_lock it swaps the page's remote list
- *                       for PAGE_ABANDONED_MARK, frees what the list held, and
+ *   OWNED or FULL       the owner's exit, for each of its pages on either
+ *   -> ABANDONED        list that still holds a block once its collect list
+ *                       is applied and its remote frees are drained: under
+ *                       heap_global_lock it swaps the page's remote list for
+ *                       PAGE_ABANDONED_MARK, frees what the list held, and
  *                       links the page onto the room or the full list.
  *   ABANDONED -> OWNED  adoption: an allocation that finds no page with a
  *                       free block in its own list takes the first page of
  *                       abandoned_room[bucket], before it takes a fresh page,
- *                       and clears the mark. heap_global_lock. A page with
+ *                       clears the mark and frees what the page's orphan
+ *                       list held (below). heap_global_lock. A page with
  *                       fewer than a quarter of its blocks free is not
  *                       adopted: it would give the adopter a few blocks and
  *                       then sit full in its list, where every allocation walk
@@ -258,47 +273,102 @@ typedef struct lc_free_node {
  *                       madvised it (see No system call under a heap lock).
  *                       So does the exit above with a page that the swap
  *                       empties.
- *   OWNED or RESERVE    in the child of a fork (lc_heap_fork_child), for each
- *   -> ABANDONED or     page of a thread other than the one that forked,
- *   FREE                which does not exist in the child: as at that
+ *   OWNED, FULL or      in the child of a fork (lc_heap_fork_child), for each
+ *   RESERVE ->          page of a thread other than the one that forked,
+ *   ABANDONED or FREE   which does not exist in the child: as at that
  *                       thread's exit, with every lock held, a reserve page
  *                       and an empty one through heap_releasing. The forking
- *                       thread's own pages, its reserve pages too, stay its
- *                       own, by its new id.
+ *                       thread's own pages, its full and reserve pages too,
+ *                       stay its own, by its new id.
  *
- * The full state, for a later change, adds OWNED <-> FULL, and the exit is
- * to treat full pages as it treats owned ones.
+ * Full pages and the collect list. The lists of a class, local->pages and
+ * local->full, are doubly linked, through next and prev, so that a page
+ * moves between them, or to the head, in constant time. The allocation
+ * walk drains each page it visits and, finding one full, moves it to the
+ * full list (page_to_full), so that a walk visits a page once each time it
+ * fills, and not once for every allocation while it stays full: with
+ * blocks freed in the order they were allocated, FIFO, the one page with
+ * room is at the end of the list, behind every page that is full
+ * (HEAP-fifo-walk). The owner's free into a full page moves it to the head
+ * of its class (page_to_head), where the next allocation looks first. A
+ * page on the full list is armed: its remote word has REMOTE_FULL, which
+ * the owner put on with a release as it moved the page. The first remote
+ * free into it swaps REMOTE_FULL for REMOTE_QUEUING, in the compare-and-
+ * swap that would have pushed its block, and pushes the block onto the
+ * owner's collect list instead (collect_push): the page is queued once, by
+ * its block, which pins it, as the block's bit is set until it is applied.
+ * Later remote frees push onto the page's list as onto any page's. The
+ * owner applies the collect list (heap_collect) when its walk finds no
+ * room, before it takes a reserve page, adopts one or takes a fresh one:
+ * for each block it takes REMOTE_QUEUING off the page and drains the page's
+ * list, in one atomic, frees the block, and puts the page at the head, or
+ * gives it back if that emptied it, by the rules of any page. So no
+ * collect walks the full list, and a page the walk finds full again is
+ * armed again. The walk counts each page it visits, and the collect each
+ * block, on the debug counter lc_heap_debug_pages_visited; the moves
+ * between lists visit nothing. A page that still has REMOTE_QUEUING when
+ * the walk finds it full again, because its owner's free moved it back
+ * before the collect, goes to the full list unarmed: its block brings it
+ * back. As the flag goes only as the block is applied, a page has at most
+ * one block on the collect list. The exit waits for REMOTE_QUEUING to go
+ * on each of its pages, applying the list as it waits, and takes
+ * REMOTE_FULL off each (page_disarm): after that no free is pushing onto
+ * the list, or can start to, so the local can go. The remote free reads
+ * page->owner, the local to push onto, only between its swap of the flags
+ * and its push, which the exit's wait covers, and touches neither the page
+ * nor the local after its push.
  *
- * Orphan frees. A free into an abandoned page finds PAGE_ABANDONED_MARK on
- * the page's remote list. When heap_global_lock is free, the freeing thread
- * takes it and applies the free itself (orphan_apply): it clears the block's
- * bit, moves the page from the full list to the room list once a quarter of
- * its blocks are free, and gives the page back to its segment when the block
- * was its last. When the lock is taken, the thread pushes the block onto
- * orphan_frees, a lock-free list of blocks, and tries the lock once more.
- * Every holder of the lock applies the list (orphan_collect) before it
- * releases the lock, and looks at it again after (heap_global_unlock), so a
- * free that found the lock taken is applied by the time the thread that
- * held it has released it, with no thread exit or later free needed. No
- * work depends on how many pages are abandoned: an exit costs its own pages
- * and the orphan frees, and an adoption takes the head of a list.
+ * Orphan frees. A free into an abandoned page finds PAGE_ABANDONED_MARK in
+ * the page's remote word. When the word is just the mark, orphan_frees is
+ * empty and heap_global_lock looks free, the freeing thread takes the lock
+ * and applies the free itself (orphan_apply): it clears the block's bit,
+ * moves the page from the full list to the room list once a quarter of its
+ * blocks are free, and gives the page back to its segment when the block
+ * was its last. Otherwise the free goes onto the page's own orphan list,
+ * whose bottom is the mark, by the push of a remote free (remote_free_push).
+ * The push that finds the word just the mark pushes nothing there: it sets
+ * REMOTE_ORPHANED, and puts its block onto orphan_frees, a lock-free list
+ * of blocks (orphan_free); so a page is queued there once, by a block that
+ * pins it, and the frees that come after it push onto the page's list,
+ * with no lock and no global list touched. The apply of a block of the
+ * page swaps the word back to just the mark, which takes the page's orphan
+ * list and the flag, and frees what the list held too: the next free into
+ * the page queues it again. The push onto orphan_frees that made the list
+ * non-empty fences and tries the lock, and applies the list as it
+ * releases it; a push onto a list that held a block returns at once, as
+ * the thread that pushed the first of them, or the holder of the lock it
+ * found taken, applies it. Every holder of the lock applies orphan_frees
+ * (orphan_collect) before it releases the lock, and looks at it again
+ * after (heap_global_unlock), so a free that found the lock taken is
+ * applied by the time the thread that held it has released it, with no
+ * thread exit or later free needed. So frees from many threads into the
+ * pages of a thread that has exited contend per page, as remote frees into
+ * a live thread's pages do, and not on the lock. No work depends on how
+ * many pages are abandoned: an exit costs its own pages and the orphan
+ * frees, and an adoption takes the head of a list and its orphan list.
  *
  * Why no free is lost to an abandoned page: the exiting owner's swap of the
  * remote list for the mark is one atomic exchange. A push either completed
  * before it, and the exchange returned the block, or comes after it, and
  * then its load or its failed compare-and-swap sees the mark. Pushes never
- * replace the mark, and only adoption clears it, under the lock.
+ * replace the mark, and only adoption clears it, under the lock, taking
+ * the page's orphan list in the same exchange. A block on a page's orphan
+ * list was pushed while the word had REMOTE_ORPHANED; the last free to set
+ * that flag before the push has its block applied after it, and that apply
+ * swaps the list out, unless another swap did so first.
  *
  * Why a free cannot race with a reclaim: a block counts in its page's
  * used_count until its bit is cleared, by the page's owner draining its
- * remote list or by orphan_apply. A thread that is freeing a block holds
- * one whose bit is still set, so its page is not empty, nobody reclaims it
- * and its segment stays mapped; once its push onto the page's list has
- * succeeded, or it has seen the mark, it does not touch the page again.
- * A block on orphan_frees keeps its bit too, so its page is not reclaimed
- * before orphan_apply reaches it; if the page has been adopted meanwhile,
- * orphan_apply pushes the block onto its remote list for the new owner. A
- * page whose used_count is 0 has no block for any thread to free.
+ * remote list or collecting it, or by orphan_apply. A thread that is
+ * freeing a block holds one whose bit is still set, so its page is not
+ * empty, nobody reclaims it and its segment stays mapped; once its push
+ * onto the page's list, the owner's collect list or orphan_frees has
+ * succeeded, or it has taken heap_global_lock, it does not touch the page
+ * again. A block on orphan_frees, on a collect list or on a page's list
+ * keeps its bit too, so its page is not reclaimed before it is applied; if
+ * the page has been adopted meanwhile, orphan_apply pushes the block onto
+ * its remote list for the new owner. A page whose used_count is 0 has no
+ * block for any thread to free.
  *
  * Lock order: heap_local_table_lock, then heap_global_lock, then
  * large_cache_lock. A path that holds more than one takes them in that
@@ -332,7 +402,7 @@ typedef struct lc_free_node {
 enum {
     PAGE_FREE = 0,
     PAGE_OWNED,
-    PAGE_FULL,        /* not used yet */
+    PAGE_FULL,
     PAGE_RESERVE,
     PAGE_ABANDONED,
 };
@@ -342,9 +412,30 @@ enum {
  * a page for its own. */
 #define HEAP_NO_OWNER 0
 
-/* What the remote list of an abandoned page holds instead of a list: no
- * block is at address 1. */
-#define PAGE_ABANDONED_MARK ((lc_free_node *)1)
+/*
+ * A page's remote word, remote_free_list: the remote-free list of the page,
+ * a block address, which is a multiple of 16, with flags in its low bits.
+ *
+ *   PAGE_ABANDONED_MARK  the page is abandoned: a free that finds it is
+ *                        an orphan free (see Orphan frees). The list
+ *                        above it is the page's orphan list.
+ *   REMOTE_ORPHANED      with the mark: a free into the abandoned page has
+ *                        queued its block on orphan_frees, whose apply
+ *                        takes the page's orphan list too, and the flag.
+ *   REMOTE_FULL          the page is on its owner's full list, armed: the
+ *                        next remote free into it queues its block on the
+ *                        owner's collect list instead of the page's list
+ *                        (see Full pages and the collect list).
+ *   REMOTE_QUEUING       a remote free took REMOTE_FULL off, and its block
+ *                        is on its way to the owner's collect list, or on
+ *                        it: the owner takes the flag off as it collects
+ *                        the block.
+ */
+#define PAGE_ABANDONED_MARK ((uintptr_t)1)
+#define REMOTE_FULL         ((uintptr_t)2)
+#define REMOTE_QUEUING      ((uintptr_t)4)
+#define REMOTE_ORPHANED     ((uintptr_t)8)
+#define REMOTE_FLAGS        ((uintptr_t)15)
 
 /*
  * owner_tid is read by every thread that frees a block of the page, to tell
@@ -357,17 +448,26 @@ enum {
  * thread's exit wrote HEAP_NO_OWNER, or its pages were reclaimed, before the
  * kernel freed the id, and the kernel's locks around freeing and handing
  * out an id order that store before the new thread's first instruction.
+ *
+ * owner is the owner's local, written with owner_tid, for a remote free that
+ * queues its block on the owner's collect list. Such a free reads it only
+ * once it has swapped REMOTE_FULL for REMOTE_QUEUING, the owner having put
+ * REMOTE_FULL on with a release after it wrote owner; and the page keeps
+ * REMOTE_QUEUING until its owner has collected the block, which its exit
+ * waits for: so no exit, and no change of owner, can come before the push
+ * (see Full pages and the collect list).
  */
 typedef struct lc_heap_page {
     struct lc_heap_page *next;
-    struct lc_heap_page *prev;    /* on an abandoned list only */
+    struct lc_heap_page *prev;    /* on a list of its owner's or an abandoned list */
     uint8_t             *data_start;
     uint32_t             bucket;
     uint16_t             block_count;
     uint16_t             used_count;
     _Atomic(int32_t)     owner_tid;
-    uint32_t             state;   /* PAGE_FREE, PAGE_OWNED, PAGE_RESERVE or PAGE_ABANDONED */
-    _Atomic(lc_free_node *) remote_free_list;
+    uint32_t             state;   /* PAGE_FREE, PAGE_OWNED, PAGE_FULL, PAGE_RESERVE or PAGE_ABANDONED */
+    _Atomic(uintptr_t)   remote_free_list;   /* the remote word, above */
+    struct lc_heap_local *owner;
     uint64_t             bitmap[BITMAP_MAX_WORDS];
 } lc_heap_page;
 
@@ -400,8 +500,13 @@ typedef struct lc_heap_local {
     struct lc_heap_local *next;      /* hash chain, or the spare list; under heap_local_table_lock */
     uint64_t ops;                    /* the thread's allocations and frees, for the purge delay */
     uint64_t purge_at;               /* ops at which a reserve page is due for release; UINT64_MAX for none */
-    lc_heap_page *pages[BUCKET_COUNT]; /* per-bucket page list */
-    lc_heap_reserve_slot reserve[BUCKET_COUNT][HEAP_RESERVE_MAX];  /* empty slots have no page */
+    lc_heap_page *pages[BUCKET_COUNT]; /* per-bucket list of the pages the walk looks at, doubly linked */
+    lc_heap_page *full[BUCKET_COUNT];  /* per-bucket list of full pages, doubly linked */
+    /* The collect list (see Full pages and the collect list), on a cache
+     * line of its own, as other threads write it: a block of each full
+     * page that a remote free queued, linked through its first word. */
+    _Alignas(64) _Atomic(lc_free_node *) collect;
+    _Alignas(64) lc_heap_reserve_slot reserve[BUCKET_COUNT][HEAP_RESERVE_MAX];  /* empty slots have no page */
     void *tls_slots[LC_SLOT_END];    /* lc_tls_get/set's slots, then the library's (internal.h) */
 } lc_heap_local;
 
@@ -519,15 +624,29 @@ static void heap_state_broken(const char *message, size_t length) {
 /* A test hook, in debug builds only, which no header declares: the pages
  * that walks of a thread's page lists have visited, in every thread, so
  * that tests/heap_policy.h bounds a walk by the pages it visits, not by
- * its time, which depends on the cache. The allocation walk and
- * remove_page_from_list count, the latter for a reclaim and for the owner's
- * free that moves a full page to the head; a walk that a later change adds
- * counts too. */
+ * its time, which depends on the cache. The allocation walk counts each
+ * page it looks at, and the owner's collect (heap_collect) each page it
+ * takes off its collect list; a walk that a later change adds counts too.
+ * A move of a page between lists is a step of constant cost, which walks
+ * no list, and does not count. */
 #if LC_HEAP_DEBUG
 _Atomic(uint64_t) lc_heap_debug_pages_visited;
 #define HEAP_COUNT_VISIT() atomic_fetch_add_explicit(&lc_heap_debug_pages_visited, 1, memory_order_relaxed)
 #else
 #define HEAP_COUNT_VISIT() ((void)0)
+#endif
+
+/* A test hook, in debug builds only, which no header declares: the slab
+ * pages that are not free in their segments, those of every thread, its
+ * reserve too, and the abandoned ones. Changed under heap_global_lock, as
+ * a page is taken and given back; a test reads it once the threads it
+ * started have exited, to tell that every page they used went back, as a
+ * free that was lost would keep its page. */
+#if LC_HEAP_DEBUG
+_Atomic(int64_t) lc_heap_debug_pages_in_use;
+#define HEAP_COUNT_PAGES(n) atomic_fetch_add_explicit(&lc_heap_debug_pages_in_use, (n), memory_order_relaxed)
+#else
+#define HEAP_COUNT_PAGES(n) ((void)0)
 #endif
 
 [[gnu::const]]
@@ -617,14 +736,50 @@ static void bitmap_free_block(lc_heap_page *page, void *block_ptr) {
 
 /* --- Remote free list (lock-free CAS push) --- */
 
-/* Push a block onto its page's remote-free list. Returns false, having
- * pushed nothing, when the list holds PAGE_ABANDONED_MARK: the page is
- * abandoned, and the block is for orphan_free instead. A failed CAS reloads
- * the head, so a push that loaded the head before the owner's exit swapped
- * in the mark sees the mark on its retry. */
-static bool remote_free_push(lc_heap_page *page, void *block_ptr) {
+/* The list of a remote word, without its flags. */
+static inline lc_free_node *remote_list(uintptr_t word) {
+    return (lc_free_node *)(word & ~REMOTE_FLAGS);
+}
+
+/*
+ * Queue `node`, a block of `page`, on the collect list of the page's owner,
+ * for the remote free that swapped REMOTE_FULL for REMOTE_QUEUING on the
+ * page (see Full pages and the collect list). The block's bit is still
+ * set, so the page is in use, and the page keeps REMOTE_QUEUING until the
+ * owner has collected the block, which the owner's exit waits for: so the
+ * owner, and its local, are there to read and push onto. Once pushed, the
+ * block can be applied, and the page and the local given back, at any
+ * moment, so the push is the free's last touch of either.
+ */
+[[gnu::noinline]]
+static void collect_push(lc_heap_page *page, lc_free_node *node) {
+    atomic_thread_fence(memory_order_acquire);   /* with the release that set REMOTE_FULL */
+    lc_heap_local *owner = page->owner;
+#ifdef LC_FAULTINJECT
+    /* So that the owner's drains, moves and exit come in between. */
+    lc_chaos_point();
+#endif
+    lc_free_node *head = atomic_load_explicit(&owner->collect, memory_order_relaxed);
+    do {
+        node->next = head;
+    } while (!atomic_compare_exchange_weak_explicit(&owner->collect, &head, node,
+                                                    memory_order_release, memory_order_relaxed));
+}
+
+/* Push a block onto its page's remote-free list, its word `old` as loaded,
+ * or, when the page is on its owner's full list and armed (REMOTE_FULL),
+ * swap the flag for REMOTE_QUEUING and queue the block on the owner's
+ * collect list instead (collect_push), so that the owner finds the page
+ * without walking its full list. An abandoned page's list is its orphan
+ * list, which a push joins once the page is queued on orphan_frees
+ * (REMOTE_ORPHANED); when the word is just the mark, the push sets that
+ * flag instead and returns false, having pushed nothing: the block is for
+ * orphan_free, to queue the page. A failed CAS reloads the word, so a push
+ * that loaded it before the owner's exit swapped in the mark sees the mark
+ * on its retry (see Orphan frees). */
+static bool remote_free_push(lc_heap_page *page, void *block_ptr, uintptr_t old) {
     lc_free_node *node = (lc_free_node *)block_ptr;
-    lc_free_node *old_head = atomic_load_explicit(&page->remote_free_list, memory_order_relaxed);
+    uintptr_t new;
     do {
 #ifdef LC_FAULTINJECT
         /* A chaos point between the load of the head and the CAS, so that
@@ -632,11 +787,24 @@ static bool remote_free_push(lc_heap_page *page, void *block_ptr) {
          * between. */
         lc_chaos_point();
 #endif
-        if (old_head == PAGE_ABANDONED_MARK) return false;
-        node->next = old_head;
+        if (old & PAGE_ABANDONED_MARK) {
+            if (!(old & REMOTE_ORPHANED)) {
+                new = old | REMOTE_ORPHANED;
+            } else {
+                node->next = remote_list(old);
+                new = (uintptr_t)node | (old & REMOTE_FLAGS);
+            }
+        } else if (old & REMOTE_FULL) {
+            new = (old & ~REMOTE_FULL) | REMOTE_QUEUING;
+        } else {
+            node->next = remote_list(old);
+            new = (uintptr_t)node | (old & REMOTE_FLAGS);
+        }
     } while (!atomic_compare_exchange_weak_explicit(
-        &page->remote_free_list, &old_head, node,
+        &page->remote_free_list, &old, new,
         memory_order_release, memory_order_relaxed));
+    if ((old & (PAGE_ABANDONED_MARK | REMOTE_ORPHANED)) == PAGE_ABANDONED_MARK) return false;
+    if (old & REMOTE_FULL) collect_push(page, node);
     return true;
 }
 
@@ -653,17 +821,18 @@ static void drain_list(lc_heap_page *page, lc_free_node *list) {
     }
 }
 
-/* Drain all remote frees back into the bitmap. Called by owner only; an
- * owned page's list never holds the mark. A relaxed load first skips the
- * exchange, which takes the line for writing, when the list is empty, as
- * it is for most pages an allocation walks. A push that the load misses
- * stays on the list for a later drain: its block still counts in
- * used_count, so nothing reclaims the page meanwhile, and an exit's
- * exchange for the mark (page_orphan), which does not skip, frees it. */
+/* Drain all remote frees back into the bitmap, keeping the word's flags.
+ * Called by owner only; an owned page's word never holds the mark. A
+ * relaxed load first skips the atomic and, which takes the line for
+ * writing, when the list is empty, as it is for most pages an allocation
+ * walks. A push that the load misses stays on the list for a later drain:
+ * its block still counts in used_count, so nothing reclaims the page
+ * meanwhile, and an exit's exchange for the mark (page_orphan), which does
+ * not skip, frees it. */
 static void drain_remote_frees(lc_heap_page *page) {
-    if (atomic_load_explicit(&page->remote_free_list, memory_order_relaxed) == NULL) return;
-    drain_list(page, atomic_exchange_explicit(&page->remote_free_list, NULL,
-                                              memory_order_acquire));
+    if (remote_list(atomic_load_explicit(&page->remote_free_list, memory_order_relaxed)) == NULL) return;
+    drain_list(page, remote_list(atomic_fetch_and_explicit(&page->remote_free_list, REMOTE_FLAGS,
+                                                           memory_order_acquire)));
 }
 
 /* --- TLS register access (zero-cost thread-local storage) --- */
@@ -737,11 +906,27 @@ static inline bool heap_lock_try(lc_heap_lock *lock) {
     return true;
 }
 
+/* Whether `lock` looked free, by a plain load: a test before a try that
+ * leaves the lock's line shared while another thread holds it. */
+static inline bool heap_lock_looks_free(lc_heap_lock *lock) {
+    return atomic_load_explicit(&lock->lock.state, memory_order_relaxed) == 0;
+}
+
 static inline void heap_lock_release(lc_heap_lock *lock) {
 #if LC_HEAP_DEBUG
     atomic_store_explicit(&lock->holder, NULL, memory_order_relaxed);
 #endif
     lc_spinlock_release(&lock->lock);
+}
+
+/* One turn of a wait on another thread's few steps: a hint to the CPU, and
+ * no system call. */
+static inline void heap_spin_pause(void) {
+#if defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
 }
 
 /*
@@ -943,10 +1128,12 @@ static void page_free_mark(lc_heap_page *page) {
     page->used_count = 0;
     page->state = PAGE_FREE;
     atomic_store_explicit(&page->owner_tid, HEAP_NO_OWNER, memory_order_relaxed);
+    page->owner = NULL;
     page->next = NULL;
     page->prev = NULL;
-    atomic_store_explicit(&page->remote_free_list, NULL, memory_order_relaxed);
+    atomic_store_explicit(&page->remote_free_list, 0, memory_order_relaxed);
     stat_track_page_reclaim();
+    HEAP_COUNT_PAGES(-1);
 
     lc_heap_segment *seg = (lc_heap_segment *)((uintptr_t)page->data_start & SEGMENT_ALIGN_MASK);
     seg->used_page_count--;
@@ -1018,15 +1205,17 @@ static lc_heap_segment *segment_map(void) {
         seg->pages[i].used_count = 0;
         seg->pages[i].state = PAGE_FREE;
         atomic_init(&seg->pages[i].owner_tid, HEAP_NO_OWNER);
-        atomic_init(&seg->pages[i].remote_free_list, NULL);
+        atomic_init(&seg->pages[i].remote_free_list, 0);
+        seg->pages[i].owner = NULL;
     }
 
     return seg;
 }
 
-/* Initialize a page for a bucket. Does NOT add to any list. */
+/* Initialize a page for a bucket, owned by the thread of `owner`. Does NOT
+ * add to any list. Caller holds heap_global_lock. */
 static lc_heap_page *page_init_for_bucket(lc_heap_segment *seg, uint32_t page_idx,
-                                          uint32_t bucket, int32_t owner_tid) {
+                                          uint32_t bucket, lc_heap_local *owner) {
     lc_heap_page *page = &seg->pages[page_idx];
     size_t block_size = bucket_block_sizes[bucket];
 
@@ -1034,8 +1223,10 @@ static lc_heap_page *page_init_for_bucket(lc_heap_segment *seg, uint32_t page_id
     page->block_count = (uint16_t)(ALLOC_PAGE_SIZE / block_size);
     page->used_count = 0;
     page->state = PAGE_OWNED;
-    atomic_store_explicit(&page->owner_tid, owner_tid, memory_order_relaxed);
-    atomic_store_explicit(&page->remote_free_list, NULL, memory_order_relaxed);
+    atomic_store_explicit(&page->owner_tid, owner->tid, memory_order_relaxed);
+    page->owner = owner;
+    atomic_store_explicit(&page->remote_free_list, 0, memory_order_relaxed);
+    HEAP_COUNT_PAGES(1);
 
     uint32_t words_needed = (page->block_count + 63) / 64;
     for (uint32_t i = 0; i < words_needed; i++)
@@ -1051,16 +1242,16 @@ static lc_heap_page *page_init_for_bucket(lc_heap_segment *seg, uint32_t page_id
     return page;
 }
 
-/* A free page of a segment on all_segments, now owned by `owner_tid` for
- * `bucket`, or NULL when every page of them is in use. Caller holds
- * heap_global_lock. */
-static lc_heap_page *get_free_page(uint32_t bucket, int32_t owner_tid) {
+/* A free page of a segment on all_segments, now owned by the thread of
+ * `owner` for `bucket`, or NULL when every page of them is in use. Caller
+ * holds heap_global_lock. */
+static lc_heap_page *get_free_page(uint32_t bucket, lc_heap_local *owner) {
     for (lc_heap_segment *seg = all_segments; seg != NULL; seg = seg->next) {
         if (seg->used_page_count < seg->page_count) {
             for (uint32_t i = 0; i < seg->page_count; i++) {
                 if (seg->pages[i].bucket == BUCKET_NONE) {
                     seg->used_page_count++;
-                    return page_init_for_bucket(seg, i, bucket, owner_tid);
+                    return page_init_for_bucket(seg, i, bucket, owner);
                 }
             }
         }
@@ -1068,18 +1259,22 @@ static lc_heap_page *get_free_page(uint32_t bucket, int32_t owner_tid) {
     return NULL;
 }
 
-/* Remove a page from a thread-local page list. */
-static void remove_page_from_list(lc_heap_page **list_head, lc_heap_page *page) {
-    lc_heap_page **pp = list_head;
-    while (*pp != NULL) {
-        HEAP_COUNT_VISIT();
-        if (*pp == page) {
-            *pp = page->next;
-            page->next = NULL;
-            return;
-        }
-        pp = &(*pp)->next;
-    }
+/* The page lists: a thread's lists of each class, local->pages and
+ * local->full, and the abandoned lists, each doubly linked through `next`
+ * and `prev`, so that a page leaves one in a step of constant cost. */
+static void page_list_push(lc_heap_page **head, lc_heap_page *page) {
+    page->prev = NULL;
+    page->next = *head;
+    if (*head != NULL) (*head)->prev = page;
+    *head = page;
+}
+
+static void page_list_unlink(lc_heap_page **head, lc_heap_page *page) {
+    if (page->prev != NULL) page->prev->next = page->next;
+    else *head = page->next;
+    if (page->next != NULL) page->next->prev = page->prev;
+    page->next = NULL;
+    page->prev = NULL;
 }
 
 /* --- The reserve and its purge (see Page states) --- */
@@ -1193,11 +1388,153 @@ static void maybe_reclaim_page(lc_heap_local *local, lc_heap_page *page) {
     uint32_t bucket = page->bucket;
     if (local->pages[bucket] == page) return;  /* keep the head page */
 
-    remove_page_from_list(&local->pages[bucket], page);
+    /* An empty page is on the list the walk looks at: one on the full list
+     * is full, and the free that makes room in one moves it off. */
+    HEAP_CHECK_STATE(page->state == PAGE_OWNED, "lightc: heap page emptied on its full list\n");
+    page_list_unlink(&local->pages[bucket], page);
     if (reserve_add(local, page)) return;
     page->state = PAGE_RESERVE;   /* on its way back, out of the reserve */
     page->next = NULL;
     pages_release(page);
+}
+
+/* --- Full pages and the collect list (see Full pages and the collect list) --- */
+
+/*
+ * OWNED -> FULL: `page`, which the allocation walk found full once its
+ * remote frees were drained, leaves the list the walk looks at for its
+ * class's full list, armed (REMOTE_FULL) so that the next remote free into
+ * it queues it on the collect list. A page whose word has REMOTE_QUEUING
+ * still has a block on the collect list, or on its way there, from before
+ * its owner's free moved it back: it goes unarmed, as that block will
+ * bring it back. Returns the page the walk is
+ * to look at next: the one after it, or the page itself when a remote free
+ * came in since the drain, which the walk then drains and uses. Owner
+ * only; the release orders the owner's write of page->owner before the
+ * flag, for the remote free that takes it off.
+ */
+[[gnu::noinline]]
+static lc_heap_page *page_to_full(lc_heap_local *local, lc_heap_page *page) {
+    uintptr_t old = atomic_load_explicit(&page->remote_free_list, memory_order_relaxed);
+    for (;;) {
+        if (remote_list(old) != NULL) return page;
+        if (old & REMOTE_QUEUING) break;
+        if (atomic_compare_exchange_weak_explicit(&page->remote_free_list, &old, old | REMOTE_FULL,
+                                                  memory_order_release, memory_order_relaxed))
+            break;
+    }
+    lc_heap_page *next = page->next;
+    page_list_unlink(&local->pages[page->bucket], page);
+    page_list_push(&local->full[page->bucket], page);
+    page->state = PAGE_FULL;
+    return next;
+}
+
+/*
+ * Put `page`, which has a free block now, at the head of its class's list,
+ * where the next allocation of its class looks first: from the full list,
+ * FULL -> OWNED, disarmed, or from further down the list. The head it
+ * displaces goes through maybe_reclaim_page: an empty one goes to the
+ * reserve, or back to its segment when the reserve is full, as any other
+ * emptied page does. Kept in the list, it would stay empty there for good,
+ * as no free can come into it, and freeing every block of a class in the
+ * order it was allocated, or the reverse, would keep every page it had
+ * used. Each step is of constant cost: the lists are doubly linked. Owner
+ * only.
+ */
+static void page_to_head(lc_heap_local *local, lc_heap_page *page) {
+    uint32_t bucket = page->bucket;
+    lc_heap_page **head = &local->pages[bucket];
+    if (page->state == PAGE_FULL) {
+        page_list_unlink(&local->full[bucket], page);
+        /* A remote free may have taken the flag off already, to queue the
+         * page: its block then finds the page here. */
+        atomic_fetch_and_explicit(&page->remote_free_list, ~REMOTE_FULL, memory_order_relaxed);
+        page->state = PAGE_OWNED;
+    } else {
+        if (*head == page) return;
+        page_list_unlink(head, page);
+    }
+    lc_heap_page *displaced = *head;
+    page_list_push(head, page);
+    if (displaced != NULL) maybe_reclaim_page(local, displaced);
+}
+
+/* Take a collected block's page's REMOTE_QUEUING off, and drain its
+ * remote list, in one atomic: a free into the page from now on pushes onto
+ * the list, or, once the page is full and armed again, queues it again.
+ * Owner only. */
+static void collect_page(lc_heap_page *page) {
+    drain_list(page, remote_list(atomic_fetch_and_explicit(&page->remote_free_list,
+                                                           REMOTE_FLAGS & ~REMOTE_QUEUING,
+                                                           memory_order_acquire)));
+}
+
+/*
+ * Apply the frees that remote frees into full pages queued on `local`'s
+ * collect list: for each block, drain its page's remote list and take its
+ * REMOTE_QUEUING off (collect_page), free the block into the bitmap, and
+ * put the page at the head of its class's list (page_to_head), or, if a
+ * free of the owner's has moved it back already, reclaim it if that
+ * emptied it. A page that empties so leaves the full list as any other: at
+ * the head it is kept, and the next page this puts there displaces it to
+ * the reserve. Each block is of a page of the owner's, OWNED or FULL: its
+ * bit is set until this applies it, so the page is in use. Owner only; the
+ * acquire takes the blocks' links and the pushes onto their pages' lists
+ * before them.
+ */
+[[gnu::noinline]]
+static void heap_collect(lc_heap_local *local) {
+    lc_free_node *list = atomic_exchange_explicit(&local->collect, NULL, memory_order_acquire);
+    while (list != NULL) {
+        lc_free_node *next = list->next;   /* the bitmap free may reuse the block */
+        lc_heap_page *page = page_from_pointer(list);
+        HEAP_COUNT_VISIT();
+        HEAP_CHECK_STATE((page->state == PAGE_FULL || page->state == PAGE_OWNED) && page->owner == local,
+                         "lightc: heap block queued on a collect list not its page's owner's\n");
+        collect_page(page);
+        bitmap_free_block(page, list);
+        if (page->state == PAGE_FULL) page_to_head(local, page);
+        else maybe_reclaim_page(local, page);
+        list = next;
+    }
+}
+
+/* For a thread's exit: apply the blocks on `local`'s collect list, taking
+ * each page's REMOTE_QUEUING off, and leave the pages where they are, for
+ * the exit to sort. */
+static void collect_at_exit(lc_heap_local *local) {
+    lc_free_node *list = atomic_exchange_explicit(&local->collect, NULL, memory_order_acquire);
+    while (list != NULL) {
+        lc_free_node *next = list->next;
+        lc_heap_page *page = page_from_pointer(list);
+        collect_page(page);
+        bitmap_free_block(page, list);
+        list = next;
+    }
+}
+
+/* For a thread's exit: wait until no remote free is queuing `page`
+ * (REMOTE_QUEUING), collecting meanwhile, as the flag goes only once the
+ * block is collected, then take REMOTE_FULL off it, so that no free into
+ * it queues it again. Once its pages are all disarmed so, no free is
+ * pushing onto the collect list, or can start to. The wait is for a remote
+ * free's few steps between its swap of the flags and its push. Owner
+ * only, with no lock held. */
+static void page_disarm(lc_heap_local *local, lc_heap_page *page) {
+    uintptr_t old = atomic_load_explicit(&page->remote_free_list, memory_order_acquire);
+    for (;;) {
+        if (old & REMOTE_QUEUING) {
+            collect_at_exit(local);
+            heap_spin_pause();
+            old = atomic_load_explicit(&page->remote_free_list, memory_order_acquire);
+            continue;
+        }
+        if (!(old & REMOTE_FULL)) return;
+        if (atomic_compare_exchange_weak_explicit(&page->remote_free_list, &old, old & ~REMOTE_FULL,
+                                                  memory_order_acquire, memory_order_acquire))
+            return;
+    }
 }
 
 /* --- The pages of threads that have exited --- */
@@ -1215,46 +1552,36 @@ static lc_heap_page **abandoned_list(const lc_heap_page *page) {
     return page_has_room(page) ? &abandoned_room[page->bucket] : &abandoned_full[page->bucket];
 }
 
-static void abandoned_link(lc_heap_page **head, lc_heap_page *page) {
-    page->prev = NULL;
-    page->next = *head;
-    if (*head != NULL) (*head)->prev = page;
-    *head = page;
-}
-
-static void abandoned_unlink(lc_heap_page **head, lc_heap_page *page) {
-    if (page->prev != NULL) page->prev->next = page->next;
-    else *head = page->next;
-    if (page->next != NULL) page->next->prev = page->prev;
-    page->next = NULL;
-    page->prev = NULL;
-}
-
-/* OWNED -> ABANDONED: the owner is exiting and `page` still holds a block,
- * and its remote list holds the mark. Caller holds heap_global_lock, and has
- * unlinked the page from its owner's list. */
+/* OWNED or FULL -> ABANDONED: the owner is exiting and `page` still holds
+ * a block, and its remote word is the mark. Caller holds heap_global_lock,
+ * and has unlinked the page from its owner's list. */
 static void page_abandon(lc_heap_page *page) {
-    HEAP_CHECK_STATE(page->state == PAGE_OWNED, "lightc: heap page abandoned twice\n");
+    HEAP_CHECK_STATE(page->state == PAGE_OWNED || page->state == PAGE_FULL,
+                     "lightc: heap page abandoned twice\n");
     page->state = PAGE_ABANDONED;
     atomic_store_explicit(&page->owner_tid, HEAP_NO_OWNER, memory_order_relaxed);
-    abandoned_link(abandoned_list(page), page);
+    page->owner = NULL;
+    page_list_push(abandoned_list(page), page);
 }
 
 /*
  * ABANDONED -> OWNED: an abandoned page of `bucket` with room, now owned by
- * thread `tid`, or NULL when there is none. Caller holds heap_global_lock and
- * links the page into its own list. Clearing the mark makes later frees of
- * other threads push onto the page's remote list again, for its new owner to
- * drain; a free that saw the mark before has gone to orphan_frees, whose
- * collect pushes it there too.
+ * the thread of `owner`, or NULL when there is none. Caller holds
+ * heap_global_lock and links the page into its own list. Clearing the mark
+ * makes later frees of other threads push onto the page's remote list
+ * again, for its new owner to drain, and the same exchange takes the
+ * page's orphan list, whose blocks are freed here; a free that saw the
+ * mark before and went to orphan_frees is pushed there by orphan_apply.
  */
-static lc_heap_page *page_adopt(uint32_t bucket, int32_t tid) {
+static lc_heap_page *page_adopt(uint32_t bucket, lc_heap_local *owner) {
     lc_heap_page *page = abandoned_room[bucket];
     if (page == NULL) return NULL;
-    abandoned_unlink(&abandoned_room[bucket], page);
+    page_list_unlink(&abandoned_room[bucket], page);
     page->state = PAGE_OWNED;
-    atomic_store_explicit(&page->owner_tid, tid, memory_order_relaxed);
-    atomic_store_explicit(&page->remote_free_list, NULL, memory_order_relaxed);
+    atomic_store_explicit(&page->owner_tid, owner->tid, memory_order_relaxed);
+    page->owner = owner;
+    drain_list(page, remote_list(atomic_exchange_explicit(&page->remote_free_list, 0,
+                                                          memory_order_acquire)));
     return page;
 }
 
@@ -1262,28 +1589,35 @@ static lc_heap_page *page_adopt(uint32_t bucket, int32_t tid) {
  * Apply the free of `node`, a block of a page that was abandoned when its
  * free saw the mark. Caller holds heap_global_lock. The block still counts
  * in its page, so the page is in use. Abandoned still, the page gets the
- * block's bit cleared here, moves to the room list once it has room, and
- * goes back to its segment when that was its last block, through
- * heap_releasing, as it may not be madvised under the lock. Adopted since, it
- * gets the block pushed onto its remote list, for its owner to drain; an
- * owned page's list never holds the mark.
+ * block's bit cleared here, and the page's orphan list taken, with
+ * REMOTE_ORPHANED, and freed too; it moves to the room list once it has
+ * room, and goes back to its segment when that left it empty, through
+ * heap_releasing, as it may not be madvised under the lock. Adopted since,
+ * it gets the block freed as another thread's free would be
+ * (remote_free_push), for its owner to drain or collect; an owned page's
+ * word never holds the mark.
  */
 static void orphan_apply(lc_free_node *node) {
     lc_heap_page *page = page_from_pointer(node);
     if (page->state == PAGE_ABANDONED) {
         lc_heap_page **list = abandoned_list(page);
         bitmap_free_block(page, node);
+        if (atomic_load_explicit(&page->remote_free_list, memory_order_relaxed) != PAGE_ABANDONED_MARK)
+            drain_list(page, remote_list(atomic_exchange_explicit(&page->remote_free_list,
+                                                                  PAGE_ABANDONED_MARK,
+                                                                  memory_order_acquire)));
         if (page->used_count == 0) {
-            abandoned_unlink(list, page);
+            page_list_unlink(list, page);
             page_release_later(page);
         } else if (abandoned_list(page) != list) {
-            abandoned_unlink(list, page);
-            abandoned_link(abandoned_list(page), page);
+            page_list_unlink(list, page);
+            page_list_push(abandoned_list(page), page);
         }
         return;
     }
-    HEAP_CHECK_STATE(page->state == PAGE_OWNED, "lightc: heap block freed into a free page\n");
-    if (!remote_free_push(page, node))
+    HEAP_CHECK_STATE(page->state == PAGE_OWNED || page->state == PAGE_FULL,
+                     "lightc: heap block freed into a free page\n");
+    if (!remote_free_push(page, node, atomic_load_explicit(&page->remote_free_list, memory_order_relaxed)))
         HEAP_CHECK_STATE(false, "lightc: heap page owned and abandoned at once\n");
 }
 
@@ -1360,19 +1694,18 @@ static void heap_global_unlock(void) {
 }
 
 /*
- * Free `node`, a block whose page's remote list held the mark. With
- * heap_global_lock free, apply it now, and the orphan frees others left;
- * with the lock taken, push it onto orphan_frees and try the lock once more,
- * so that it is applied by the time the thread that holds the lock has
- * released it, rather than wait for it. The block is still in use until
- * applied, so the push touches only the block and the list head.
+ * Queue `node`, a block of an abandoned page whose free set
+ * REMOTE_ORPHANED on it, on orphan_frees, with no lock, and, when the list
+ * was empty before the push, try heap_global_lock, which applies the whole
+ * list as it is released (heap_global_unlock), and with each block its
+ * page's orphan list. A push onto a list that held a block returns at
+ * once: the free that pushed the first of them tries the lock after its
+ * push, and either takes it and applies the list, this block too, or found
+ * it taken, and then the holder applies the list by the time it has
+ * released the lock (see heap_global_unlock). The block is still in use
+ * until applied, so the push touches only the block and the list head.
  */
 static void orphan_free(lc_free_node *node) {
-    if (heap_lock_try(&heap_global_lock)) {
-        orphan_apply(node);
-        heap_global_unlock();
-        return;
-    }
     lc_free_node *old_head = atomic_load_explicit(&orphan_frees, memory_order_relaxed);
     do {
         node->next = old_head;
@@ -1381,26 +1714,67 @@ static void orphan_free(lc_free_node *node) {
 #endif
     } while (!atomic_compare_exchange_weak_explicit(&orphan_frees, &old_head, node,
                                                     memory_order_release, memory_order_relaxed));
+    if (old_head != NULL) return;
     atomic_thread_fence(memory_order_seq_cst);   /* see heap_global_unlock */
     if (heap_lock_try(&heap_global_lock)) heap_global_unlock();
 }
 
-/* A block freed by a thread that is not its page's owner. */
+/* remote_free when the page's word, `word` as loaded, is the mark or
+ * REMOTE_FULL. Into an abandoned page whose word is just the mark, with no
+ * orphan free queued, when heap_global_lock looks free, the free takes the
+ * lock and applies itself: a thread that frees alone into an exited
+ * thread's pages so takes no list. Else it pushes (see Orphan frees). */
+[[gnu::noinline]]
+static void remote_free_flagged(lc_heap_page *page, lc_heap_header *header, uintptr_t word) {
+    if (word == PAGE_ABANDONED_MARK
+        && atomic_load_explicit(&orphan_frees, memory_order_relaxed) == NULL
+        && heap_lock_looks_free(&heap_global_lock) && heap_lock_try(&heap_global_lock)) {
+        orphan_apply((lc_free_node *)header);
+        heap_global_unlock();
+        return;
+    }
+    if (!remote_free_push(page, header, word)) orphan_free((lc_free_node *)header);
+}
+
+/* A block freed by a thread that is not its page's owner: pushed onto its
+ * page's remote-free list. The loop here is the push of a page that is
+ * neither abandoned nor armed, as tight as the push was before the flags,
+ * as threads that free into the same page at once retry their CAS on its
+ * word; a word with either flag goes to remote_free_flagged, as does a
+ * failed CAS that loads one. */
 static void remote_free(lc_heap_page *page, lc_heap_header *header) {
-    if (!remote_free_push(page, header)) orphan_free((lc_free_node *)header);
+    lc_free_node *node = (lc_free_node *)header;
+    uintptr_t old = atomic_load_explicit(&page->remote_free_list, memory_order_relaxed);
+    for (;;) {
+        if (__builtin_expect(old & (PAGE_ABANDONED_MARK | REMOTE_FULL), 0)) {
+            remote_free_flagged(page, header, old);
+            return;
+        }
+#ifdef LC_FAULTINJECT
+        lc_chaos_point();   /* as in remote_free_push */
+#endif
+        node->next = remote_list(old);
+        if (atomic_compare_exchange_weak_explicit(&page->remote_free_list, &old,
+                                                  (uintptr_t)node | (old & REMOTE_FLAGS),
+                                                  memory_order_release, memory_order_relaxed))
+            return;
+    }
 }
 
 /*
- * OWNED -> ABANDONED, or FREE when it is empty: `page`, whose owner is
- * gone, swaps its remote list for the mark and frees what the list held, so
- * that every later free of one of its blocks is an orphan free, then goes
- * back to its segment if that left it empty, through heap_releasing, or
- * onto an abandoned list. Caller holds heap_global_lock and has taken the
- * page out of its owner's list, or has no list to take it out of.
+ * OWNED or FULL -> ABANDONED, or FREE when it is empty: `page`, whose
+ * owner is gone, swaps its remote word for the mark and frees what its
+ * list held, so that every later free of one of its blocks is an orphan
+ * free, then goes back to its segment if that left it empty, through
+ * heap_releasing, or onto an abandoned list. The flags the word held go
+ * with it: the exit has disarmed the page, and in the child of a fork no
+ * free of the parent's is left to queue it. Caller holds heap_global_lock
+ * and has taken the page out of its owner's lists, or has no list to take
+ * it out of.
  */
 static void page_orphan(lc_heap_page *page) {
-    drain_list(page, atomic_exchange_explicit(&page->remote_free_list, PAGE_ABANDONED_MARK,
-                                              memory_order_acquire));
+    drain_list(page, remote_list(atomic_exchange_explicit(&page->remote_free_list, PAGE_ABANDONED_MARK,
+                                                          memory_order_acquire)));
     if (page->used_count == 0) {
         page_release_later(page);
         return;
@@ -1433,26 +1807,44 @@ void lc_heap_thread_exit(void) {
     lc_heap_local *local = tls_read();
     if (local == NULL) return;
 
-    /* As the owner still, without a lock: drain each page, and sort it. No
-     * thread can free into a page that is empty, so its memory can go back
-     * before the lock. */
+    /* No free of another thread may push onto the collect list once this
+     * has returned, as the local goes: disarm every page, which waits out
+     * and applies a block that a free is queuing, then apply what the list
+     * still holds. Its blocks' pages are on the lists below. */
+    for (uint32_t bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+        for (lc_heap_page *page = local->pages[bucket]; page != NULL; page = page->next)
+            page_disarm(local, page);
+        for (lc_heap_page *page = local->full[bucket]; page != NULL; page = page->next)
+            page_disarm(local, page);
+    }
+    collect_at_exit(local);
+
+    /* As the owner still, without a lock: drain each page of both lists,
+     * and sort it. No thread can free into a page that is empty, so its
+     * memory can go back before the lock. */
     lc_heap_page *empty = NULL, *held = NULL;
     for (uint32_t bucket = 0; bucket < BUCKET_COUNT; bucket++) {
-        lc_heap_page *page = local->pages[bucket];
-        local->pages[bucket] = NULL;
-        while (page != NULL) {
-            lc_heap_page *next = page->next;
-            drain_remote_frees(page);
-            if (page->used_count == 0) {
-                heap_advise(page);
-                page->next = empty;
-                empty = page;
-            } else {
-                page->next = held;
-                held = page;
+        for (int full = 0; full < 2; full++) {
+            lc_heap_page *page = full ? local->full[bucket] : local->pages[bucket];
+            if (full) local->full[bucket] = NULL;
+            else local->pages[bucket] = NULL;
+            while (page != NULL) {
+                lc_heap_page *next = page->next;
+                drain_remote_frees(page);
+                page->prev = NULL;
+                page->state = PAGE_OWNED;   /* off the full list too */
+                if (page->used_count == 0) {
+                    heap_advise(page);
+                    page->next = empty;
+                    empty = page;
+                } else {
+                    page->next = held;
+                    held = page;
+                }
+                page = next;
             }
-            page = next;
         }
+        lc_heap_page *page;
         for (uint32_t i = 0; i < HEAP_RESERVE_MAX; i++) {
             page = local->reserve[bucket][i].page;
             if (page == NULL) continue;
@@ -1570,12 +1962,53 @@ void lc_heap_fork_parent(void) {
 }
 
 /*
- * The child's pages. With `mine` set, each owned or reserve page whose
- * owner is `old`, the forking thread's id in its local, gets `tid` instead;
- * each other owned page belongs to a thread that the child does not have,
- * and is orphaned (page_orphan), and each other reserve page, which is
- * empty, goes onto heap_releasing, to go back to its segment once the
- * child releases heap_global_lock. It walks the segments rather than the
+ * The collect lists of the threads the child does not have: each block on
+ * one is of a page of that thread's, freed in the parent, and is applied
+ * here, before fork_child_pages orphans its page, which then goes back if
+ * it is empty. The forking thread's list stays, for its next collect
+ * (fork_child_requeue). Holds every lock, in a process of one thread.
+ */
+static void fork_child_collect(lc_heap_local *own) {
+    for (uint32_t slot = 0; slot < HEAP_LOCAL_TABLE_SIZE; slot++) {
+        for (lc_heap_local *local = heap_local_table[slot]; local != NULL; local = local->next) {
+            if (local == own) continue;
+            lc_free_node *list = atomic_exchange_explicit(&local->collect, NULL, memory_order_relaxed);
+            while (list != NULL) {
+                lc_free_node *next = list->next;
+                bitmap_free_block(page_from_pointer(list), list);
+                list = next;
+            }
+        }
+    }
+}
+
+/*
+ * A page that the forking thread keeps in the child. A remote free of
+ * another thread of the parent's that was queuing it at the clone is not
+ * in the child, and its block may never come: so the page loses
+ * REMOTE_QUEUING, which fork_child_requeue puts back on a page whose block
+ * did come, and a full page that is not armed goes back on the list the
+ * walk looks at, which files it again. A block that did come finds it
+ * there (heap_collect). Holds every lock, in a process of one thread.
+ */
+static void fork_child_own_page(lc_heap_local *own, lc_heap_page *page) {
+    uintptr_t word = atomic_fetch_and_explicit(&page->remote_free_list, ~REMOTE_QUEUING,
+                                               memory_order_relaxed);
+    if (page->state == PAGE_FULL && !(word & REMOTE_FULL)) {
+        page_list_unlink(&own->full[page->bucket], page);
+        page_list_push(&own->pages[page->bucket], page);
+        page->state = PAGE_OWNED;
+    }
+}
+
+/*
+ * The child's pages. With `own`, the forking thread's local, each owned,
+ * full or reserve page whose owner is `old`, the forking thread's id in
+ * its local, gets `tid` instead (fork_child_own_page); each other owned or
+ * full page belongs to a thread that the child does not have, and is
+ * orphaned (page_orphan), and each other reserve page, which is empty,
+ * goes onto heap_releasing, to go back to its segment once the child
+ * releases heap_global_lock. It walks the segments rather than the
  * other locals' lists and reserves, so it also finds a page that a thread
  * had taken off its list when the fork came: one that it was giving back,
  * or that a holder of the lock had taken off heap_releasing to madvise, a
@@ -1586,17 +2019,63 @@ void lc_heap_fork_parent(void) {
  * release. Holds every lock, in a process of one thread, so the orders of
  * the atomics do not matter.
  */
-static void fork_child_pages(bool mine, int32_t old, int32_t tid) {
+static void fork_child_pages(lc_heap_local *own, int32_t old, int32_t tid) {
     for (lc_heap_segment *seg = all_segments; seg != NULL; seg = seg->next) {
         for (uint32_t i = 0; i < seg->page_count; i++) {
             lc_heap_page *page = &seg->pages[i];
-            if (page->state != PAGE_OWNED && page->state != PAGE_RESERVE) continue;
-            if (mine && atomic_load_explicit(&page->owner_tid, memory_order_relaxed) == old) {
+            if (page->state != PAGE_OWNED && page->state != PAGE_FULL && page->state != PAGE_RESERVE)
+                continue;
+            if (own != NULL && atomic_load_explicit(&page->owner_tid, memory_order_relaxed) == old) {
                 atomic_store_explicit(&page->owner_tid, tid, memory_order_relaxed);
+                fork_child_own_page(own, page);
                 continue;
             }
             if (page->state == PAGE_RESERVE) page_release_later(page);
             else page_orphan(page);
+        }
+    }
+}
+
+/*
+ * The forking thread's collect list, in the child: each page with a block
+ * on it gets REMOTE_QUEUING back, which fork_child_own_page took off every
+ * page of the thread's, as the flag is to go only as the block is
+ * collected. The list is the parent's at the clone, whole: a push is one
+ * atomic. Holds every lock, in a process of one thread.
+ */
+static void fork_child_requeue(lc_heap_local *own) {
+    for (lc_free_node *node = atomic_load_explicit(&own->collect, memory_order_relaxed); node != NULL;
+         node = node->next)
+        atomic_fetch_or_explicit(&page_from_pointer(node)->remote_free_list, REMOTE_QUEUING,
+                                 memory_order_relaxed);
+}
+
+/*
+ * The orphan lists of the child's abandoned pages: a free of the parent's
+ * that set REMOTE_ORPHANED on one may not be in the child, and with it the
+ * block whose apply would take the list, so each list is applied here, and
+ * the flag taken off. A page that empties goes back. Holds every lock, in
+ * a process of one thread.
+ */
+static void fork_child_orphans(void) {
+    for (uint32_t bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+        for (int full = 0; full < 2; full++) {
+            lc_heap_page **list = full ? &abandoned_full[bucket] : &abandoned_room[bucket];
+            lc_heap_page *page = *list;
+            while (page != NULL) {
+                lc_heap_page *next = page->next;
+                uintptr_t word = atomic_exchange_explicit(&page->remote_free_list, PAGE_ABANDONED_MARK,
+                                                          memory_order_relaxed);
+                drain_list(page, remote_list(word));
+                if (page->used_count == 0) {
+                    page_list_unlink(list, page);
+                    page_release_later(page);
+                } else if (abandoned_list(page) != list) {
+                    page_list_unlink(list, page);
+                    page_list_push(abandoned_list(page), page);
+                }
+                page = next;
+            }
         }
     }
 }
@@ -1643,10 +2122,11 @@ void lc_heap_fork_child(void) {
     if (own != NULL) {
         tid = lc_kernel_get_thread_id();
         if (tid <= HEAP_NO_OWNER) tid = HEAP_TID_UNKNOWN;
-        fork_child_pages(true, own->tid, tid);
-    } else {
-        fork_child_pages(false, HEAP_NO_OWNER, HEAP_NO_OWNER);
     }
+    fork_child_collect(own);
+    fork_child_orphans();
+    fork_child_pages(own, own != NULL ? own->tid : HEAP_NO_OWNER, tid);
+    if (own != NULL) fork_child_requeue(own);
     lc_heap_local *others = fork_child_locals(own, tid);
 
     /* Held in the copy, as the parent held them at the clone. */
@@ -1736,38 +2216,57 @@ static lc_result_ptr heap_allocate_large(size_t size) {
 
 /*
  * A page for an allocation of `bucket` whose walk found no free block in
- * the thread's list, for the caller to put at the head: the class's newest
- * reserve page, with no lock; else, under heap_global_lock, an abandoned
- * page of the class to adopt, or a free page of a segment; else a new
- * segment's first page. The segment is mapped with the lock released, and
- * in flight for lc_heap_fork_prepare until it is linked, under the lock
+ * the thread's list, and so moved every page of it to the full list: once
+ * the collect list is applied (heap_collect), the head of the class's list,
+ * a page that a remote free made room in; else the class's newest reserve
+ * page, with no lock; else, under heap_global_lock, an abandoned page of
+ * the class to adopt, or a free page of a segment; else a new segment's
+ * first page. Each but the first is put at the head of the class's list,
+ * where it is alone. The segment is mapped with the lock released, and in
+ * flight for lc_heap_fork_prepare until it is linked, under the lock
  * again. NULL when mmap fails. Two threads that both find no free page map
  * a segment each, and each links its own.
  */
 [[gnu::noinline]]
 static lc_heap_page *heap_new_page(lc_heap_local *local, uint32_t bucket) {
-    lc_heap_page *page = reserve_take(local, bucket);
-    if (page != NULL) return page;
-
-    heap_lock_acquire(&heap_global_lock);
-    orphan_collect();   /* so that adoption sees the room they make */
-    page = page_adopt(bucket, local->tid);
-    if (page == NULL) page = get_free_page(bucket, local->tid);
-    bool grow = page == NULL;
-    if (grow) atomic_fetch_add_explicit(&heap_segments_in_flight, 1, memory_order_relaxed);
-    heap_global_unlock();
-    if (!grow) return page;
-
-    lc_heap_segment *seg = segment_map();
-    heap_lock_acquire(&heap_global_lock);
-    if (seg != NULL) {
-        seg->next = all_segments;
-        all_segments = seg;
-        seg->used_page_count++;
-        page = page_init_for_bucket(seg, 0, bucket, local->tid);
+    lc_heap_page *page;
+    if (atomic_load_explicit(&local->collect, memory_order_relaxed) != NULL) {
+        heap_collect(local);
+        /* The class's list was empty, so each page on it now came off the
+         * full list with room, or is the head, empty. */
+        page = local->pages[bucket];
+        if (page != NULL) {
+            HEAP_CHECK_STATE(page->used_count < page->block_count,
+                             "lightc: heap page collected without room\n");
+            return page;
+        }
     }
-    atomic_fetch_sub_explicit(&heap_segments_in_flight, 1, memory_order_relaxed);
-    heap_global_unlock();
+
+    page = reserve_take(local, bucket);
+    if (page == NULL) {
+        heap_lock_acquire(&heap_global_lock);
+        orphan_collect();   /* so that adoption sees the room they make */
+        page = page_adopt(bucket, local);
+        if (page == NULL) page = get_free_page(bucket, local);
+        bool grow = page == NULL;
+        if (grow) atomic_fetch_add_explicit(&heap_segments_in_flight, 1, memory_order_relaxed);
+        heap_global_unlock();
+
+        if (grow) {
+            lc_heap_segment *seg = segment_map();
+            heap_lock_acquire(&heap_global_lock);
+            if (seg != NULL) {
+                seg->next = all_segments;
+                all_segments = seg;
+                seg->used_page_count++;
+                page = page_init_for_bucket(seg, 0, bucket, local);
+            }
+            atomic_fetch_sub_explicit(&heap_segments_in_flight, 1, memory_order_relaxed);
+            heap_global_unlock();
+            if (page == NULL) return NULL;
+        }
+    }
+    page_list_push(&local->pages[bucket], page);
     return page;
 }
 
@@ -1782,25 +2281,24 @@ lc_result_ptr lc_heap_allocate(size_t size) {
     if (__builtin_expect(local == NULL, 0)) return lc_err_ptr(LC_ERR_NOMEM);
     heap_count_op(local);
 
-    /* Walk our page list, drain remote frees, find a page with free blocks */
+    /* Walk our page list, drain remote frees, find a page with free
+     * blocks; a page found full goes to the full list, which no walk
+     * visits, so each page the walk passes it passes once a fill. */
     lc_heap_page *page = local->pages[bucket];
     while (page != NULL) {
         HEAP_COUNT_VISIT();
         drain_remote_frees(page);
         if (page->used_count < page->block_count)
             break;
-        page = page->next;
+        page = page_to_full(local, page);
     }
 
-    /* No page with free blocks — take a reserve page of this class, adopt
-     * an abandoned one that has room, or else get a fresh one */
+    /* No page with free blocks — collect the full pages that remote frees
+     * made room in, take a reserve page of this class, adopt an abandoned
+     * one that has room, or else get a fresh one */
     if (__builtin_expect(page == NULL, 0)) {
         page = heap_new_page(local, bucket);
         if (page == NULL) return lc_err_ptr(LC_ERR_NOMEM);
-
-        /* Prepend to our page list */
-        page->next = local->pages[bucket];
-        local->pages[bucket] = page;
     }
 
     /* Allocate from bitmap — no lock, we own this page */
@@ -1902,29 +2400,17 @@ void lc_heap_free(void *ptr) {
 
     if (atomic_load_explicit(&page->owner_tid, memory_order_relaxed) == local->tid) {
         /* Same thread — free directly to bitmap, no lock */
-        HEAP_CHECK_STATE(page->state == PAGE_OWNED,
+        HEAP_CHECK_STATE(page->state == PAGE_OWNED || page->state == PAGE_FULL,
                          "lightc: heap block freed as its own into a page the thread does not own\n");
         bool was_full = page->used_count == page->block_count;
         bitmap_free_block(page, header);
-        lc_heap_page **head = &local->pages[page->bucket];
-        if (was_full && *head != page && page->used_count != 0) {
+        if (__builtin_expect(was_full, 0) && page->used_count != 0) {
             /* The page was full and now has a block free: move it to the
              * head of its list, where the next allocation of its bucket
-             * looks first, instead of leaving that block behind every
-             * page before it (the stopgap for HEAP-fifo-walk until 3.5's
-             * full-page list). The unlink walks the list to the page.
-             * The head it displaces is kept no longer: when it is empty,
-             * it goes to the reserve, or back to its segment when the
-             * reserve is full, as any other emptied page does. Kept in
-             * the list, it would stay empty there for good, as no free
-             * can come into it, and freeing every block of a class in the
-             * order it was allocated, or the reverse, would keep every
-             * page it had used. */
-            lc_heap_page *displaced = *head;
-            remove_page_from_list(head, page);
-            page->next = displaced;
-            *head = page;
-            maybe_reclaim_page(local, displaced);
+             * looks first, off the full list or from further down, in a
+             * step of constant cost, instead of leaving that block behind
+             * every page before it (HEAP-fifo-walk). */
+            page_to_head(local, page);
         }
 #if LC_HEAP_DEBUG
         header->magic = HEAP_MAGIC_FREED;

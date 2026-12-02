@@ -36,6 +36,10 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN_TIMEOUT(test_fifo_walk_fifo, FIFO_LIMIT_MS);
     TEST_RUN_TIMEOUT(test_fifo_walk_random, FIFO_LIMIT_MS);
 
+    /* HEAP-fifo-walk: FIFO's time a pair, over a long window (3.5),
+     * which gates nothing. */
+    TEST_RUN_TIMEOUT(test_fifo_walk_time, FIFO_LIMIT_MS);
+
     /* HEAP-large-bestfit: the mapping a small large block gets (3.6). */
     TEST_RUN(test_large_bestfit);
 
