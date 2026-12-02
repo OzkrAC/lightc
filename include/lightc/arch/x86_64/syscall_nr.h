@@ -74,6 +74,10 @@
 #define SYS_umount2           166  /* 2 args */
 #define SYS_sethostname       170  /* 2 args */
 #define SYS_gettid            186  /* 0 args */
+#define SYS_fsetxattr         190  /* 5 args */
+#define SYS_fgetxattr         193  /* 4 args */
+#define SYS_flistxattr        196  /* 3 args */
+#define SYS_fremovexattr      199  /* 2 args */
 #define SYS_futex             202  /* 6 args */
 #define SYS_getdents64        217  /* 3 args */
 #define SYS_clock_gettime     228  /* 2 args */

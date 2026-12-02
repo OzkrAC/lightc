@@ -10,6 +10,10 @@
  * not this file, then run sh tools/gensyscalls.sh.
  */
 
+#define SYS_fsetxattr         7    /* 5 args */
+#define SYS_fgetxattr         10   /* 4 args */
+#define SYS_flistxattr        13   /* 3 args */
+#define SYS_fremovexattr      16   /* 2 args */
 #define SYS_eventfd2          19   /* 2 args */
 #define SYS_dup3              24   /* 3 args */
 #define SYS_fcntl             25   /* 3 args */

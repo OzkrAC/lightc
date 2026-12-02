@@ -160,6 +160,14 @@ syscall fstatfs            138     44       2
 syscall memfd_create       319     279      2
 syscall execveat           322     281      5
 
+# extended attributes, the fd forms that lightbox made itself
+# (lc_kernel_fsetxattr, lc_kernel_fgetxattr, lc_kernel_flistxattr and
+# lc_kernel_fremovexattr, <lightc/syscall.h>); the path forms wait for a user
+syscall fsetxattr          190     7        5
+syscall fgetxattr          193     10       4
+syscall flistxattr         196     13       3
+syscall fremovexattr       199     16       2
+
 # namespaces and containers
 syscall unshare            272     97       1
 syscall setns              308     268      2

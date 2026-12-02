@@ -1556,6 +1556,93 @@ static inline lc_sysret lc_kernel_execveat(int32_t dirfd, const char *path, char
     return lc_syscall5(SYS_execveat, dirfd, (int64_t)path, (int64_t)argv, (int64_t)envp, flags);
 }
 
+/* --- Extended attributes --- */
+
+/*
+ * An extended attribute is a name and a value of bytes that a file holds
+ * beside its contents. The name starts with its namespace: "user." for any
+ * process, on regular files and directories only; "trusted." for one with
+ * CAP_SYS_ADMIN; "security." for the security modules and a file's
+ * capabilities; "system." for its ACLs. A name of no namespace, or of one
+ * the filesystem does not keep, as tmpfs kept no "user." before Linux 6.6,
+ * gives -EOPNOTSUPP. The calls below are the fd forms: fd may be open to
+ * read, write or both, as the permission is the file's, but one opened
+ * with O_PATH gives -EBADF. Setting or removing a "user." attribute needs
+ * write permission on the file (-EACCES), and -EPERM on anything but a
+ * regular file or directory, or on a sticky directory of another's;
+ * reading one needs read permission, and gives -ENODATA on anything but a
+ * regular file or directory.
+ */
+
+/* fsetxattr's flags: XATTR_CREATE makes the attribute, and gives -EEXIST
+ * where the file has it already; XATTR_REPLACE replaces its value, and
+ * gives -ENODATA where the file has none. With neither, the call does
+ * whichever is needed. */
+#define XATTR_CREATE   0x1
+#define XATTR_REPLACE  0x2
+
+/*
+ * The kernel's limits (<linux/limits.h>). A name is at most XATTR_NAME_MAX
+ * bytes, its namespace's included and its NUL not; a longer one, or "",
+ * gives -ERANGE. A value is at most XATTR_SIZE_MAX bytes, and a list of a
+ * file's names at most XATTR_LIST_MAX, so a buffer of that size reads any.
+ * A filesystem may hold less: ext4 keeps a file's attributes in its inode
+ * and one block, and gives -ENOSPC past that.
+ */
+#define XATTR_NAME_MAX  255
+#define XATTR_SIZE_MAX  65536
+#define XATTR_LIST_MAX  65536
+
+/*
+ * Set the extended attribute name of the file fd is open on to the size
+ * bytes at value, as fsetxattr does. flags is 0, XATTR_CREATE or
+ * XATTR_REPLACE; any other bit gives -EINVAL. A size of 0 sets an empty
+ * value, and value may then be NULL. A size above XATTR_SIZE_MAX gives
+ * -E2BIG, before the kernel reads value.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_fsetxattr(int32_t fd, const char *name,
+                                                         const void *value, size_t size,
+                                                         int32_t flags) {
+    return lc_syscall5(SYS_fsetxattr, fd, (int64_t)name, (int64_t)value, (int64_t)size, flags);
+}
+
+/*
+ * Read the value of the extended attribute name of the file fd is open on
+ * into the size bytes at value, as fgetxattr does, and return its length.
+ * With size 0 it reads nothing, value may be NULL, and it returns the
+ * length the value has: the size of the buffer to read it with. A buffer
+ * too small for the value gives -ERANGE, and a name the file has not
+ * -ENODATA. The value can change between the two calls, so a caller that
+ * sizes its buffer so tries again on -ERANGE, or reads with a buffer of
+ * XATTR_SIZE_MAX, which takes any value. A value is bytes, with no NUL
+ * added.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_fgetxattr(int32_t fd, const char *name,
+                                                         void *value, size_t size) {
+    return lc_syscall4(SYS_fgetxattr, fd, (int64_t)name, (int64_t)value, (int64_t)size);
+}
+
+/*
+ * Write the names of the extended attributes of the file fd is open on
+ * into the size bytes at list, as flistxattr does, and return the list's
+ * length. The names follow each other, each with its NUL, in no set order,
+ * and only those the caller may see: "trusted." ones need CAP_SYS_ADMIN.
+ * With size 0 it writes nothing, list may be NULL, and it returns the
+ * length the list has: the size of the buffer to read it with. A buffer
+ * too small gives -ERANGE, so a caller that sizes its buffer so tries again
+ * then, or reads with a buffer of XATTR_LIST_MAX. A file with no
+ * attributes, or on a filesystem that keeps none, gives 0.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_flistxattr(int32_t fd, char *list, size_t size) {
+    return lc_syscall3(SYS_flistxattr, fd, (int64_t)list, (int64_t)size);
+}
+
+/* Remove the extended attribute name from the file fd is open on, as
+ * fremovexattr does. A name the file has not gives -ENODATA. */
+[[nodiscard]] static inline lc_sysret lc_kernel_fremovexattr(int32_t fd, const char *name) {
+    return lc_syscall2(SYS_fremovexattr, fd, (int64_t)name);
+}
+
 /* --- Opening a path with openat2 --- */
 
 /*

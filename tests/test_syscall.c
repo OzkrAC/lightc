@@ -1099,6 +1099,142 @@ static void test_statfs(void) {
     TEST_ASSERT_EQ(lc_kernel_fstatfs(-1, &cgroup), -(lc_sysret)LC_ERR_BADF);
 }
 
+/* ===== Extended attributes: lc_kernel_fsetxattr, lc_kernel_fgetxattr,
+ * lc_kernel_flistxattr and lc_kernel_fremovexattr =====
+ *
+ * Two "user." attributes of a file under build/ are set, listed, read and
+ * removed through an fd opened only to read, as the permission is the
+ * file's. XATTR_CREATE on one that exists gives -EEXIST and XATTR_REPLACE
+ * on one that does not -ENODATA, and a size of 0 gives the size the value,
+ * or the list, needs, which one byte less does not hold (-ERANGE). The
+ * limits of a name and a value hold at their edges. The test skips where
+ * the filesystem of build/ keeps no "user." attributes, which the first
+ * set answers with -EOPNOTSUPP, and prints that filesystem's magic number:
+ * ext4 (0xef53), xfs and btrfs keep them, and tmpfs from Linux 6.6. CI's
+ * runners, GitHub's ubuntu-24.04 and ubuntu-24.04-arm, build on ext4. */
+#define XATTR_FILE   "build/test_syscall_xattr"
+#define XATTR_NAME   "user.lightc.test"
+#define XATTR_OTHER  "user.lightc.other"
+
+/* Whether the list of length bytes at list, of names that each end with a
+ * NUL, holds name. */
+static bool xattr_list_has(const char *list, lc_sysret length, const char *name) {
+    size_t wanted = lc_string_length(name);
+    for (size_t at = 0; at < (size_t)length; ) {
+        size_t end = at;
+        while (end < (size_t)length && list[end] != '\0') end++;
+        if (lc_string_equal(list + at, end - at, name, wanted)) return true;
+        at = end + 1;
+    }
+    return false;
+}
+
+static void test_xattr_user_attributes(void) {
+    TEST_REQUIRE(fresh_file(XATTR_FILE, "contents"));
+    lc_sysret opened = lc_kernel_open_file(XATTR_FILE, O_RDONLY | O_CLOEXEC, 0);
+    TEST_REQUIRE(opened >= 0);
+    int32_t fd = (int32_t)opened;
+
+    lc_sysret set = lc_kernel_fsetxattr(fd, XATTR_NAME, "first", 5, XATTR_CREATE);
+    if (set == -LC_ERR_OPNOTSUPP) {
+        lc_statfs info;
+        if (lc_kernel_fstatfs(fd, &info) == 0) {
+            _test_print_text("  build/ is on a filesystem of magic ");
+            lc_print_hex(TEST_FD, info.type);
+            _test_print_text("\n");
+        }
+        lc_kernel_close_file(fd);
+        TEST_ASSERT_EQ(lc_kernel_unlinkat(AT_FDCWD, XATTR_FILE, 0), 0);
+        TEST_SKIP("the filesystem of build/ keeps no \"user.\" extended attributes: "
+                  "fsetxattr gives -EOPNOTSUPP");
+    }
+    TEST_ASSERT_EQ(set, 0);
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, XATTR_NAME, "again", 5, XATTR_CREATE),
+                   -(lc_sysret)LC_ERR_EXIST);
+
+    /* A size of 0 gives the value's length, which a buffer of that size
+     * reads, and one byte less does not. */
+    char value[16];
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_NAME, NULL, 0), 5);
+    lc_bytes_fill(value, 0, sizeof value);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_NAME, value, 5), 5);
+    TEST_ASSERT_STR_EQ(value, 5, "first", 5);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_NAME, value, 4), -(lc_sysret)LC_ERR_RANGE);
+
+    /* XATTR_REPLACE replaces a value, and makes none; flags 0 make one, an
+     * empty one here. Any other flag is refused. */
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, XATTR_NAME, "second!", 7, XATTR_REPLACE), 0);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_NAME, NULL, 0), 7);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_NAME, value, sizeof value), 7);
+    TEST_ASSERT_STR_EQ(value, 7, "second!", 7);
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, XATTR_OTHER, "x", 1, XATTR_REPLACE),
+                   -(lc_sysret)LC_ERR_NODATA);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_OTHER, value, sizeof value), -(lc_sysret)LC_ERR_NODATA);
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, XATTR_OTHER, NULL, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_OTHER, value, sizeof value), 0);
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, XATTR_OTHER, "x", 1, 0x4), -(lc_sysret)LC_ERR_INVAL);
+
+    /* The list holds both names, each with its NUL, and may hold others,
+     * such as a security module's. A size of 0 gives its length. */
+    char list[1024];
+    lc_sysret listed = lc_kernel_flistxattr(fd, NULL, 0);
+    TEST_ASSERT(listed >= (lc_sysret)(sizeof XATTR_NAME + sizeof XATTR_OTHER));
+    TEST_REQUIRE(listed > 0 && listed <= (lc_sysret)sizeof list);
+    TEST_ASSERT_EQ(lc_kernel_flistxattr(fd, list, (size_t)listed), listed);
+    TEST_ASSERT_EQ(list[listed - 1], '\0');
+    TEST_ASSERT(xattr_list_has(list, listed, XATTR_NAME));
+    TEST_ASSERT(xattr_list_has(list, listed, XATTR_OTHER));
+    TEST_ASSERT_EQ(lc_kernel_flistxattr(fd, list, (size_t)listed - 1), -(lc_sysret)LC_ERR_RANGE);
+
+    /* Removed, a name is gone from the file and its list. */
+    TEST_ASSERT_EQ(lc_kernel_fremovexattr(fd, XATTR_NAME), 0);
+    TEST_ASSERT_EQ(lc_kernel_fremovexattr(fd, XATTR_NAME), -(lc_sysret)LC_ERR_NODATA);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_NAME, NULL, 0), -(lc_sysret)LC_ERR_NODATA);
+    lc_sysret left = lc_kernel_flistxattr(fd, list, sizeof list);
+    TEST_ASSERT_EQ(left, listed - (lc_sysret)sizeof XATTR_NAME);
+    TEST_ASSERT(!xattr_list_has(list, left, XATTR_NAME));
+    TEST_ASSERT(xattr_list_has(list, left, XATTR_OTHER));
+    TEST_ASSERT_EQ(lc_kernel_fremovexattr(fd, XATTR_OTHER), 0);
+
+    /* A name of XATTR_NAME_MAX bytes is looked for, and one byte more, or
+     * none, is refused, as is a name of no namespace. A size above
+     * XATTR_SIZE_MAX is refused; one of XATTR_SIZE_MAX is not, but the
+     * filesystem may have no room for it (ext4 has not). */
+    static char name[XATTR_NAME_MAX + 2];
+    lc_bytes_copy(name, "user.", 5);
+    lc_bytes_fill(name + 5, 'n', XATTR_NAME_MAX + 1 - 5);
+    name[XATTR_NAME_MAX + 1] = '\0';
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, name, NULL, 0), -(lc_sysret)LC_ERR_RANGE);
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, name, "x", 1, 0), -(lc_sysret)LC_ERR_RANGE);
+    name[XATTR_NAME_MAX] = '\0';
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, name, NULL, 0), -(lc_sysret)LC_ERR_NODATA);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, "", NULL, 0), -(lc_sysret)LC_ERR_RANGE);
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, "lightc", "x", 1, 0), -(lc_sysret)LC_ERR_OPNOTSUPP);
+    static char big[XATTR_SIZE_MAX + 1];
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(fd, XATTR_OTHER, big, sizeof big, 0), -(lc_sysret)LC_ERR_2BIG);
+    lc_sysret most = lc_kernel_fsetxattr(fd, XATTR_OTHER, big, XATTR_SIZE_MAX, 0);
+    TEST_ASSERT(most == 0 || most == -LC_ERR_NOSPC);
+    if (most == 0) {
+        TEST_ASSERT_EQ(lc_kernel_fgetxattr(fd, XATTR_OTHER, NULL, 0), XATTR_SIZE_MAX);
+        TEST_ASSERT_EQ(lc_kernel_fremovexattr(fd, XATTR_OTHER), 0);
+    }
+    TEST_ASSERT_EQ(lc_kernel_flistxattr(fd, list, sizeof list), listed - (lc_sysret)(sizeof XATTR_NAME + sizeof XATTR_OTHER));
+
+    /* fd reaches the kernel as the first argument: -1 is no fd, and an
+     * O_PATH one holds no open file to give attributes of. */
+    TEST_ASSERT_EQ(lc_kernel_fsetxattr(-1, XATTR_NAME, "x", 1, 0), -(lc_sysret)LC_ERR_BADF);
+    TEST_ASSERT_EQ(lc_kernel_fgetxattr(-1, XATTR_NAME, NULL, 0), -(lc_sysret)LC_ERR_BADF);
+    TEST_ASSERT_EQ(lc_kernel_flistxattr(-1, NULL, 0), -(lc_sysret)LC_ERR_BADF);
+    TEST_ASSERT_EQ(lc_kernel_fremovexattr(-1, XATTR_NAME), -(lc_sysret)LC_ERR_BADF);
+    lc_sysret path = lc_kernel_open_file(XATTR_FILE, O_PATH | O_CLOEXEC, 0);
+    TEST_REQUIRE(path >= 0);
+    TEST_ASSERT_EQ(lc_kernel_flistxattr((int32_t)path, NULL, 0), -(lc_sysret)LC_ERR_BADF);
+    lc_kernel_close_file((int32_t)path);
+
+    lc_kernel_close_file(fd);
+    TEST_ASSERT_EQ(lc_kernel_unlinkat(AT_FDCWD, XATTR_FILE, 0), 0);
+}
+
 /* ===== lc_statfs's flags, of tmpfs mounts in a user namespace =====
  *
  * The first process of new user and mount namespaces mounts a tmpfs with
@@ -1608,6 +1744,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_linkat);
     TEST_RUN(test_utimensat);
     TEST_RUN(test_statfs);
+    TEST_RUN(test_xattr_user_attributes);
     TEST_RUN(test_statfs_flags_of_mounts);
     TEST_RUN(test_identity_ids);
     TEST_RUN(test_capget_reads_the_sets);

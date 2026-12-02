@@ -264,6 +264,8 @@ lc_kernel_fchmodat	fchmodat2	x86_64 aarch64
 lc_kernel_fchownat	fchownat	x86_64 aarch64
 lc_kernel_fcntl	fcntl	x86_64 aarch64
 lc_kernel_fcntl_pointer	fcntl	x86_64 aarch64
+lc_kernel_fgetxattr	fgetxattr	x86_64 aarch64
+lc_kernel_flistxattr	flistxattr	x86_64 aarch64
 lc_kernel_flock	flock	x86_64 aarch64
 lc_kernel_fork	clone	x86_64 aarch64
 lc_kernel_fork	exit_group	x86_64 aarch64
@@ -272,6 +274,8 @@ lc_kernel_fork	madvise	x86_64 aarch64
 lc_kernel_fork	munmap	x86_64 aarch64
 lc_kernel_fork	rt_sigprocmask	x86_64 aarch64
 lc_kernel_fork	write	x86_64 aarch64
+lc_kernel_fremovexattr	fremovexattr	x86_64 aarch64
+lc_kernel_fsetxattr	fsetxattr	x86_64 aarch64
 lc_kernel_fstatfs	fstatfs	x86_64 aarch64
 lc_kernel_futex_wait	futex	x86_64 aarch64
 lc_kernel_futex_wake	futex	x86_64 aarch64

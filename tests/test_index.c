@@ -553,6 +553,11 @@ static void case_lc_kernel_execveat(void) {
     enter();
     (void)lc_kernel_execveat(-1, "", none, none, AT_EMPTY_PATH);
 }
+/* The extended attributes' fd forms, on fd -1 */
+static void case_lc_kernel_fsetxattr(void) { enter(); (void)lc_kernel_fsetxattr(-1, "user.x", "x", 1, XATTR_CREATE); }
+static void case_lc_kernel_fgetxattr(void) { char b[16]; enter(); (void)lc_kernel_fgetxattr(-1, "user.x", b, sizeof b); }
+static void case_lc_kernel_flistxattr(void) { char b[16]; enter(); (void)lc_kernel_flistxattr(-1, b, sizeof b); }
+static void case_lc_kernel_fremovexattr(void) { enter(); (void)lc_kernel_fremovexattr(-1, "user.x"); }
 static void case_lc_kernel_ppoll(void) { lc_timespec ts = { 0, 0 }; enter(); (void)lc_kernel_ppoll(NULL, 0, &ts, NULL, 0); }
 static void case_lc_kernel_wait_for_signal(void) {
     uint64_t none = 0;
@@ -1237,6 +1242,8 @@ static const index_case cases[] = {
     CASE(lc_kernel_utimensat), CASE(lc_kernel_umask), CASE(lc_kernel_flock), CASE(lc_kernel_fcntl),
     CASE(lc_kernel_fcntl_pointer), CASE(lc_kernel_statfs), CASE(lc_kernel_fstatfs),
     CASE(lc_kernel_memfd_create), CASE(lc_kernel_execveat),
+    CASE(lc_kernel_fsetxattr), CASE(lc_kernel_fgetxattr), CASE(lc_kernel_flistxattr),
+    CASE(lc_kernel_fremovexattr),
     CASE(lc_kernel_ppoll),
     CASE(lc_kernel_wait_for_signal),
     CASE(lc_kernel_openat2),

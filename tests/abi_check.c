@@ -65,6 +65,7 @@
 #include <linux/in.h>        /* IPPROTO_*, INADDR_*, struct sockaddr_in */
 #include <linux/in6.h>       /* struct sockaddr_in6 */
 #include <linux/io_uring.h>  /* struct io_uring_sqe, IORING_* */
+#include <linux/limits.h>    /* XATTR_NAME_MAX, XATTR_SIZE_MAX, XATTR_LIST_MAX */
 #include <linux/magic.h>     /* CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC */
 #include <linux/memfd.h>     /* MFD_* */
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
@@ -85,6 +86,7 @@
 #include <linux/time_types.h>  /* struct __kernel_timespec */
 #include <linux/uio.h>       /* struct iovec */
 #include <linux/wait.h>      /* WNOHANG */
+#include <linux/xattr.h>     /* XATTR_CREATE, XATTR_REPLACE */
 #if defined(__x86_64__)
 #include <asm/prctl.h>       /* ARCH_SET_FS */
 #endif
@@ -250,6 +252,11 @@ struct sockaddr {
     /* <lightc/syscall.h>: madvise's MADV_WILLNEED (<linux/mman.h>), for    \
      * lc_file_map */                                                       \
     X(MADV_WILLNEED)                                                        \
+    /* <lightc/syscall.h>: fsetxattr's flags (<linux/xattr.h>), and the     \
+     * limits of an extended attribute's name, value and list               \
+     * (<linux/limits.h>) */                                                \
+    X(XATTR_CREATE) X(XATTR_REPLACE) X(XATTR_NAME_MAX) X(XATTR_SIZE_MAX)    \
+    X(XATTR_LIST_MAX)                                                       \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -1135,6 +1142,11 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef MOUNT_ATTR_NOSYMFOLLOW
 #undef MOUNT_ATTR_SIZE_VER0
 #undef MADV_WILLNEED
+#undef XATTR_CREATE
+#undef XATTR_REPLACE
+#undef XATTR_NAME_MAX
+#undef XATTR_SIZE_MAX
+#undef XATTR_LIST_MAX
 
 /*
  * src/kernel.h's HWCAP_* and HWCAP2_*, the bits of AT_HWCAP and AT_HWCAP2
@@ -1257,13 +1269,14 @@ AARCH64_HWCAPS(CHECK_HWCAP)
     X(symlinkat) X(unlinkat) X(readlinkat) X(fchownat) X(fchmodat)          \
     X(fchmodat2) X(faccessat2) X(fsync) X(renameat2) X(fchmod) X(fchdir)    \
     X(chroot) X(linkat) X(utimensat) X(umask) X(flock) X(statfs) X(fstatfs) \
-    X(memfd_create) X(execveat) X(unshare) X(setns) X(sethostname) X(prctl) \
-    X(seccomp) X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid)      \
-    X(setresgid) X(geteuid) X(getgid) X(getegid) X(capget) X(capset)        \
-    X(io_uring_setup) X(io_uring_enter) X(io_uring_register) X(open_tree)   \
-    X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open)  \
-    X(clone3) X(close_range) X(openat2) X(mount_setattr)                    \
-    X(pidfd_send_signal) X(waitid) X(ppoll) X(getrandom) X(sched_yield)
+    X(memfd_create) X(execveat) X(fsetxattr) X(fgetxattr) X(flistxattr)     \
+    X(fremovexattr) X(unshare) X(setns) X(sethostname) X(prctl) X(seccomp)  \
+    X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid) X(setresgid)    \
+    X(geteuid) X(getgid) X(getegid) X(capget) X(capset) X(io_uring_setup)   \
+    X(io_uring_enter) X(io_uring_register) X(open_tree) X(move_mount)       \
+    X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open) X(clone3)      \
+    X(close_range) X(openat2) X(mount_setattr) X(pidfd_send_signal)         \
+    X(waitid) X(ppoll) X(getrandom) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)

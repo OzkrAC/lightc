@@ -586,8 +586,12 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_fchmodat(int32_t dirfd, cons
 lightc/syscall.h: static inline lc_sysret lc_kernel_fchownat(int32_t dirfd, const char *path, uint32_t uid, uint32_t gid, int32_t flags);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_fcntl(int32_t fd, int32_t command, uint64_t argument);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_fcntl_pointer(int32_t fd, int32_t command, void *argument);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_fgetxattr(int32_t fd, const char *name, void *value, size_t size);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_flistxattr(int32_t fd, char *list, size_t size);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_flock(int32_t fd, int32_t operation);
 lightc/syscall.h: lc_sysret lc_kernel_fork(void);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_fremovexattr(int32_t fd, const char *name);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_fsetxattr(int32_t fd, const char *name, const void *value, size_t size, int32_t flags);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_fstatfs(int32_t fd, lc_statfs *info);
 lightc/syscall.h: static inline lc_sysret lc_kernel_futex_wait(int32_t *addr, int32_t expected);
 lightc/syscall.h: static inline lc_sysret lc_kernel_futex_wake(int32_t *addr, int32_t count);
