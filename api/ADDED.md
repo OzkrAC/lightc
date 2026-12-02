@@ -7,10 +7,10 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
-| 0.2.0-rc3 | not out yet | 20003 | 5 | 9 | 2 |
+| 0.2.0-rc3 | not out yet | 20003 | 6 | 9 | 4 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 90 | 215 | 42 |
+| All | | | 91 | 215 | 44 |
 
 ## 0.2.0-rc3, not out yet
 
@@ -29,6 +29,8 @@ What the tree has added since 0.2.0-rc2. Until 0.2.0-rc3 is out, its macros may 
 | `LC_HAS_GETEGID` | `lc_kernel_getegid` | `lightc/syscall.h` | The effective group id of the caller, the one the kernel checks access by. |
 | `LC_HAS_GETEUID` | `lc_kernel_geteuid` | `lightc/syscall.h` | The effective user id of the caller, the one the kernel checks access by. |
 | `LC_HAS_GETGID` | `lc_kernel_getgid` | `lightc/syscall.h` | The real group id of the caller. |
+| `LC_HAS_TERMIOS` | `lc_termios` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_termios;` |
+| `LC_HAS_TERMIOS` | `lc_winsize` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_winsize;` |
 
 ## 0.2.0-rc2, 2026-12-01
 

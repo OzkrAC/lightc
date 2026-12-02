@@ -53,6 +53,7 @@
 #include <asm/siginfo.h>     /* siginfo_t, SI_*, NSIG*, BUS_MCEERR_* */
 #include <asm/socket.h>      /* SOL_SOCKET, SO_* */
 #include <asm/statfs.h>      /* struct statfs */
+#include <asm/termios.h>     /* struct termios, struct winsize, TC*, TIOC*, the modes' bits */
 #include <asm/unistd.h>      /* __NR_* */
 #include <linux/auxvec.h>    /* AT_NULL, AT_PAGESZ */
 #include <linux/capability.h>  /* CAP_*, _LINUX_CAPABILITY_*, struct __user_cap_* */
@@ -193,6 +194,14 @@ struct sockaddr {
     X(PR_CAP_AMBIENT_IS_SET) X(PR_CAP_AMBIENT_RAISE) X(PR_CAP_AMBIENT_LOWER) \
     X(PR_CAP_AMBIENT_CLEAR_ALL) X(SECCOMP_MODE_DISABLED)                    \
     X(SECCOMP_MODE_STRICT) X(SECCOMP_MODE_FILTER)                           \
+    /* <lightc/syscall.h>: the terminal requests, the bits of the modes     \
+     * that a raw mode changes, two control character indexes and their     \
+     * count (<asm-generic/ioctls.h>, <asm-generic/termbits-common.h>,      \
+     * <asm-generic/termbits.h>, which x86_64 and aarch64 both use) */      \
+    X(TCGETS) X(TCSETS) X(TIOCSCTTY) X(TIOCGWINSZ) X(TIOCSWINSZ)            \
+    X(TIOCSPTLCK) X(TIOCGPTPEER) X(IGNBRK) X(BRKINT) X(PARMRK) X(ISTRIP)    \
+    X(INLCR) X(IGNCR) X(ICRNL) X(IXON) X(OPOST) X(CSIZE) X(CS8) X(PARENB)   \
+    X(ISIG) X(ICANON) X(ECHO) X(ECHONL) X(IEXTEN) X(VTIME) X(VMIN) X(NCCS)  \
     /* <lightc/netlink.h>: route netlink's protocol, message types, flags   \
      * and attributes (<linux/netlink.h>, <linux/rtnetlink.h>,              \
      * <linux/if_link.h>, <linux/if_addr.h>, <linux/veth.h>), and an        \
@@ -573,7 +582,7 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_TLS_KEY_CREATE_WITH_DESTRUCTOR) X(LC_HAS_TIMER_FD)             \
     X(LC_HAS_TIME_MONOTONIC_MS) X(LC_HAS_TIME_BOOTTIME_MS) X(LC_HAS_USERNS) \
     X(LC_HAS_LIO_LOOP_CREATE_EX) X(LC_HAS_CAPABILITIES) X(LC_HAS_GETEUID)   \
-    X(LC_HAS_GETGID) X(LC_HAS_GETEGID) X(LC_HAS_FXATTR)                     \
+    X(LC_HAS_GETGID) X(LC_HAS_GETEGID) X(LC_HAS_FXATTR) X(LC_HAS_TERMIOS)   \
     /* <lightc/heap.h> and <lightc/memory.h> */                             \
     X(LC_STATS)                                                             \
     /* <lightc/memory.h> */                                                 \
@@ -1007,6 +1016,34 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef SECCOMP_MODE_DISABLED
 #undef SECCOMP_MODE_STRICT
 #undef SECCOMP_MODE_FILTER
+/* <lightc/syscall.h>'s terminal requests, mode bits and indexes */
+#undef TCGETS
+#undef TCSETS
+#undef TIOCSCTTY
+#undef TIOCGWINSZ
+#undef TIOCSWINSZ
+#undef TIOCSPTLCK
+#undef TIOCGPTPEER
+#undef IGNBRK
+#undef BRKINT
+#undef PARMRK
+#undef ISTRIP
+#undef INLCR
+#undef IGNCR
+#undef ICRNL
+#undef IXON
+#undef OPOST
+#undef CSIZE
+#undef CS8
+#undef PARENB
+#undef ISIG
+#undef ICANON
+#undef ECHO
+#undef ECHONL
+#undef IEXTEN
+#undef VTIME
+#undef VMIN
+#undef NCCS
 /* <lightc/netlink.h>'s. IFLA_*, IFA_*, RTA_*, RTN_*, RT_SCOPE_*, RT_TABLE_*,
  * VETH_INFO_* and IFLA_INFO_* are enum constants of the UAPI, some with a
  * macro of the same name too: an #undef of one without does nothing, and
@@ -1672,6 +1709,24 @@ SAME_SIZE(lc_pollfd, struct pollfd)
 SAME_FIELD(lc_pollfd, fd, struct pollfd, fd)
 SAME_FIELD(lc_pollfd, events, struct pollfd, events)
 SAME_FIELD(lc_pollfd, revents, struct pollfd, revents)
+
+/* TCGETS and TCSETS read and write the kernel's struct termios of
+ * <asm-generic/termbits.h>, which both arches use: 36 bytes, with no
+ * speeds, unlike the C library's. TIOCGWINSZ and TIOCSWINSZ take a struct
+ * winsize (<asm-generic/termios.h>). */
+SAME_SIZE(lc_termios, struct termios)
+SAME_FIELD(lc_termios, input_flags, struct termios, c_iflag)
+SAME_FIELD(lc_termios, output_flags, struct termios, c_oflag)
+SAME_FIELD(lc_termios, control_flags, struct termios, c_cflag)
+SAME_FIELD(lc_termios, local_flags, struct termios, c_lflag)
+SAME_FIELD(lc_termios, line_discipline, struct termios, c_line)
+SAME_FIELD(lc_termios, control_characters, struct termios, c_cc)
+
+SAME_SIZE(lc_winsize, struct winsize)
+SAME_FIELD(lc_winsize, rows, struct winsize, ws_row)
+SAME_FIELD(lc_winsize, columns, struct winsize, ws_col)
+SAME_FIELD(lc_winsize, width_pixels, struct winsize, ws_xpixel)
+SAME_FIELD(lc_winsize, height_pixels, struct winsize, ws_ypixel)
 
 /*
  * src/kernel.h: the siginfo_t the kernel gives a handler of SA_SIGINFO,

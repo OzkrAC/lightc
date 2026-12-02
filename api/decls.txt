@@ -677,8 +677,10 @@ lightc/syscall.h: lc_sysret lc_syscall3(int64_t nr, int64_t a0, int64_t a1, int6
 lightc/syscall.h: lc_sysret lc_syscall4(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3);
 lightc/syscall.h: lc_sysret lc_syscall5(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4);
 lightc/syscall.h: lc_sysret lc_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+lightc/syscall.h: typedef struct { ... } lc_termios;
 lightc/syscall.h: typedef struct { ... } lc_timer_spec;
 lightc/syscall.h: typedef struct { ... } lc_timespec;
+lightc/syscall.h: typedef struct { ... } lc_winsize;
 lightc/thread.h: typedef struct { ... } lc_barrier;
 lightc/thread.h: void lc_barrier_init(lc_barrier *b, uint32_t thread_count);
 lightc/thread.h: void lc_barrier_wait(lc_barrier *b);

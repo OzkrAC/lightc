@@ -1023,6 +1023,152 @@ _Static_assert(sizeof(lc_pollfd) == 8, "lc_pollfd must be 8 bytes");
                        (int64_t)mask_size);
 }
 
+/* --- Terminals: modes, window size and pseudo-terminals ---
+ *
+ * The requests that lc_kernel_device_control makes on a terminal, the two
+ * structures they read and write, and the bits of the modes that a raw
+ * mode changes, under the kernel's names. x86_64 and aarch64 both take
+ * them from the kernel's asm-generic/ioctls.h and asm-generic/termbits.h,
+ * so each value and layout is the same on both arches. A request on an fd
+ * that is no terminal gives -ENOTTY, so TCGETS tells whether an fd is one.
+ *
+ * A pseudo-terminal, a pty, is a pair of ends: the master, which each open
+ * of /dev/ptmx makes anew, and its peer, the terminal a program runs on,
+ * which shows in /dev/pts. What one end writes, the other reads, through
+ * the peer's modes. The peer starts locked, and opening it gives -EIO
+ * until TIOCSPTLCK unlocks it. TIOCGPTPEER (Linux 4.13, older than
+ * lightc's floor of 5.10) then opens it from the master's fd, by no path,
+ * so that nothing put at a path in /dev/pts can stand in for it.
+ */
+
+/*
+ * The requests, as lc_kernel_device_control(fd, request, arg) makes them:
+ *
+ *   TCGETS       writes the terminal's modes to the lc_termios at arg.
+ *   TCSETS       sets them from the lc_termios at arg, at once, as
+ *                tcsetattr's TCSANOW does: it neither waits for output to
+ *                drain nor drops input.
+ *   TIOCGWINSZ   writes the terminal's window size to the lc_winsize at arg.
+ *   TIOCSWINSZ   sets it from the lc_winsize at arg. A change sends SIGWINCH
+ *                to the terminal's foreground process group. The two ends
+ *                of a pty share one size, which either end sets, and a
+ *                change sends SIGWINCH to the peer's foreground group.
+ *   TIOCSCTTY    makes the terminal the controlling terminal of the caller's
+ *                session, and the caller's process group its foreground
+ *                one. arg is no pointer but 0, or 1 to take the terminal
+ *                from another session that has it, which needs
+ *                CAP_SYS_ADMIN. The caller must lead its session, as
+ *                lc_kernel_create_session makes it, and the session must
+ *                have no controlling terminal yet: -EPERM otherwise, and
+ *                for a terminal that another session has. A session that
+ *                has this terminal already gets 0.
+ *   TIOCSPTLCK   on a master, locks its peer when the int32_t at arg is
+ *                other than 0, and unlocks it when it is 0.
+ *   TIOCGPTPEER  on a master, opens its peer and returns the new fd. arg is
+ *                no pointer but the open's flags: O_RDWR, O_NOCTTY, which
+ *                keeps the peer from becoming the controlling terminal of
+ *                a session leader that has none, and O_CLOEXEC. -EIO on a
+ *                terminal that is no master, and while the peer is
+ *                locked: that failed open also makes the fds already open
+ *                on the peer give -EIO, until an open of it succeeds.
+ */
+#define TCGETS       0x5401
+#define TCSETS       0x5402
+#define TIOCSCTTY    0x540E
+#define TIOCGWINSZ   0x5413
+#define TIOCSWINSZ   0x5414
+#define TIOCSPTLCK   0x40045431
+#define TIOCGPTPEER  0x5441
+
+/*
+ * The bits of an lc_termios's modes that a raw mode clears, as cfmakeraw
+ * does, so that the terminal hands each byte on as it comes, and CS8,
+ * which it sets.
+ *
+ * input_flags: IGNBRK ignores a break, and BRKINT makes one send SIGINT;
+ * PARMRK marks a byte that has a parity or framing error; ISTRIP clears
+ * the eighth bit of each byte; INLCR turns NL into CR, IGNCR drops CR, and
+ * ICRNL turns CR into NL; IXON stops output at the STOP character, ^S,
+ * until the START character, ^Q.
+ *
+ * output_flags: OPOST processes output, as ONLCR's NL into CR NL does.
+ *
+ * control_flags: CSIZE masks the size of a character, which CS8 makes 8
+ * bits, and PARENB adds a parity bit to each.
+ *
+ * local_flags: ISIG makes the INTR, QUIT and SUSP characters send SIGINT,
+ * SIGQUIT and SIGTSTP; ICANON, canonical mode, reads by lines, which the
+ * ERASE and KILL characters edit; ECHO echoes each byte read; ECHONL, in
+ * canonical mode, echoes NL even without ECHO; IEXTEN makes the
+ * characters of the extensions, such as LNEXT and WERASE, special.
+ */
+#define IGNBRK  0x001
+#define BRKINT  0x002
+#define PARMRK  0x008
+#define ISTRIP  0x020
+#define INLCR   0x040
+#define IGNCR   0x080
+#define ICRNL   0x100
+#define IXON    0x400
+#define OPOST   0x01
+#define CSIZE   0x00000030
+#define CS8     0x00000030
+#define PARENB  0x00000100
+#define ISIG    0x00001
+#define ICANON  0x00002
+#define ECHO    0x00008
+#define ECHONL  0x00040
+#define IEXTEN  0x08000
+
+/* Two indexes of an lc_termios's control_characters, and its length. In
+ * non-canonical mode, without ICANON, a read waits for VMIN bytes, and
+ * VTIME is a timer in tenths of a second: VMIN 1 and VTIME 0, a raw
+ * mode's, make a read return as soon as there is one byte. */
+#define VTIME  5
+#define VMIN   6
+#define NCCS   19
+
+/*
+ * A terminal's modes, the kernel's struct termios as TCGETS and TCSETS
+ * take it: 36 bytes on both arches. It is not glibc's struct termios,
+ * which has 32 control characters and two speeds after them, 60 bytes in
+ * all, and of which the kernel reads and writes only the first 36.
+ * input_flags, output_flags, control_flags and local_flags hold the bits
+ * above, and others lightc does not name, such as the line speed in
+ * control_flags. line_discipline is 0, N_TTY, for every terminal but one
+ * that a program has set another on. control_characters holds the special
+ * characters, such as INTR and EOF, by their V* indexes, and VMIN and
+ * VTIME. Change a terminal's modes by reading them with TCGETS, changing
+ * the bits and characters wanted, and setting them with TCSETS, so that
+ * the rest stay as they were.
+ */
+typedef struct {
+    uint32_t input_flags;
+    uint32_t output_flags;
+    uint32_t control_flags;
+    uint32_t local_flags;
+    uint8_t  line_discipline;
+    uint8_t  control_characters[NCCS];
+} lc_termios;
+
+_Static_assert(sizeof(lc_termios) == 36, "lc_termios must be 36 bytes");
+
+/*
+ * A terminal's window size, the kernel's struct winsize as TIOCGWINSZ and
+ * TIOCSWINSZ take it: 8 bytes on both arches. rows and columns count
+ * characters, and width_pixels and height_pixels are the window's size in
+ * pixels, 0 where nobody set them. A pty keeps the size for programs to
+ * read and does nothing else with it; a new pty's is all 0.
+ */
+typedef struct {
+    uint16_t rows;
+    uint16_t columns;
+    uint16_t width_pixels;
+    uint16_t height_pixels;
+} lc_winsize;
+
+_Static_assert(sizeof(lc_winsize) == 8, "lc_winsize must be 8 bytes");
+
 /* --- Filesystem --- */
 
 /* mount flags */

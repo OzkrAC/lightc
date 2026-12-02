@@ -399,6 +399,13 @@ lc_statfs.name_max offset 64 size 8: uint64_t
 lc_statfs.fragment_size offset 72 size 8: uint64_t
 lc_statfs.flags offset 80 size 8: uint64_t
 lc_statfs.spare offset 88 size 32: uint64_t[4]
+lc_termios size 36 align 4
+lc_termios.input_flags offset 0 size 4: uint32_t
+lc_termios.output_flags offset 4 size 4: uint32_t
+lc_termios.control_flags offset 8 size 4: uint32_t
+lc_termios.local_flags offset 12 size 4: uint32_t
+lc_termios.line_discipline offset 16 size 1: uint8_t
+lc_termios.control_characters offset 17 size 19: uint8_t[19]
 lc_thread size 32 align 8
 lc_thread.tid offset 0 size 4: int32_t
 lc_thread.stack_base offset 8 size 8: void *
@@ -415,6 +422,11 @@ lc_wait_status.state offset 0 size 4: lc_child_state
 lc_wait_status.code offset 4 size 4: int32_t
 lc_wait_status.signal offset 8 size 4: int32_t
 lc_wait_status.core_dumped offset 12 size 1: bool
+lc_winsize size 8 align 2
+lc_winsize.rows offset 0 size 2: uint16_t
+lc_winsize.columns offset 2 size 2: uint16_t
+lc_winsize.width_pixels offset 4 size 2: uint16_t
+lc_winsize.height_pixels offset 6 size 2: uint16_t
 lc_writer size 32 align 8
 lc_writer.fd offset 0 size 4: int32_t
 lc_writer.error offset 4 size 4: int32_t

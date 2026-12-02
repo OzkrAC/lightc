@@ -355,6 +355,328 @@ static void test_read_write_retry_eintr(void) {
     TEST_ASSERT_OK(lc_signal_reset(LC_SIGALRM));
 }
 
+/* ===== Terminals: a pseudo-terminal from /dev/ptmx =====
+ *
+ * Each test opens a pty's master from /dev/ptmx, unlocks its peer with
+ * TIOCSPTLCK and opens the peer from the master with TIOCGPTPEER, as
+ * lightbox gives a command its terminal. A new peer has the kernel's
+ * modes for one: canonical, with echo. Where there is no /dev/ptmx, or no
+ * devpts at /dev/pts beside it, as in some containers, the open gives
+ * -ENOENT or -ENODEV and the test skips. GitHub's runners are virtual
+ * machines, and have both.
+ *
+ * What the master writes, the peer reads once the kernel's line
+ * discipline has taken it, which it does in a worker of its own, and what
+ * that echoes reaches the master after that: so each read waits with
+ * ppoll. That a byte was not echoed shows in what the next echo brings, as
+ * the kernel keeps their order.
+ */
+#define PTMX_PATH         "/dev/ptmx"
+#define PTY_WAIT_SECONDS  2
+
+/* The flags lightbox opens a peer with, as TIOCGPTPEER takes them. */
+#define PTY_PEER_FLAGS  ((void *)(uintptr_t)(O_RDWR | O_NOCTTY | O_CLOEXEC))
+
+/* Open a pty's master, or give the open's error. */
+static lc_sysret pty_open_master(void) {
+    return lc_kernel_open_file(PTMX_PATH, O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+}
+
+/* True when the open of the master failed for want of ptys here. */
+static bool pty_missing(lc_sysret master) {
+    return master == -LC_ERR_NOENT || master == -LC_ERR_NODEV;
+}
+
+/* Unlock the peer of master and open it with flags: its fd, or the error. */
+static lc_sysret pty_open_peer(int32_t master, void *flags) {
+    int32_t unlocked = 0;
+    lc_sysret ret = lc_kernel_device_control(master, TIOCSPTLCK, &unlocked);
+    if (ret < 0) return ret;
+    return lc_kernel_device_control(master, TIOCGPTPEER, flags);
+}
+
+/* Read from fd until count bytes are at text, waiting for them with ppoll
+ * for PTY_WAIT_SECONDS in all. Returns how many it read. */
+static size_t pty_read(int32_t fd, char *text, size_t count) {
+    lc_timespec left = { .seconds = PTY_WAIT_SECONDS, .nanoseconds = 0 };
+    size_t got = 0;
+    while (got < count) {
+        lc_pollfd entry = { .fd = fd, .events = POLLIN, .revents = 0 };
+        lc_sysret ready = lc_kernel_ppoll(&entry, 1, &left, NULL, 0);
+        if (ready == -LC_ERR_INTR) continue;
+        if (ready != 1 || (entry.revents & POLLIN) == 0) break;
+        lc_sysret n = lc_kernel_read_bytes(fd, text + got, count - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    return got;
+}
+
+/* The lowest free fd, which an open takes. */
+static lc_sysret lowest_free_fd(void) {
+    lc_sysret fd = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    if (fd >= 0) lc_kernel_close_file((int32_t)fd);
+    return fd;
+}
+
+/* Runs body(master, peer) in a forked child, and returns how the child
+ * ended: 0 when every check of body passed, 1 when one failed, or 128 plus
+ * the signal that killed it; -1 if the fork failed. */
+static int32_t pty_in_child(void (*body)(int32_t, int32_t), int32_t master, int32_t peer) {
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        _test_current_failed = 0;
+        body(master, peer);
+        lc_kernel_exit(_test_current_failed > 0 ? 1 : 0);
+    }
+    if (pid < 0) return -1;
+    int32_t status = 0;
+    while (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == -LC_ERR_INTR) {}
+    return (status & 0x7f) ? 128 + (status & 0x7f) : (status >> 8) & 0xff;
+}
+
+/* ===== TIOCSPTLCK, TIOCGPTPEER, TCGETS, TCSETS and the window size =====
+ *
+ * The peer opens only once unlocked, with the flags given; an open of it
+ * while locked again also makes the open peer give -EIO, until it opens
+ * again; and TIOCGPTPEER on a terminal that is no master gives -EIO. The
+ * new peer's modes are the kernel's defaults, each bit and character in
+ * the field the kernel has it in. ECHO turned off with TCSETS reads back
+ * off with TCGETS, with the rest as set, and the peer echoes nothing of a
+ * line then; with ECHONL too, only its NL. The window size, all 0 at
+ * first, set on either end reads back on both. No fd is left open. */
+static void test_pty_echo_and_window_size(void) {
+    lc_sysret free_before = lowest_free_fd();
+    TEST_REQUIRE(free_before >= 0);
+    lc_sysret master = pty_open_master();
+    if (pty_missing(master))
+        TEST_SKIP("no pseudo-terminals here: no /dev/ptmx, or no devpts at /dev/pts beside it");
+    TEST_REQUIRE(master >= 0);
+    int32_t m = (int32_t)master;
+
+    /* Locked, the peer does not open, and the failed open leaves no fd */
+    TEST_ASSERT_EQ(lc_kernel_device_control(m, TIOCGPTPEER, PTY_PEER_FLAGS), -(lc_sysret)LC_ERR_IO);
+    lc_sysret peer = pty_open_peer(m, PTY_PEER_FLAGS);
+    TEST_REQUIRE(peer >= 0);
+    int32_t p = (int32_t)peer;
+    TEST_ASSERT_EQ(lc_kernel_fcntl(p, F_GETFD, 0), FD_CLOEXEC);
+    TEST_ASSERT_EQ(lc_kernel_fcntl(p, F_GETFL, 0) & O_ACCMODE, O_RDWR);
+
+    /* Locked again, the peer does not open, and that failed open makes
+     * the open peer give -EIO too, until an open of it succeeds */
+    int32_t locked = 1;
+    TEST_ASSERT_EQ(lc_kernel_device_control(m, TIOCSPTLCK, &locked), 0);
+    TEST_ASSERT_EQ(lc_kernel_device_control(m, TIOCGPTPEER, PTY_PEER_FLAGS), -(lc_sysret)LC_ERR_IO);
+    TEST_ASSERT_EQ(lc_kernel_write_bytes(p, "x", 1), -(lc_sysret)LC_ERR_IO);
+    lc_sysret second = pty_open_peer(m, PTY_PEER_FLAGS);
+    TEST_ASSERT(second >= 0);
+    TEST_ASSERT_EQ(lc_kernel_close_file((int32_t)second), 0);
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TIOCGPTPEER, PTY_PEER_FLAGS), -(lc_sysret)LC_ERR_IO);
+
+    /* A new pty's modes: the kernel's tty_std_termios, with CS8, VMIN 1
+     * and VTIME 0, on the line discipline N_TTY, 0 */
+    lc_termios modes;
+    lc_bytes_fill(&modes, 0xa5, sizeof modes);
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCGETS, &modes), 0);
+    TEST_ASSERT_EQ(modes.input_flags & (IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON),
+                   (uint32_t)(ICRNL | IXON));
+    TEST_ASSERT_EQ(modes.output_flags & OPOST, (uint32_t)OPOST);
+    TEST_ASSERT_EQ(modes.control_flags & (CSIZE | PARENB), (uint32_t)CS8);
+    TEST_ASSERT_EQ(modes.local_flags & (ISIG | ICANON | ECHO | ECHONL | IEXTEN),
+                   (uint32_t)(ISIG | ICANON | ECHO | IEXTEN));
+    TEST_ASSERT_EQ(modes.line_discipline, 0);
+    TEST_ASSERT_EQ(modes.control_characters[VMIN], 1);
+    TEST_ASSERT_EQ(modes.control_characters[VTIME], 0);
+
+    /* ECHO off: TCGETS gives back every field as TCSETS set it */
+    lc_termios quiet = modes;
+    quiet.local_flags &= ~(uint32_t)ECHO;
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCSETS, &quiet), 0);
+    lc_termios got;
+    lc_bytes_fill(&got, 0xa5, sizeof got);
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCGETS, &got), 0);
+    TEST_ASSERT_EQ(got.local_flags & ECHO, 0);
+    TEST_ASSERT_EQ(lc_bytes_compare(&got, &quiet, sizeof got), 0);
+
+    /* Without ECHO, a line reaches the peer and nothing comes back; with
+     * ECHONL, only its NL, which the default output processing, ONLCR,
+     * sends as CR NL. With ECHO again a line comes back whole, after that
+     * one NL: so nothing of the first line was echoed. Each line is read
+     * from the peer before the modes change again, so that the line
+     * discipline has taken it with the modes it was meant for. */
+    char text[8];
+    TEST_ASSERT_EQ(lc_kernel_write_bytes(m, "b\n", 2), 2);
+    TEST_ASSERT_EQ(pty_read(p, text, 2), 2);
+    TEST_ASSERT_STR_EQ(text, 2, "b\n", 2);
+    quiet.local_flags |= ECHONL;
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCSETS, &quiet), 0);
+    TEST_ASSERT_EQ(lc_kernel_write_bytes(m, "d\n", 2), 2);
+    TEST_ASSERT_EQ(pty_read(p, text, 2), 2);
+    TEST_ASSERT_STR_EQ(text, 2, "d\n", 2);
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCSETS, &modes), 0);
+    TEST_ASSERT_EQ(lc_kernel_write_bytes(m, "c\n", 2), 2);
+    TEST_ASSERT_EQ(pty_read(p, text, 2), 2);
+    TEST_ASSERT_STR_EQ(text, 2, "c\n", 2);
+    TEST_ASSERT_EQ(pty_read(m, text, 5), 5);
+    TEST_ASSERT_STR_EQ(text, 5, "\r\nc\r\n", 5);
+
+    /* The window size: all 0 for a new pty, and one for both ends */
+    lc_winsize size;
+    lc_bytes_fill(&size, 0xa5, sizeof size);
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TIOCGWINSZ, &size), 0);
+    TEST_ASSERT_EQ(size.rows, 0);
+    TEST_ASSERT_EQ(size.columns, 0);
+    TEST_ASSERT_EQ(size.width_pixels, 0);
+    TEST_ASSERT_EQ(size.height_pixels, 0);
+    lc_winsize wide = { .rows = 37, .columns = 113, .width_pixels = 1017, .height_pixels = 777 };
+    TEST_ASSERT_EQ(lc_kernel_device_control(m, TIOCSWINSZ, &wide), 0);
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TIOCGWINSZ, &size), 0);
+    TEST_ASSERT_EQ(size.rows, 37);
+    TEST_ASSERT_EQ(size.columns, 113);
+    TEST_ASSERT_EQ(size.width_pixels, 1017);
+    TEST_ASSERT_EQ(size.height_pixels, 777);
+    lc_winsize narrow = { .rows = 24, .columns = 80, .width_pixels = 0, .height_pixels = 0 };
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TIOCSWINSZ, &narrow), 0);
+    TEST_ASSERT_EQ(lc_kernel_device_control(m, TIOCGWINSZ, &size), 0);
+    TEST_ASSERT_EQ(size.rows, 24);
+    TEST_ASSERT_EQ(size.columns, 80);
+    TEST_ASSERT_EQ(size.width_pixels, 0);
+    TEST_ASSERT_EQ(size.height_pixels, 0);
+
+    /* An fd that is no terminal, a pipe's, takes none of the requests */
+    int32_t pipe_fds[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(pipe_fds, O_CLOEXEC), 0);
+    TEST_ASSERT_EQ(lc_kernel_device_control(pipe_fds[0], TCGETS, &got), -(lc_sysret)LC_ERR_NOTTY);
+    TEST_ASSERT_EQ(lc_kernel_device_control(pipe_fds[0], TIOCGWINSZ, &size), -(lc_sysret)LC_ERR_NOTTY);
+    TEST_ASSERT_EQ(lc_kernel_close_file(pipe_fds[0]), 0);
+    TEST_ASSERT_EQ(lc_kernel_close_file(pipe_fds[1]), 0);
+
+    /* Both ends close, and no fd of the test's is left open */
+    TEST_ASSERT_EQ(lc_kernel_close_file(p), 0);
+    TEST_ASSERT_EQ(lc_kernel_close_file(m), 0);
+    TEST_ASSERT_EQ(lc_kernel_fcntl(p, F_GETFD, 0), -(lc_sysret)LC_ERR_BADF);
+    TEST_ASSERT_EQ(lc_kernel_fcntl(m, F_GETFD, 0), -(lc_sysret)LC_ERR_BADF);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_before);
+}
+
+/* ===== A raw mode, as lightbox's make_raw sets it =====
+ *
+ * The bits that cfmakeraw clears, cleared, CS8 set, and VMIN 1 and VTIME
+ * 0: TCGETS gives back what TCSETS set. The peer then reads what the
+ * master writes as it comes, with no NL: CR stays CR (no ICRNL), ^C and ^S
+ * are bytes (no ISIG, no IXON), and the eighth bit stays (no ISTRIP). What
+ * the peer writes reaches the master as it is, NL with no CR (no OPOST),
+ * and with nothing before it, as nothing was echoed (no ECHO). */
+static void test_pty_raw_mode(void) {
+    lc_sysret master = pty_open_master();
+    if (pty_missing(master))
+        TEST_SKIP("no pseudo-terminals here: no /dev/ptmx, or no devpts at /dev/pts beside it");
+    TEST_REQUIRE(master >= 0);
+    int32_t m = (int32_t)master;
+    lc_sysret peer = pty_open_peer(m, PTY_PEER_FLAGS);
+    TEST_REQUIRE(peer >= 0);
+    int32_t p = (int32_t)peer;
+
+    lc_termios raw;
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCGETS, &raw), 0);
+    raw.input_flags &= ~(uint32_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.output_flags &= ~(uint32_t)OPOST;
+    raw.local_flags &= ~(uint32_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    raw.control_flags &= ~(uint32_t)(CSIZE | PARENB);
+    raw.control_flags |= CS8;
+    raw.control_characters[VMIN] = 1;
+    raw.control_characters[VTIME] = 0;
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCSETS, &raw), 0);
+    lc_termios got;
+    lc_bytes_fill(&got, 0xa5, sizeof got);
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TCGETS, &got), 0);
+    TEST_ASSERT_EQ(lc_bytes_compare(&got, &raw, sizeof got), 0);
+
+    char text[8];
+    TEST_ASSERT_EQ(lc_kernel_write_bytes(m, "\r\003\023\351", 4), 4);
+    TEST_ASSERT_EQ(pty_read(p, text, 4), 4);
+    TEST_ASSERT_STR_EQ(text, 4, "\r\003\023\351", 4);
+    TEST_ASSERT_EQ(lc_kernel_write_bytes(p, "x\n", 2), 2);
+    TEST_ASSERT_EQ(pty_read(m, text, 2), 2);
+    TEST_ASSERT_STR_EQ(text, 2, "x\n", 2);
+
+    TEST_ASSERT_EQ(lc_kernel_close_file(p), 0);
+    TEST_ASSERT_EQ(lc_kernel_close_file(m), 0);
+}
+
+/* In a grandchild of the test that leads a session of its own: the peer
+ * is the child's session's, so TIOCSCTTY gives -EPERM. The peer of a new
+ * pty, opened without O_NOCTTY, becomes this session's controlling
+ * terminal, which /dev/tty then opens: the one of that pty's window size. */
+static void pty_other_session(int32_t master, int32_t peer) {
+    (void)master;
+    TEST_ASSERT(lc_kernel_create_session() > 0);
+    TEST_ASSERT_EQ(lc_kernel_device_control(peer, TIOCSCTTY, (void *)0), -(lc_sysret)LC_ERR_PERM);
+
+    lc_sysret other = pty_open_master();
+    TEST_REQUIRE(other >= 0);
+    lc_winsize size = { .rows = 7, .columns = 9, .width_pixels = 0, .height_pixels = 0 };
+    TEST_ASSERT_EQ(lc_kernel_device_control((int32_t)other, TIOCSWINSZ, &size), 0);
+    lc_sysret other_peer = pty_open_peer((int32_t)other, (void *)(uintptr_t)(O_RDWR | O_CLOEXEC));
+    TEST_ASSERT(other_peer >= 0);
+    lc_sysret tty = lc_kernel_open_file("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+    TEST_REQUIRE(tty >= 0);
+    lc_winsize seen = { 0 };
+    TEST_ASSERT_EQ(lc_kernel_device_control((int32_t)tty, TIOCGWINSZ, &seen), 0);
+    TEST_ASSERT_EQ(seen.rows, 7);
+    TEST_ASSERT_EQ(seen.columns, 9);
+}
+
+/* In a child of the test: a session leader that takes the peer, of a
+ * window size of 51 by 132, as its controlling terminal. */
+static void pty_take_terminal(int32_t master, int32_t peer) {
+    TEST_ASSERT_EQ(lc_kernel_create_session(), (lc_sysret)lc_kernel_get_process_id());
+    TEST_ASSERT_EQ(lc_kernel_open_file("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC, 0), -(lc_sysret)LC_ERR_NXIO);
+    lc_sysret second = lc_kernel_device_control(master, TIOCGPTPEER, PTY_PEER_FLAGS);
+    TEST_ASSERT(second >= 0);
+    TEST_ASSERT_EQ(lc_kernel_open_file("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC, 0), -(lc_sysret)LC_ERR_NXIO);
+
+    TEST_ASSERT_EQ(lc_kernel_device_control(peer, TIOCSCTTY, (void *)0), 0);
+    lc_sysret tty = lc_kernel_open_file("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+    TEST_REQUIRE(tty >= 0);
+    lc_winsize seen = { 0 };
+    TEST_ASSERT_EQ(lc_kernel_device_control((int32_t)tty, TIOCGWINSZ, &seen), 0);
+    TEST_ASSERT_EQ(seen.rows, 51);
+    TEST_ASSERT_EQ(seen.columns, 132);
+    TEST_ASSERT_EQ(lc_kernel_device_control(peer, TIOCSCTTY, (void *)0), 0);
+
+    TEST_ASSERT_EQ(pty_in_child(pty_other_session, master, peer), 0);
+}
+
+/* ===== TIOCSCTTY: the peer as a session's controlling terminal =====
+ *
+ * Only a session leader whose session has no controlling terminal may
+ * take one: the test's process, which leads no session, gets -EPERM. A
+ * child that lc_kernel_create_session made a leader has none, so /dev/tty,
+ * which opens the caller's, gives -ENXIO, also once the child has opened
+ * a peer with O_NOCTTY. After TIOCSCTTY on the peer, /dev/tty opens that
+ * terminal, and TIOCSCTTY again gives 0; a grandchild that leads a session
+ * of its own gets -EPERM for it, and takes the peer of a new pty, opened
+ * without O_NOCTTY, by that open. */
+static void test_pty_controlling_terminal(void) {
+    lc_sysret master = pty_open_master();
+    if (pty_missing(master))
+        TEST_SKIP("no pseudo-terminals here: no /dev/ptmx, or no devpts at /dev/pts beside it");
+    TEST_REQUIRE(master >= 0);
+    int32_t m = (int32_t)master;
+    lc_sysret peer = pty_open_peer(m, PTY_PEER_FLAGS);
+    TEST_REQUIRE(peer >= 0);
+    int32_t p = (int32_t)peer;
+    lc_winsize size = { .rows = 51, .columns = 132, .width_pixels = 0, .height_pixels = 0 };
+    TEST_ASSERT_EQ(lc_kernel_device_control(m, TIOCSWINSZ, &size), 0);
+
+    TEST_ASSERT_EQ(lc_kernel_device_control(p, TIOCSCTTY, (void *)0), -(lc_sysret)LC_ERR_PERM);
+    TEST_ASSERT_EQ(pty_in_child(pty_take_terminal, m, p), 0);
+
+    TEST_ASSERT_EQ(lc_kernel_close_file(p), 0);
+    TEST_ASSERT_EQ(lc_kernel_close_file(m), 0);
+}
+
 /* ===== Files, paths and descriptors =====
  *
  * The wrappers of fchmod, fchdir, chroot, linkat, utimensat, umask, flock,
@@ -1731,6 +2053,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_fchmodat_symlink_nofollow);
     TEST_RUN(test_clock_sleep);
     TEST_RUN(test_read_write_retry_eintr);
+    TEST_RUN(test_pty_echo_and_window_size);
+    TEST_RUN(test_pty_raw_mode);
+    TEST_RUN(test_pty_controlling_terminal);
     TEST_RUN(test_flock_two_opens_conflict);
     TEST_RUN(test_fcntl_integer_commands);
     TEST_RUN(test_fcntl_record_locks);
