@@ -1,0 +1,131 @@
+name: Nightly math sweep
+
+# Each night, the whole sweep of tools/math-sweep.c, on x86_64 and on a
+# native aarch64 runner, then a job that compares the hashes the two wrote.
+# ci/math-sweep.sh runs it: every function of <lightc/math.h> against the
+# host's libm, within its bound, on all 2^32 floats for a float function of
+# one argument and on the tool's samples for the others, and the compiler
+# helpers of src/compiler_rt.c, which convert _Float16 and __bf16 and count
+# bits, against the CPU's instructions for them, bit for bit. A function's
+# hash is the same on any machine that gives the same results, so the two
+# arches must agree on every one. No qemu here: qemu-user emulates the
+# floating point in software, so a sweep under it would check the
+# emulator, not the CPU.
+#
+# GitHub runs a scheduled workflow, and offers workflow_dispatch, only from
+# the default branch, main. So a push to main or to a *-pre branch that
+# changes what the sweep checks runs it too: the commit that adds this
+# file, or one that changes a math source, the helpers, the math header or
+# the tool. workflow_dispatch can give the tool options for a shorter run,
+# which both arches then take.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      options:
+        description: 'Options of build/math-sweep for a shorter run, such as "-e 24 -n 24"; empty for the whole sweep'
+        required: false
+        default: ''
+  push:
+    branches: [main, '*-pre']
+    paths:
+      - '.github/workflows/nightly.yml'
+      - 'ci/math-sweep.sh'
+      - 'tools/math-sweep.c'
+      - 'tools/math-objects.sh'
+      - 'src/math_*.c'
+      - 'src/math_internal.h'
+      - 'src/compiler_rt.c'
+      - 'include/lightc/math.h'
+
+permissions:
+  contents: read
+
+# A newer run of the same branch takes the place of one still going.
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The sweep on each arch, with a thread per CPU of the runner. The tool
+  # exits 1 when a function is beyond its bound from the host's libm or
+  # breaks its rule, or a helper's bits differ from its oracle's, and the
+  # job then fails, with an error annotation for each, which anyone can
+  # read where the job's log needs a sign-in. A CPU without an instruction
+  # an oracle uses, F16C or POPCNT on x86_64 or FEAT_BF16 on aarch64, gets
+  # a warning annotation, and those helpers are checked against the tool's
+  # reference instead. The whole output goes up as an artifact, also when
+  # the sweep failed, so a failure can be read without running it again.
+  # The whole sweep took 34 minutes with 4 threads on the 4 cores of a
+  # laptop's CPU of 2018, as a runner's 4 vCPUs give it 4 threads: the
+  # limits leave room for a runner three times as slow, or with half the
+  # CPUs, and its build.
+  sweep:
+    name: math sweep ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            timeout: 120
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            timeout: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc
+      # What a failure or a run time can depend on: the kernel, the
+      # compiler, glibc, whose libm is the oracle of the math functions,
+      # and the CPU and its features, which decide the helpers' oracles.
+      - name: Describe the runner
+        run: |
+          uname -a
+          gcc --version | head -n 1
+          ldd --version | head -n 1
+          echo "online CPUs: $(nproc)"
+          lscpu
+      # The tool is a hosted program, built with the runner's gcc and the
+      # library's math objects, as configure's release mode compiles them.
+      - name: Build
+        run: |
+          ./configure release
+          grep -qx 'arch = ${{ matrix.arch }}' build.ninja
+          ninja math-sweep
+      - name: Sweep
+        env:
+          OPTIONS: ${{ inputs.options }}
+        run: sh ci/math-sweep.sh sweep build/nightly -t "$(nproc)" $OPTIONS
+      - name: Upload the sweep's output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: math-sweep-${{ matrix.arch }}
+          path: build/nightly/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # The hashes of the two sweeps, function by function, which must be the
+  # same. It also runs when a sweep failed, as long as it wrote its hashes:
+  # a function beyond its bound on one arch may still give the same bits
+  # on both. A sweep that wrote none, as one that did not build, fails
+  # this job too, saying which.
+  compare:
+    name: math sweep hashes, x86_64 against aarch64
+    needs: sweep
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download both sweeps' output
+        uses: actions/download-artifact@v4
+        with:
+          pattern: math-sweep-*
+          path: sweeps
+      - name: Compare the hashes
+        run: sh ci/math-sweep.sh compare sweeps/math-sweep-x86_64/hashes.txt sweeps/math-sweep-aarch64/hashes.txt

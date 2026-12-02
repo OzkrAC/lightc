@@ -67,6 +67,16 @@
  * results, the first few of each function. The exit status is 1 when any
  * function had a mismatch.
  *
+ * The compiler helpers of src/compiler_rt.c, which convert _Float16 and
+ * __bf16 and count bits, are swept too, after the functions: each on every
+ * input it takes, or on samples where an input has 64 bits, against the
+ * CPU's instruction for it where there is one and a reference written here
+ * where not, bit for bit. A NAME may be a helper's, such as __truncsfhf2,
+ * and -l lists them after the functions. "The compiler helpers" below says
+ * how. .github/workflows/nightly.yml runs the whole sweep each night
+ * through ci/math-sweep.sh, on x86_64 and on a native aarch64 runner, and
+ * fails when a function's hash, or a helper's, differs between the two.
+ *
  * Usage:
  *   build/math-sweep [-t THREADS] [-n LOG2] [-e LOG2] [-s SEED] [-r] [-h COUNT]
  *                    [NAME...]
@@ -612,8 +622,17 @@ static void float_triple_sample(uint64_t *s, uint64_t i, uint32_t in[3]) {
         switch (next_random(s) % 4) {
         case 0:  z = 0.0f; break;
         case 1:  z = ldexpf(1.0f, -149); break;
-        case 2:  z = ldexpf(1.0f + (float)(next_random(s) % 1024) / 1024.0f,
-                            ep - 26 - (int)(next_random(s) % 60)); break;
+        case 2: {
+            /* The draw of the exponent first, then the fraction's, each in
+             * a statement of its own: C leaves the order of a call's
+             * arguments open, and when both draws were arguments of one
+             * call GCC took this order on x86_64 and the other on aarch64,
+             * so the two arches swept other triples and their hashes
+             * differed. Every draw here is so ordered. */
+            int below = (int)(next_random(s) % 60);
+            z = ldexpf(1.0f + (float)(next_random(s) % 1024) / 1024.0f, ep - 26 - below);
+            break;
+        }
         default: z = ldexpf(1.0f, ep - 24); break;
         }
         if (next_random(s) & 1) z = -z;
@@ -683,8 +702,12 @@ static void double_triple_sample(uint64_t *s, uint64_t i, uint64_t in[3]) {
         switch (next_random(s) % 4) {
         case 0:  z = 0.0; break;
         case 1:  z = ldexp(1.0, -1074); break;
-        case 2:  z = ldexp(1.0 + (double)(next_random(s) % 1024) / 1024.0,
-                           ep - 55 - (int)(next_random(s) % 200)); break;
+        case 2: {
+            /* The exponent's draw first, as in fmaf's. */
+            int below = (int)(next_random(s) % 200);
+            z = ldexp(1.0 + (double)(next_random(s) % 1024) / 1024.0, ep - 55 - below);
+            break;
+        }
         default: z = ldexp(1.0, ep - 53); break;
         }
         if (next_random(s) & 1) z = -z;
@@ -801,7 +824,10 @@ static void pow_pair_sample(uint64_t *s, uint64_t i, uint32_t *x, uint32_t *y) {
     }
     case 4: {
         static const double edges[] = { 128, -126, -149, -150 };
-        double edge = edges[next_random(s) % 4] + ((double)(next_random(s) % 2049) - 1024) * 0x1p-20;
+        /* The edge's draw first, then the offset's, in two statements:
+         * C leaves the order of the operands of + open. */
+        double edge = edges[next_random(s) % 4];
+        edge += ((double)(next_random(s) % 2049) - 1024) * 0x1p-20;
         *x = pow_base(s);
         *y = fbits(pow_exponent(ffrom(*x), edge));
         return;
@@ -2022,6 +2048,740 @@ static void print_cases(const function *f) {
     }
 }
 
+/* --- The compiler helpers: _Float16, __bf16 and popcount --- */
+
+/*
+ * src/compiler_rt.c defines the helpers that GCC and clang call for the
+ * conversions of _Float16 and __bf16, and for popcount where the target
+ * has no instruction for it, under libgcc's names. This tool links libgcc,
+ * which defines those names too, so it links a copy of that object whose
+ * names are renamed, as the math objects' are: __truncsfhf2 becomes
+ * lightc___truncsfhf2. Each helper is called by its name, on these inputs:
+ *
+ *   __extendhfsf2          _Float16 to float     every _Float16
+ *   __extendhfdf2          _Float16 to double    every _Float16
+ *   __extendbfsf2          __bf16 to float       every __bf16
+ *   __extendbfsf2:double   __bf16 to double      every __bf16
+ *   __truncsfhf2           float to _Float16     every float
+ *   __truncsfbf2           float to __bf16       every float
+ *   __truncdfhf2           double to _Float16    random doubles
+ *   __truncdfbf2           double to __bf16      random doubles
+ *   __trunchfbf2           _Float16 to __bf16    every _Float16
+ *   __popcountsi2          bits set in 32        every 32-bit word
+ *   __popcountdi2          bits set in 64        random 64-bit words
+ *
+ * __extendbfsf2:double is __extendbfsf2's float widened to a double, as
+ * GCC compiles (double)b on both arches: there is no helper of its own.
+ * -e takes 2^LOG2 of the floats and of the 32-bit words, spread over them,
+ * and the random inputs are 2^30, or -n's, drawn from -s's seed.
+ *
+ * Each result must have the bits of the oracle's, NaNs too: the rule
+ * NAN_BITS, within 0 ulps. The oracle is the CPU's instruction for the
+ * conversion where it has one, so that a helper gives what a program that
+ * converts with F16C or NEON gets: on x86_64 F16C's vcvtph2ps and
+ * vcvtps2ph, and POPCNT's popcnt; on aarch64 fcvt between _Float16 and
+ * float or double, bfcvt (FEAT_BF16) from float to __bf16, fcvt and then
+ * bfcvt from _Float16 to __bf16, and cnt. Elsewhere the oracle is the
+ * reference below: for __bf16 on x86_64, whose one instruction for it,
+ * AVX512_BF16's vcvtneps2bf16, flushes subnormal inputs to zero; for
+ * double to _Float16 there, which only AVX512_FP16 converts; and on both
+ * arches for __bf16 to float and double and double to __bf16, which no
+ * instruction converts in one rounding. A CPU that lacks an instruction of
+ * its arch, F16C, POPCNT or FEAT_BF16, gets a line that says so before the
+ * sweep, and the helpers it would check get the reference. Where the
+ * oracle is an instruction, the reference converts each input too and must
+ * give its bits, so the hardware checks the reference that stands for it
+ * elsewhere. Each helper's line names its oracle, and "reference differs"
+ * counts the inputs where the reference did not give the instruction's
+ * bits, each of which fails the sweep too.
+ *
+ * The reference is IEEE 754's convertFormat, written from the definition
+ * on the bits: it takes the value of a pattern as an integer times a power
+ * of 2, and rounds that to the target's precision and exponent range, to
+ * nearest with ties to even. A value at or beyond the largest finite one
+ * plus half its last place is an infinity, and one below half the smallest
+ * subnormal a zero, each of the input's sign. A NaN gives the quiet NaN of
+ * its sign whose fraction is the top bits of the input's, as
+ * src/compiler_rt.c's comment has it and the instructions do.
+ *
+ * The random doubles reach each case of rounding, in eight kinds: any
+ * bits; values from below half the smallest subnormal result to beyond
+ * the largest; the tie between two neighbouring results, exactly, and a
+ * few of a double's last places either side of it; the tie and up to half
+ * a float's last place either side, which a double rounded to a float
+ * first would land on, and so round twice; each result and up to a
+ * quarter of its last place above or below; zeros, infinities, NaNs of any
+ * payload, and values far beyond and below the range; and subnormal
+ * results. The results among the ties are drawn often at the ends: zero,
+ * the smallest subnormals, the edge of the normals and the largest finite
+ * values, whose ties are where a result becomes a zero or an infinity.
+ *
+ * The sweep runs in the default floating-point environment, rounding to
+ * nearest, the one mode the helpers give: they ignore the mode, which
+ * test_compiler_rt checks. A helper's hash takes every bit of its results,
+ * NaN payloads too, as the helpers make those with integer operations,
+ * the same on both arches; the math functions' hashes count every NaN as
+ * one. Only the helpers called by name are swept here: the conversions of
+ * the language compile to calls of them, or on aarch64 to fcvt, the oracle
+ * itself, and test_compiler_rt checks those on both arches.
+ */
+
+/* The helpers, renamed, with src/compiler_rt.c's signatures: a _Float16
+ * and a __bf16 are passed and returned in the low 16 bits of xmm0, or in
+ * h0, and __extendbfsf2 takes a _Float16, for the reason that file gives. */
+float lightc___extendhfsf2(_Float16);
+double lightc___extendhfdf2(_Float16);
+float lightc___extendbfsf2(_Float16);
+_Float16 lightc___truncsfhf2(float);
+_Float16 lightc___truncdfhf2(double);
+__bf16 lightc___truncsfbf2(float);
+__bf16 lightc___truncdfbf2(double);
+__bf16 lightc___trunchfbf2(_Float16);
+int lightc___popcountsi2(uint32_t);
+int lightc___popcountdi2(uint64_t);
+
+static _Float16 half_from(uint64_t bits) {
+    union { uint16_t bits; _Float16 value; } u = { .bits = (uint16_t)bits };
+    return u.value;
+}
+
+static uint64_t half_bits(_Float16 x) {
+    union { _Float16 value; uint16_t bits; } u = { .value = x };
+    return u.bits;
+}
+
+static uint64_t bf16_bits(__bf16 x) {
+    union { __bf16 value; uint16_t bits; } u = { .value = x };
+    return u.bits;
+}
+
+/* Each helper on an input's bits, giving its result's bits. */
+static uint64_t helper_extendhfsf2(uint64_t x) { return fbits(lightc___extendhfsf2(half_from(x))); }
+static uint64_t helper_extendhfdf2(uint64_t x) { return dbits(lightc___extendhfdf2(half_from(x))); }
+static uint64_t helper_extendbfsf2(uint64_t x) { return fbits(lightc___extendbfsf2(half_from(x))); }
+static uint64_t helper_extendbfdf(uint64_t x) { return dbits((double)lightc___extendbfsf2(half_from(x))); }
+static uint64_t helper_truncsfhf2(uint64_t x) { return half_bits(lightc___truncsfhf2(ffrom((uint32_t)x))); }
+static uint64_t helper_truncsfbf2(uint64_t x) { return bf16_bits(lightc___truncsfbf2(ffrom((uint32_t)x))); }
+static uint64_t helper_truncdfhf2(uint64_t x) { return half_bits(lightc___truncdfhf2(dfrom(x))); }
+static uint64_t helper_truncdfbf2(uint64_t x) { return bf16_bits(lightc___truncdfbf2(dfrom(x))); }
+static uint64_t helper_trunchfbf2(uint64_t x) { return bf16_bits(lightc___trunchfbf2(half_from(x))); }
+static uint64_t helper_popcountsi2(uint64_t x) { return (uint64_t)lightc___popcountsi2((uint32_t)x); }
+static uint64_t helper_popcountdi2(uint64_t x) { return (uint64_t)lightc___popcountdi2(x); }
+
+/* --- The reference --- */
+
+/* A binary format of IEEE 754, by the bits of its fraction and of its
+ * exponent. */
+typedef struct {
+    int fraction, exponent;
+} format;
+
+static const format half_format = { 10, 5 }, bf16_format = { 7, 8 }, float_format = { 23, 8 },
+                    double_format = { 52, 11 };
+
+/* The magnitude of the infinity. */
+static uint64_t infinity_of(format f) {
+    return ((UINT64_C(1) << f.exponent) - 1) << f.fraction;
+}
+
+/* The exponent of the smallest subnormal's last place, 2^-24 for a
+ * _Float16, and of the largest finite value's leading bit, 2^15. */
+static int least_exponent(format f) { return 2 - (1 << (f.exponent - 1)) - f.fraction; }
+static int largest_exponent(format f) { return (1 << (f.exponent - 1)) - 1; }
+
+/* The value of a finite magnitude above 0 as *m times 2^*e, *m an integer:
+ * the significand, with the implicit bit of a normal one, and the
+ * exponent of its last place. */
+static void decode(format f, uint64_t magnitude, uint64_t *m, int *e) {
+    uint64_t biased = magnitude >> f.fraction;
+    *m = magnitude & ((UINT64_C(1) << f.fraction) - 1);
+    if (biased) *m |= UINT64_C(1) << f.fraction;
+    *e = least_exponent(f) + (biased ? (int)biased - 1 : 0);
+}
+
+/*
+ * The magnitude of format f nearest m times 2^e, m above 0 and of at most
+ * 53 bits, ties to even. The value lies in [2^top, 2^(top + 1)); the
+ * result's last place is 2^q, its leading bit's less the fraction's bits,
+ * or the smallest subnormal's for a value below the normals. m in units of
+ * 2^q is the result's significand, r, rounded on the bits it drops: up
+ * when they are above half of 2^q, or half and r is odd. A value below half
+ * of 2^q gives 0. r times 2^q is then written as the pattern of exponent
+ * field q less the least exponent plus 1 and of fraction r less its
+ * implicit bit, which a subnormal r has not, which is r plus (q less the
+ * least exponent) fractions' worths: so a carry out of the fraction goes
+ * into the exponent, and a subnormal that rounds up to 2^fraction is the
+ * smallest normal. A pattern at or beyond the infinity's is the infinity.
+ */
+static uint64_t encode(format f, uint64_t m, int e) {
+    int top = bit_length(m) - 1 + e, least = least_exponent(f);
+    if (top > largest_exponent(f)) return infinity_of(f);
+    int q = top - f.fraction > least ? top - f.fraction : least;
+    uint64_t r;
+    if (e >= q) {
+        r = m << (e - q);
+    } else {
+        int drop = q - e;
+        if (drop > bit_length(m)) return 0;
+        r = m >> drop;
+        uint64_t rest = m & ((UINT64_C(1) << drop) - 1), half = UINT64_C(1) << (drop - 1);
+        if (rest > half || (rest == half && (r & 1))) r++;
+    }
+    uint64_t bits = r + ((uint64_t)(q - least) << f.fraction);
+    return bits >= infinity_of(f) ? infinity_of(f) : bits;
+}
+
+/* The pattern of `bits` of format `from` converted to format `to`. */
+static uint64_t reference_convert(format from, format to, uint64_t bits) {
+    int from_width = 1 + from.exponent + from.fraction, to_width = 1 + to.exponent + to.fraction;
+    uint64_t sign = (bits >> (from_width - 1)) & 1;
+    uint64_t magnitude = bits & ((UINT64_C(1) << (from_width - 1)) - 1);
+    uint64_t result;
+    if (magnitude > infinity_of(from)) {
+        uint64_t payload = magnitude & ((UINT64_C(1) << from.fraction) - 1);
+        payload = to.fraction > from.fraction ? payload << (to.fraction - from.fraction)
+                                              : payload >> (from.fraction - to.fraction);
+        result = infinity_of(to) | UINT64_C(1) << (to.fraction - 1) | payload;
+    } else if (magnitude == infinity_of(from)) {
+        result = infinity_of(to);
+    } else if (magnitude == 0) {
+        result = 0;
+    } else {
+        uint64_t m;
+        int e;
+        decode(from, magnitude, &m, &e);
+        result = encode(to, m, e);
+    }
+    return sign << (to_width - 1) | result;
+}
+
+static uint64_t reference_half_to_float(uint64_t x) { return reference_convert(half_format, float_format, x); }
+static uint64_t reference_half_to_double(uint64_t x) { return reference_convert(half_format, double_format, x); }
+static uint64_t reference_bf16_to_float(uint64_t x) { return reference_convert(bf16_format, float_format, x); }
+static uint64_t reference_bf16_to_double(uint64_t x) { return reference_convert(bf16_format, double_format, x); }
+static uint64_t reference_float_to_half(uint64_t x) { return reference_convert(float_format, half_format, x); }
+static uint64_t reference_float_to_bf16(uint64_t x) { return reference_convert(float_format, bf16_format, x); }
+static uint64_t reference_double_to_half(uint64_t x) { return reference_convert(double_format, half_format, x); }
+static uint64_t reference_double_to_bf16(uint64_t x) { return reference_convert(double_format, bf16_format, x); }
+static uint64_t reference_half_to_bf16(uint64_t x) { return reference_convert(half_format, bf16_format, x); }
+
+/* The bits set in x, one at a time. */
+static uint64_t reference_popcount(uint64_t x) {
+    uint64_t n = 0;
+    for (int i = 0; i < 64; i++) n += (x >> i) & 1;
+    return n;
+}
+
+/* --- The instructions --- */
+
+#if defined(__x86_64__)
+
+#include <cpuid.h>
+
+/* F16C, whose instructions are VEX-encoded and so need the OS to save the
+ * AVX state, XCR0's bits 1 and 2, as lc_cpu_features asks too; and
+ * POPCNT. */
+static bool has_f16c(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+    if (!((c >> 27) & 1) || !((c >> 28) & 1) || !((c >> 29) & 1)) return false;   /* OSXSAVE, AVX, F16C */
+    unsigned low, high;
+    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    return (low & 6) == 6;
+}
+
+static bool has_popcnt(void) {
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && ((c >> 23) & 1);
+}
+
+static uint64_t hardware_half_to_float(uint64_t x) {
+    float in = ffrom((uint32_t)x), out;
+    __asm__("vcvtph2ps %1, %0" : "=x"(out) : "x"(in));
+    return fbits(out);
+}
+
+/* vcvtph2ps's float, widened exactly by cvtss2sd: no instruction converts
+ * a _Float16 to a double before AVX512_FP16. */
+static uint64_t hardware_half_to_double(uint64_t x) {
+    return dbits((double)ffrom((uint32_t)hardware_half_to_float(x)));
+}
+
+/* vcvtps2ph with the rounding of its immediate, 0: to nearest even. */
+static uint64_t hardware_float_to_half(uint64_t x) {
+    float in = ffrom((uint32_t)x), out;
+    __asm__("vcvtps2ph $0, %1, %0" : "=x"(out) : "x"(in));
+    return fbits(out) & 0xffffu;
+}
+
+static uint64_t hardware_popcount(uint64_t x) {
+    uint64_t n;
+    __asm__("popcnt %1, %0" : "=r"(n) : "r"(x));
+    return n;
+}
+
+#elif defined(__aarch64__)
+
+#include <sys/auxv.h>
+
+/* HWCAP2_BF16 of <asm/hwcap.h>: bfcvt. fcvt and cnt are of every aarch64
+ * CPU that Linux runs on. */
+static bool has_bf16(void) {
+    return (getauxval(AT_HWCAP2) & (UINT64_C(1) << 14)) != 0;
+}
+
+static uint64_t hardware_half_to_float(uint64_t x) {
+    uint32_t out;
+    __asm__("fmov s7, %w1\n\tfcvt s7, h7\n\tfmov %w0, s7" : "=r"(out) : "r"((uint32_t)x) : "v7");
+    return out;
+}
+
+static uint64_t hardware_half_to_double(uint64_t x) {
+    uint64_t out;
+    __asm__("fmov s7, %w1\n\tfcvt d7, h7\n\tfmov %x0, d7" : "=r"(out) : "r"((uint32_t)x) : "v7");
+    return out;
+}
+
+static uint64_t hardware_float_to_half(uint64_t x) {
+    uint32_t out;
+    __asm__("fmov s7, %w1\n\tfcvt h7, s7\n\tfmov %w0, s7" : "=r"(out) : "r"((uint32_t)x) : "v7");
+    return out;
+}
+
+/* fcvt rounds a double to a _Float16 once. */
+static uint64_t hardware_double_to_half(uint64_t x) {
+    uint32_t out;
+    __asm__("fmov d7, %x1\n\tfcvt h7, d7\n\tfmov %w0, s7" : "=r"(out) : "r"(x) : "v7");
+    return out;
+}
+
+/* bfcvt h7, s7, encoded, so that no assembler needs to know FEAT_BF16. */
+static uint64_t hardware_float_to_bf16(uint64_t x) {
+    uint32_t out;
+    __asm__("fmov s7, %w1\n\t.inst 0x1e6340e7\n\tfmov %w0, s7" : "=r"(out) : "r"((uint32_t)x) : "v7");
+    return out;
+}
+
+/* The _Float16 widened to a float exactly, then rounded once by bfcvt. */
+static uint64_t hardware_half_to_bf16(uint64_t x) {
+    uint32_t out;
+    __asm__("fmov s7, %w1\n\tfcvt s7, h7\n\t.inst 0x1e6340e7\n\tfmov %w0, s7"
+            : "=r"(out) : "r"((uint32_t)x) : "v7");
+    return out;
+}
+
+/* cnt counts each byte's bits, and addv adds the bytes. */
+static uint64_t hardware_popcount(uint64_t x) {
+    uint32_t out;
+    __asm__("fmov d7, %x1\n\tcnt v7.8b, v7.8b\n\taddv b7, v7.8b\n\tfmov %w0, s7" : "=r"(out) : "r"(x) : "v7");
+    return out;
+}
+
+#endif
+
+/* --- The random inputs --- */
+
+/* A finite pattern of `to` above or at 0, for its tie with the next or
+ * for itself. Of r % 8: 0, whose tie is half the smallest subnormal; the
+ * smallest subnormals; the largest subnormals and the smallest normal;
+ * the largest finite values, whose last tie, with the infinity, is where
+ * rounding overflows; or any. */
+static uint64_t narrow_pattern(uint64_t *s, format to) {
+    uint64_t r = next_random(s), infinity = infinity_of(to), normal = UINT64_C(1) << to.fraction;
+    switch (r % 8) {
+    case 0:  return 0;
+    case 1:  return 1 + (r >> 8) % 3;
+    case 2:  return normal - 2 + (r >> 8) % 3;
+    case 3:  return infinity - 1 - (r >> 8) % 3;
+    default: return (r >> 8) % infinity;
+    }
+}
+
+/* The value of a finite pattern of `to` above or at 0, as a double's bits,
+ * exactly. */
+static uint64_t double_of(format to, uint64_t pattern) {
+    if (pattern == 0) return 0;
+    uint64_t m;
+    int e;
+    decode(to, pattern, &m, &e);
+    return encode(double_format, m, e);
+}
+
+/* The tie between pattern p of `to` and the next, as a double, exactly: p
+ * plus half its last place. For the largest finite p that is the tie with
+ * the infinity, whose value for rounding is p plus its last place. */
+static uint64_t double_tie(format to, uint64_t p) {
+    uint64_t m = 0;
+    int e = least_exponent(to);
+    if (p) decode(to, p, &m, &e);
+    return encode(double_format, 2 * m + 1, e - 1);
+}
+
+/* A double to round to `to`, of kind i % 8, which the comment above the
+ * helpers lists. A float's last place is 2^29 of a double's, so a double
+ * within 2^28 - 1 of them of a tie rounds to the tie as a float. Every
+ * value comes from integer operations alone, the same on both arches. */
+static uint64_t narrowing_sample(uint64_t *s, uint64_t i, format to) {
+    uint64_t sign = next_random(s) & UINT64_C(0x8000000000000000);
+    int least = least_exponent(to), largest = largest_exponent(to);
+    switch (i % 8) {
+    case 0:
+        return next_random(s);
+    case 1:
+        return random_double(s, 1023 + least - 2, 1023 + largest + 2);
+    case 2:
+        return sign | double_tie(to, narrow_pattern(s, to));
+    case 3: {
+        uint64_t tie = double_tie(to, narrow_pattern(s, to));
+        return sign | (tie + next_random(s) % 7 - 3);
+    }
+    case 4: {
+        uint64_t tie = double_tie(to, narrow_pattern(s, to));
+        uint64_t k = 1 + next_random(s) % ((UINT64_C(1) << 28) - 1);
+        return sign | (next_random(s) & 1 ? tie + k : tie - k);
+    }
+    case 5: {
+        uint64_t v = double_of(to, narrow_pattern(s, to));
+        uint64_t k = next_random(s) % (UINT64_C(1) << (50 - to.fraction));
+        return sign | (next_random(s) & 1 && v > k ? v - k : v + k);
+    }
+    case 6: {
+        static const uint64_t specials[] = {
+            0x0000000000000000u, 0x7ff0000000000000u, 0x7ff8000000000000u, 0x7ff0000000000001u,
+            0x7ff4000000000000u, 0x7fffffffffffffffu, 0x0000000000000001u, 0x000fffffffffffffu,
+            0x0010000000000000u, 0x7fefffffffffffffu, 0x3ff0000000000000u, 0x47efffffe0000000u,
+            0x36a0000000000000u, 0x3e70000000000000u,
+        };
+        uint64_t r = next_random(s);
+        switch (r % 4) {
+        case 0: return sign | specials[(r >> 2) % (sizeof specials / sizeof specials[0])];
+        case 1: {
+            uint64_t payload = next_random(s) & 0x000fffffffffffffu;
+            return sign | 0x7ff0000000000000u | (payload ? payload : 1);
+        }
+        case 2: return random_double(s, 1023 + largest + 3, 2046);
+        default: return random_double(s, 1, 1023 + least - 3);
+        }
+    }
+    default:
+        return random_double(s, 1023 + least, 1023 + least + to.fraction);
+    }
+}
+
+static uint64_t half_sample(uint64_t *s, uint64_t i) { return narrowing_sample(s, i, half_format); }
+static uint64_t bf16_sample(uint64_t *s, uint64_t i) { return narrowing_sample(s, i, bf16_format); }
+
+/* A 64-bit word of kind i % 4: any bits; few bits set, or few clear; a
+ * 16-bit pattern at any place, or its complement; a power of 2 and its
+ * neighbours, 0 and all ones among them, or their complements. */
+static uint64_t popcount_sample(uint64_t *s, uint64_t i) {
+    uint64_t a = next_random(s);
+    switch (i % 4) {
+    case 0:
+        return a;
+    case 1: {
+        uint64_t b = next_random(s), c = next_random(s);
+        return next_random(s) & 1 ? a & b & c : a | b | c;
+    }
+    case 2: {
+        uint64_t w = (a & 0xffffu) << (next_random(s) % 49);
+        return next_random(s) & 1 ? ~w : w;
+    }
+    default: {
+        uint64_t w = (UINT64_C(1) << (a % 64)) + next_random(s) % 3 - 1;
+        return next_random(s) & 1 ? ~w : w;
+    }
+    }
+}
+
+/* --- The helpers' table and their oracles --- */
+
+/* Where a helper's inputs come from: every 16-bit pattern; every 32-bit
+ * word, or -e's spread of them; or random samples of 64 bits. */
+enum { PATTERNS, WORDS, SAMPLES };
+
+/* The instruction that converts as a helper does, if any. */
+enum { BY_REFERENCE, HALF_TO_FLOAT, HALF_TO_DOUBLE, FLOAT_TO_HALF, DOUBLE_TO_HALF, FLOAT_TO_BF16, HALF_TO_BF16,
+       POPCOUNT };
+
+typedef struct {
+    const char *name;
+    const char *what;
+    int         domain;
+    int         input_digits, result_digits;     /* hex digits to print; 0 for a count */
+    int         instruction;
+    const char *why;                             /* for BY_REFERENCE: why no instruction */
+    uint64_t  (*helper)(uint64_t);
+    uint64_t  (*reference)(uint64_t);
+    uint64_t  (*sample)(uint64_t *, uint64_t);   /* SAMPLES */
+} helper;
+
+static const helper helpers[] = {
+    { "__extendhfsf2", "_Float16 to float", PATTERNS, 4, 8, HALF_TO_FLOAT, NULL,
+      helper_extendhfsf2, reference_half_to_float, NULL },
+    { "__extendhfdf2", "_Float16 to double", PATTERNS, 4, 16, HALF_TO_DOUBLE, NULL,
+      helper_extendhfdf2, reference_half_to_double, NULL },
+    { "__extendbfsf2", "__bf16 to float", PATTERNS, 4, 8, BY_REFERENCE,
+      "no instruction widens a __bf16", helper_extendbfsf2, reference_bf16_to_float, NULL },
+    { "__extendbfsf2:double", "__bf16 to double", PATTERNS, 4, 16, BY_REFERENCE,
+      "no instruction widens a __bf16", helper_extendbfdf, reference_bf16_to_double, NULL },
+    { "__truncsfhf2", "float to _Float16", WORDS, 8, 4, FLOAT_TO_HALF, NULL,
+      helper_truncsfhf2, reference_float_to_half, NULL },
+    { "__truncsfbf2", "float to __bf16", WORDS, 8, 4, FLOAT_TO_BF16, NULL,
+      helper_truncsfbf2, reference_float_to_bf16, NULL },
+    { "__truncdfhf2", "double to _Float16, sampled", SAMPLES, 16, 4, DOUBLE_TO_HALF, NULL,
+      helper_truncdfhf2, reference_double_to_half, half_sample },
+    { "__truncdfbf2", "double to __bf16, sampled", SAMPLES, 16, 4, BY_REFERENCE,
+      "no instruction rounds a double to a __bf16 once", helper_truncdfbf2, reference_double_to_bf16, bf16_sample },
+    { "__trunchfbf2", "_Float16 to __bf16", PATTERNS, 4, 4, HALF_TO_BF16, NULL,
+      helper_trunchfbf2, reference_half_to_bf16, NULL },
+    { "__popcountsi2", "bits set in 32", WORDS, 8, 0, POPCOUNT, NULL,
+      helper_popcountsi2, reference_popcount, NULL },
+    { "__popcountdi2", "bits set in 64, sampled", SAMPLES, 16, 0, POPCOUNT, NULL,
+      helper_popcountdi2, reference_popcount, popcount_sample },
+};
+#define HELPER_COUNT (sizeof helpers / sizeof helpers[0])
+
+typedef struct {
+    uint64_t  (*convert)(uint64_t);
+    const char *name;
+    bool        hardware;
+    const char *missing;    /* the feature of the arch this CPU lacks, or NULL */
+} oracle;
+
+/* The oracle of a helper on this CPU: its instruction, or the reference
+ * with the reason. */
+static oracle oracle_of(const helper *h) {
+    oracle reference = { h->reference, h->why ? h->why : "no instruction on this arch", false, NULL };
+#if defined(__x86_64__)
+    static const char *const names[] = {
+        [HALF_TO_FLOAT] = "vcvtph2ps", [HALF_TO_DOUBLE] = "vcvtph2ps, then cvtss2sd",
+        [FLOAT_TO_HALF] = "vcvtps2ph", [POPCOUNT] = "popcnt",
+    };
+    switch (h->instruction) {
+    case HALF_TO_FLOAT: case HALF_TO_DOUBLE: case FLOAT_TO_HALF:
+        if (!has_f16c()) return (oracle){ h->reference, "this CPU has no F16C", false, "F16C" };
+        return (oracle){ h->instruction == HALF_TO_FLOAT ? hardware_half_to_float
+                         : h->instruction == HALF_TO_DOUBLE ? hardware_half_to_double : hardware_float_to_half,
+                         names[h->instruction], true, NULL };
+    case POPCOUNT:
+        if (!has_popcnt()) return (oracle){ h->reference, "this CPU has no POPCNT", false, "POPCNT" };
+        return (oracle){ hardware_popcount, names[POPCOUNT], true, NULL };
+    case FLOAT_TO_BF16:
+        reference.name = "vcvtneps2bf16 of AVX512_BF16 flushes subnormal inputs";
+        return reference;
+    case HALF_TO_BF16:
+        reference.name = "no instruction rounds a _Float16 to a __bf16";
+        return reference;
+    case DOUBLE_TO_HALF:
+        reference.name = "only AVX512_FP16 rounds a double to a _Float16 once";
+        return reference;
+    default:
+        return reference;
+    }
+#elif defined(__aarch64__)
+    switch (h->instruction) {
+    case HALF_TO_FLOAT:  return (oracle){ hardware_half_to_float, "fcvt", true, NULL };
+    case HALF_TO_DOUBLE: return (oracle){ hardware_half_to_double, "fcvt", true, NULL };
+    case FLOAT_TO_HALF:  return (oracle){ hardware_float_to_half, "fcvt", true, NULL };
+    case DOUBLE_TO_HALF: return (oracle){ hardware_double_to_half, "fcvt", true, NULL };
+    case FLOAT_TO_BF16: case HALF_TO_BF16:
+        if (!has_bf16()) return (oracle){ h->reference, "this CPU has no FEAT_BF16", false, "FEAT_BF16 (bfcvt)" };
+        if (h->instruction == FLOAT_TO_BF16) return (oracle){ hardware_float_to_bf16, "bfcvt", true, NULL };
+        return (oracle){ hardware_half_to_bf16, "fcvt, then bfcvt", true, NULL };
+    case POPCOUNT:       return (oracle){ hardware_popcount, "cnt", true, NULL };
+    default:             return reference;
+    }
+#else
+    return reference;
+#endif
+}
+
+/* "the reference" and why, or the instruction's name. */
+static void print_oracle(const oracle *o) {
+    if (o->hardware) printf("%s", o->name);
+    else printf("the reference (%s)", o->name);
+}
+
+static const helper *find_helper(const char *name) {
+    for (size_t i = 0; i < HELPER_COUNT; i++)
+        if (strcmp(helpers[i].name, name) == 0) return &helpers[i];
+    return NULL;
+}
+
+static void list_helpers(void) {
+    for (size_t i = 0; i < HELPER_COUNT; i++) {
+        oracle o = oracle_of(&helpers[i]);
+        printf("%-13s %-31s 0 ulp  NAN_BITS  oracle ", helpers[i].name, helpers[i].what);
+        print_oracle(&o);
+        printf("\n");
+    }
+}
+
+/* --- Sweeping a helper --- */
+
+typedef struct {
+    uint64_t input, got, want;
+    bool     by_reference;      /* got is the reference's, not the helper's */
+} helper_mismatch;
+
+typedef struct {
+    uint64_t        inputs, mismatches, reference_differs, hash;
+    int             kept;
+    helper_mismatch first[KEPT];
+} helper_tally;
+
+static uint64_t helper_chunk_count(const helper *h) {
+    switch (h->domain) {
+    case PATTERNS: return 1;
+    case WORDS:    return float_log2 >= CHUNK_BITS ? UINT64_C(1) << (float_log2 - CHUNK_BITS) : 1;
+    default:       return (double_samples + SAMPLE_CHUNK - 1) / SAMPLE_CHUNK;
+    }
+}
+
+static void keep_helper_mismatch(helper_tally *t, uint64_t input, uint64_t got, uint64_t want, bool by_reference) {
+    if (t->kept < KEPT) t->first[t->kept++] = (helper_mismatch){ input, got, want, by_reference };
+}
+
+/* One chunk of a helper's inputs, a block at a time, as sweep_chunk goes
+ * through a function's. */
+static void sweep_helper_chunk(const helper *h, const oracle *o, uint64_t chunk, helper_tally *t) {
+    uint64_t first = 0, size;
+    uint64_t state = mix(seed * 0x2545f4914f6cdd1du + (uint64_t)(h - helpers + 1) * 0xd6e8feb86659fd93u
+                         + chunk * 0x9e3779b97f4a7c15u);
+    switch (h->domain) {
+    case PATTERNS:
+        size = 65536;
+        break;
+    case WORDS:
+        first = chunk << CHUNK_BITS;
+        size = float_chunk_size();
+        break;
+    default:
+        size = double_samples - chunk * SAMPLE_CHUNK;
+        if (size > SAMPLE_CHUNK) size = SAMPLE_CHUNK;
+        break;
+    }
+    uint64_t in[BLOCK], got[BLOCK], want[BLOCK], ref[BLOCK], hash_in[3] = { 0, 0, 0 };
+    for (uint64_t base = 0; base < size; base += BLOCK) {
+        unsigned m = size - base < BLOCK ? (unsigned)(size - base) : BLOCK;
+        for (unsigned k = 0; k < m; k++)
+            in[k] = h->domain == PATTERNS ? base + k
+                  : h->domain == WORDS ? float_input(first + base + k)
+                  : h->sample(&state, base + k);
+        for (unsigned k = 0; k < m; k++) got[k] = h->helper(in[k]);
+        for (unsigned k = 0; k < m; k++) want[k] = o->convert(in[k]);
+        if (o->hardware)
+            for (unsigned k = 0; k < m; k++) ref[k] = h->reference(in[k]);
+        for (unsigned k = 0; k < m; k++) {
+            t->inputs++;
+            hash_in[0] = in[k];
+            t->hash += hash_of(hash_in, 0, got[k]);
+            if (got[k] != want[k]) {
+                t->mismatches++;
+                keep_helper_mismatch(t, in[k], got[k], want[k], false);
+            }
+            if (o->hardware && ref[k] != want[k]) {
+                t->reference_differs++;
+                keep_helper_mismatch(t, in[k], ref[k], want[k], true);
+            }
+        }
+    }
+}
+
+typedef struct {
+    const helper        *h;
+    const oracle        *o;
+    uint64_t             chunks;
+    atomic_uint_fast64_t next;
+    helper_tally        *tallies;    /* one per chunk */
+} helper_work;
+
+static void *helper_worker(void *arg) {
+    helper_work *w = arg;
+    for (;;) {
+        uint64_t chunk = atomic_fetch_add(&w->next, 1);
+        if (chunk >= w->chunks) return NULL;
+        sweep_helper_chunk(w->h, w->o, chunk, &w->tallies[chunk]);
+    }
+}
+
+static void print_helper_value(uint64_t bits, int digits) {
+    if (digits) printf("0x%0*llx", digits, (unsigned long long)bits);
+    else printf("%llu", (unsigned long long)bits);
+}
+
+/* Sweeps one helper; whether it gave the oracle's bits for every input,
+ * and the reference did too. */
+static bool sweep_helper(const helper *h, int threads) {
+    oracle o = oracle_of(h);
+    helper_work w = { .h = h, .o = &o, .chunks = helper_chunk_count(h) };
+    atomic_init(&w.next, 0);
+    w.tallies = calloc(w.chunks, sizeof *w.tallies);
+    pthread_t *ids = calloc((size_t)threads, sizeof *ids);
+    if (!w.tallies || !ids) { perror("calloc"); exit(2); }
+    double start = now();
+    for (int i = 0; i < threads; i++)
+        if (pthread_create(&ids[i], NULL, helper_worker, &w) != 0) { perror("pthread_create"); exit(2); }
+    for (int i = 0; i < threads; i++) pthread_join(ids[i], NULL);
+    double seconds = now() - start;
+
+    helper_tally all = { 0 };
+    int shown = 0;
+    for (uint64_t c = 0; c < w.chunks; c++) {
+        const helper_tally *t = &w.tallies[c];
+        all.inputs += t->inputs;
+        all.mismatches += t->mismatches;
+        all.reference_differs += t->reference_differs;
+        all.hash += t->hash;
+        for (int k = 0; k < t->kept && shown < 8; k++, shown++) {
+            const helper_mismatch *m = &t->first[k];
+            if (!shown) printf("  %s: mismatches, the first in input order:\n", h->name);
+            printf("    %s(", m->by_reference ? "the reference" : h->name);
+            print_helper_value(m->input, h->input_digits);
+            printf("): ");
+            print_helper_value(m->got, h->result_digits);
+            printf(", want ");
+            print_helper_value(m->want, h->result_digits);
+            printf(" (");
+            print_oracle(&o);
+            printf(")\n");
+        }
+    }
+    printf("%-13s %12llu inputs  %llu mismatches  oracle ", h->name, (unsigned long long)all.inputs,
+           (unsigned long long)all.mismatches);
+    print_oracle(&o);
+    if (o.hardware) printf("  reference differs %llu", (unsigned long long)all.reference_differs);
+    printf("  hash %016llx  %.1f s\n", (unsigned long long)all.hash, seconds);
+    fflush(stdout);
+    free(ids);
+    free(w.tallies);
+    return all.mismatches == 0 && all.reference_differs == 0;
+}
+
+/* The arch the oracles are of. */
+#if defined(__x86_64__)
+#define HELPER_ARCH "x86_64"
+#elif defined(__aarch64__)
+#define HELPER_ARCH "aarch64"
+#else
+#define HELPER_ARCH "this arch"
+#endif
+
+/* The line before a sweep of helpers: the arch, the inputs, and a line for
+ * each helper whose instruction this CPU lacks. */
+static void print_helper_banner(const helper *const *chosen, size_t count) {
+    printf("math-sweep: %zu compiler helpers on " HELPER_ARCH ", every _Float16 and __bf16, 2^%d floats and "
+           "32-bit words, 2^%d samples of doubles and 64-bit words, seed %llu, against the oracle each line "
+           "names\n", count, float_log2, __builtin_ctzll(double_samples), (unsigned long long)seed);
+    for (size_t i = 0; i < count; i++) {
+        oracle o = oracle_of(chosen[i]);
+        if (o.missing)
+            printf("math-sweep: no %s on this CPU, so %s is checked against the reference alone\n", o.missing,
+                   chosen[i]->name);
+    }
+}
+
 /* --- main --- */
 
 static const function *find(const char *name) {
@@ -2098,11 +2858,21 @@ int main(int argc, char **argv) {
 
     const function *chosen[FUNCTION_COUNT];
     size_t count = 0;
+    /* The compiler helpers to sweep after the functions: every one when no
+     * NAME is given, but for -c, which prints no case of theirs. */
+    const helper *chosen_helpers[HELPER_COUNT];
+    size_t helper_count = 0;
     if (optind == argc) {
         for (size_t i = 0; i < FUNCTION_COUNT; i++) chosen[count++] = &functions[i];
+        for (size_t i = 0; i < HELPER_COUNT && !cases; i++) chosen_helpers[helper_count++] = &helpers[i];
     } else {
         for (int i = optind; i < argc; i++) {
             const function *f = find(argv[i]);
+            const helper *h = f ? NULL : find_helper(argv[i]);
+            if (h) {
+                if (helper_count < HELPER_COUNT) chosen_helpers[helper_count++] = h;
+                continue;
+            }
             if (!f) { fprintf(stderr, "math-sweep: no function %s; -l lists them\n", argv[i]); return 2; }
             if (count < FUNCTION_COUNT) chosen[count++] = f;
         }
@@ -2112,7 +2882,14 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < FUNCTION_COUNT; i++)
             printf("%-11s %-31s %u ulp  %s\n", functions[i].name, kind_names[functions[i].kind],
                    functions[i].ulps, rule_names[functions[i].rule]);
+        list_helpers();
         return 0;
+    }
+
+    if (cases && helper_count) {
+        fprintf(stderr, "math-sweep: -c prints no cases of the compiler helpers, which test_compiler_rt "
+                        "checks on its own\n");
+        return 2;
     }
 
     if (cases) {
@@ -2125,12 +2902,15 @@ int main(int argc, char **argv) {
            "each double function, seed %llu, against glibc %s\n", count, threads, float_log2,
            __builtin_ctzll(float_samples), __builtin_ctzll(double_samples), (unsigned long long)seed,
            gnu_get_libc_version());
+    if (helper_count) print_helper_banner(chosen_helpers, helper_count);
     double start = now();
     size_t failed = 0;
     for (size_t i = 0; i < count; i++)
         if (!sweep(chosen[i], (int)threads)) failed++;
-    printf("%s: %zu functions, %zu with mismatches, %.1f s\n", failed ? "FAIL" : "PASS", count, failed,
-           now() - start);
+    for (size_t i = 0; i < helper_count; i++)
+        if (!sweep_helper(chosen_helpers[i], (int)threads)) failed++;
+    printf("%s: %zu functions, %zu with mismatches, %.1f s\n", failed ? "FAIL" : "PASS", count + helper_count,
+           failed, now() - start);
     return failed ? 1 : 0;
 }
 

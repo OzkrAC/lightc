@@ -1038,16 +1038,21 @@ rule sweep_link
   command = \$cc -no-pie -pthread \$in -lm -o \$out
   description = LINK \$out (hosted)
 
-build \$builddir/sweep/names.map: math_names \$builddir/math_exact.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o | tools/math-objects.sh
+build \$builddir/sweep/names.map: math_names \$builddir/math_exact.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/compiler_rt.o | tools/math-objects.sh
 build \$builddir/sweep/math_exact.o: math_rename \$builddir/math_exact.o | \$builddir/sweep/names.map tools/math-objects.sh
 build \$builddir/sweep/math_exp.o: math_rename \$builddir/math_exp.o | \$builddir/sweep/names.map tools/math-objects.sh
 build \$builddir/sweep/math_trig.o: math_rename \$builddir/math_trig.o | \$builddir/sweep/names.map tools/math-objects.sh
 build \$builddir/sweep/math_hyp.o: math_rename \$builddir/math_hyp.o | \$builddir/sweep/names.map tools/math-objects.sh
+# The compiler helpers of src/compiler_rt.c, which the tool sweeps after
+# the math functions, against the CPU's conversion instructions: its names
+# are libgcc's, which the tool links, so they are renamed too, and
+# __truncsfhf2 becomes lightc___truncsfhf2.
+build \$builddir/sweep/compiler_rt.o: math_rename \$builddir/compiler_rt.o | \$builddir/sweep/names.map tools/math-objects.sh
 build \$builddir/sweep/lc.o: cc tools/math-sweep.c
   cflags = \$cflags -DMATH_SWEEP_LC
 build \$builddir/sweep/lc.renamed.o: math_rename \$builddir/sweep/lc.o | \$builddir/sweep/names.map tools/math-objects.sh
 build \$builddir/sweep/main.o: sweep_cc tools/math-sweep.c
-build \$builddir/math-sweep: sweep_link \$builddir/sweep/main.o \$builddir/sweep/lc.renamed.o \$builddir/sweep/math_exact.o \$builddir/sweep/math_exp.o \$builddir/sweep/math_trig.o \$builddir/sweep/math_hyp.o
+build \$builddir/math-sweep: sweep_link \$builddir/sweep/main.o \$builddir/sweep/lc.renamed.o \$builddir/sweep/math_exact.o \$builddir/sweep/math_exp.o \$builddir/sweep/math_trig.o \$builddir/sweep/math_hyp.o \$builddir/sweep/compiler_rt.o
 build math-sweep: phony \$builddir/math-sweep
 
 # --- Targets ---
