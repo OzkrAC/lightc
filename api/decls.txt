@@ -29,6 +29,7 @@ lightc/coroutine.h: lc_scheduler lc_scheduler_create(void);
 lightc/coroutine.h: lc_scheduler lc_scheduler_create_with_capacity(uint32_t max_coroutines);
 lightc/coroutine.h: void lc_scheduler_destroy(lc_scheduler *sched);
 lightc/coroutine.h: void lc_scheduler_run(lc_scheduler *sched);
+lightc/cpu.h: [[nodiscard]] lc_result lc_cpu_count_available(void);
 lightc/cpu.h: typedef uint64_t lc_cpu_feature_set;
 lightc/cpu.h: lc_cpu_feature_set lc_cpu_features(void);
 lightc/cpu.h: [[nodiscard]] lc_result lc_cpu_features_disable(lc_cpu_feature_set features);
@@ -599,6 +600,7 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_get_clock(int32_t clock_id, 
 lightc/syscall.h: static inline int32_t lc_kernel_get_process_id(void);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_get_random(void *buf, size_t len, uint32_t flags);
 lightc/syscall.h: static inline int32_t lc_kernel_get_thread_id(void);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_getcpu(uint32_t *cpu, uint32_t *node, void *cache);
 lightc/syscall.h: static inline uint32_t lc_kernel_getegid(void);
 lightc/syscall.h: static inline uint32_t lc_kernel_geteuid(void);
 lightc/syscall.h: static inline uint32_t lc_kernel_getgid(void);
@@ -631,6 +633,8 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_read_retry(int32_t fd, void 
 lightc/syscall.h: static inline lc_sysret lc_kernel_readlinkat(int32_t dirfd, const char *path, char *buf, size_t bufsiz);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_renameat2(int32_t old_dirfd, const char *old_path, int32_t new_dirfd, const char *new_path, uint32_t flags);
 lightc/syscall.h: static inline lc_sysret lc_kernel_reset_signal(int32_t signum);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_sched_getaffinity(int32_t pid, uint32_t len, uint64_t *mask);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_sched_setaffinity(int32_t pid, uint32_t len, const uint64_t *mask);
 lightc/syscall.h: static inline lc_sysret lc_kernel_seccomp(uint32_t op, uint32_t flags, void *args);
 lightc/syscall.h: static inline lc_sysret lc_kernel_seek_position(int32_t fd, int64_t offset, int32_t whence);
 lightc/syscall.h: static inline lc_sysret lc_kernel_send_signal(int32_t pid, int32_t signal);

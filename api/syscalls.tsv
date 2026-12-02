@@ -92,6 +92,9 @@ lc_coroutine_yield	exit_group	x86_64 aarch64
 lc_coroutine_yield	gettid	x86_64 aarch64
 lc_coroutine_yield	mmap	x86_64 aarch64
 lc_coroutine_yield	write	x86_64 aarch64
+lc_cpu_count_available	mmap	x86_64 aarch64
+lc_cpu_count_available	munmap	x86_64 aarch64
+lc_cpu_count_available	sched_getaffinity	x86_64 aarch64
 lc_directory_close	close	x86_64 aarch64
 lc_directory_create_all	mkdirat	x86_64 aarch64
 lc_directory_create_all	statx	x86_64 aarch64
@@ -289,6 +292,7 @@ lc_kernel_get_clock	clock_gettime	x86_64 aarch64
 lc_kernel_get_process_id	getpid	x86_64 aarch64
 lc_kernel_get_random	getrandom	x86_64 aarch64
 lc_kernel_get_thread_id	gettid	x86_64 aarch64
+lc_kernel_getcpu	getcpu	x86_64 aarch64
 lc_kernel_getegid	getegid	x86_64 aarch64
 lc_kernel_geteuid	geteuid	x86_64 aarch64
 lc_kernel_getgid	getgid	x86_64 aarch64
@@ -321,6 +325,8 @@ lc_kernel_read_retry	read	x86_64 aarch64
 lc_kernel_readlinkat	readlinkat	x86_64 aarch64
 lc_kernel_renameat2	renameat2	x86_64 aarch64
 lc_kernel_reset_signal	rt_sigaction	x86_64 aarch64
+lc_kernel_sched_getaffinity	sched_getaffinity	x86_64 aarch64
+lc_kernel_sched_setaffinity	sched_setaffinity	x86_64 aarch64
 lc_kernel_seccomp	seccomp	x86_64 aarch64
 lc_kernel_seek_position	lseek	x86_64 aarch64
 lc_kernel_send_signal	kill	x86_64 aarch64

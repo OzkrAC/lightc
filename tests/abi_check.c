@@ -583,6 +583,7 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_TIME_MONOTONIC_MS) X(LC_HAS_TIME_BOOTTIME_MS) X(LC_HAS_USERNS) \
     X(LC_HAS_LIO_LOOP_CREATE_EX) X(LC_HAS_CAPABILITIES) X(LC_HAS_GETEUID)   \
     X(LC_HAS_GETGID) X(LC_HAS_GETEGID) X(LC_HAS_FXATTR) X(LC_HAS_TERMIOS)   \
+    X(LC_HAS_CPU_AFFINITY) X(LC_HAS_GETCPU)                                 \
     /* <lightc/heap.h> and <lightc/memory.h> */                             \
     X(LC_STATS)                                                             \
     /* <lightc/memory.h> */                                                 \
@@ -1351,7 +1352,8 @@ AARCH64_HWCAPS(CHECK_HWCAP)
     X(io_uring_enter) X(io_uring_register) X(open_tree) X(move_mount)       \
     X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open) X(clone3)      \
     X(close_range) X(openat2) X(mount_setattr) X(pidfd_send_signal)         \
-    X(waitid) X(ppoll) X(getrandom) X(sched_yield)
+    X(waitid) X(ppoll) X(getrandom) X(sched_setaffinity)                    \
+    X(sched_getaffinity) X(getcpu) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)

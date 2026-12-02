@@ -29,8 +29,10 @@ test_syscall    6
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
 # function under one, so its twenty tests that do skip, one for each
 # header it covers and one for async.h's lc_async_ring_fd: string.h,
-# path.h, parse.h, assert.h and cpu.h, whose functions make no system call
-# or only end the process, are among them. The twenty-first, that every
+# path.h, parse.h and assert.h, whose functions make no system call or only
+# end the process, are among them, and so is cpu.h, whose calls are
+# lc_cpu_count_available's sched_getaffinity, mmap and munmap. The
+# twenty-first, that every
 # covered function has a case, needs no filter and runs.
 test_index      20
 
@@ -217,4 +219,8 @@ regress/HEAP-fork-identity       5
 # parent skips. The rest runs: qemu-user writes /proc/cpuinfo for an
 # aarch64 guest from the AT_HWCAP it gives it, so the set is compared with
 # that, and each feature runs an instruction on qemu's emulated CPU.
-test_cpu                         1
+# qemu-user does not run a guest's seccomp filter, so the two tests of
+# lc_cpu_count_available under one, a kernel that refuses its mask as too
+# small and a refusal of the call, skip: 2 more. The other tests of the
+# count run, as qemu-user passes the affinity calls and getcpu to the host.
+test_cpu                         3

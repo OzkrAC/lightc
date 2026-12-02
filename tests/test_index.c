@@ -580,6 +580,19 @@ static void case_lc_kernel_mount_setattr(void) {
     (void)lc_kernel_mount_setattr(-1, "", 0, &attr, 0);
 }
 static void case_lc_kernel_get_random(void) { uint8_t buf[16]; enter(); (void)lc_kernel_get_random(buf, sizeof buf, 0); }
+/* The affinity calls: the set with an empty mask, which the kernel refuses
+ * and which changes nothing. */
+static void case_lc_kernel_sched_getaffinity(void) {
+    uint64_t mask[128];
+    enter();
+    (void)lc_kernel_sched_getaffinity(0, sizeof mask, mask);
+}
+static void case_lc_kernel_sched_setaffinity(void) {
+    uint64_t none = 0;
+    enter();
+    (void)lc_kernel_sched_setaffinity(0, sizeof none, &none);
+}
+static void case_lc_kernel_getcpu(void) { uint32_t cpu, node; enter(); (void)lc_kernel_getcpu(&cpu, &node, NULL); }
 
 /* lightc/io.h */
 
@@ -1185,6 +1198,10 @@ static void case_lc_cpu_features_disable(void) {
     (void)lc_cpu_features();
     (void)lc_cpu_features_disable(0);
 }
+/* The count makes sched_getaffinity, with the mask on its stack: the case
+ * of a kernel that refuses it, and of the mmap and munmap of a larger one,
+ * is test_cpu's, under a filter of its own. */
+static void case_lc_cpu_count_available(void) { enter(); (void)lc_cpu_count_available(); }
 
 /* lightc/async.h: only lc_async_ring_fd has a case, so the header is not in
  * covered below. The ring is made before enter(), as making it takes
@@ -1250,6 +1267,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_open_tree), CASE(lc_kernel_move_mount), CASE(lc_kernel_mount_setattr),
     CASE(lc_kernel_close_range),
     CASE(lc_kernel_get_random),
+    CASE(lc_kernel_sched_getaffinity), CASE(lc_kernel_sched_setaffinity), CASE(lc_kernel_getcpu),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),
@@ -1332,6 +1350,7 @@ static const index_case cases[] = {
     CASE(lc_bytes_copy), CASE(lc_bytes_move), CASE(lc_bytes_fill), CASE(lc_bytes_compare),
     CASE(lc_parse_int64), CASE(lc_parse_uint64), CASE(lc_parse_duration_ms),
     CASE(lc_cpu_features), CASE(lc_cpu_x86_64_level), CASE(lc_cpu_features_disable),
+    CASE(lc_cpu_count_available),
 
     CASE(lc_async_ring_fd),
 };

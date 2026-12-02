@@ -1,6 +1,7 @@
 /*
  * test_cpu — lc_cpu_features, lc_cpu_x86_64_level and the override,
- * lc_cpu_features_disable, of <lightc/cpu.h>.
+ * lc_cpu_features_disable, of <lightc/cpu.h>; and lc_cpu_count_available,
+ * with the affinity system calls of <lightc/syscall.h> it is built on.
  *
  * The set is fixed by the first call that reads it, for the life of the
  * process, and a fork copies it, so main never reads it: each test runs in
@@ -35,9 +36,21 @@
  * or spaces. Each test then expects the set without them and without what
  * needs them. A name the suite does not know ends it with status 2.
  *
+ * The count's reference is the Cpus_allowed line of /proc/self/status,
+ * which the kernel writes from the thread's affinity mask, less the CPUs
+ * that /sys/devices/system/cpu/online leaves out, as sched_getaffinity
+ * gives only those online. Run under taskset -c 0,2, the suite counts 2.
+ * Each test that changes the mask does so in its own process, which
+ * TEST_RUN forked, and picks the CPUs it sets from those the mask holds,
+ * so a run under taskset stays on the CPUs it was given. A seccomp filter
+ * stands in for a kernel that refuses a mask of 8192 CPUs as too small,
+ * and for a sandbox that refuses sched_getaffinity.
+ *
  * Under qemu-user, CLONE_VFORK is a fork, whose child shares no memory, so
- * test_clone_vm_child_fixes_the_set_for_its_parent skips there, as
- * ci/qemu-skips.txt counts.
+ * test_clone_vm_child_fixes_the_set_for_its_parent skips there, and
+ * qemu-user runs no guest's seccomp filter, so the two tests of the count
+ * under one skip too, as ci/qemu-skips.txt counts. qemu-user passes the
+ * affinity calls and getcpu to the host's kernel, so the others run.
  */
 
 #include "test.h"
@@ -886,6 +899,626 @@ static void test_signal_handler_fixes_the_set(void) {
     ASSERT_SET(lc_cpu_features(), base.set);
 }
 
+/* --- The CPUs a thread may run on: lc_cpu_count_available and the
+ * affinity system calls --- */
+
+/* A mask of 8192 CPUs, the size lc_cpu_count_available passes first. */
+#define MASK_WORDS 128
+#define MASK_CPUS  (MASK_WORDS * 64)
+
+typedef struct {
+    uint64_t word[MASK_WORDS];
+} cpu_mask;
+
+static void mask_add(cpu_mask *m, uint32_t cpu) {
+    m->word[cpu / 64] |= UINT64_C(1) << (cpu % 64);
+}
+
+static bool mask_has(const cpu_mask *m, uint32_t cpu) {
+    return (m->word[cpu / 64] >> (cpu % 64)) & 1;
+}
+
+/* The CPUs of m, counted one bit at a time, not as lightc counts them. */
+static int64_t mask_count(const cpu_mask *m) {
+    int64_t n = 0;
+    for (size_t i = 0; i < MASK_WORDS; i++)
+        for (uint64_t w = m->word[i]; w != 0; w &= w - 1) n++;
+    return n;
+}
+
+static bool mask_equal(const cpu_mask *a, const cpu_mask *b) {
+    return lc_bytes_compare(a, b, sizeof *a) == 0;
+}
+
+/* CPU n of m, counting from 0 in the order of their numbers, or -1. */
+static int32_t mask_nth(const cpu_mask *m, int64_t n) {
+    for (uint32_t cpu = 0; cpu < MASK_CPUS; cpu++)
+        if (mask_has(m, cpu) && n-- == 0) return (int32_t)cpu;
+    return -1;
+}
+
+/* Prints the CPUs of m as a list, as "0,2,4-7". */
+static void print_mask(const char *label, const cpu_mask *m) {
+    _test_print_text(label);
+    bool first = true;
+    for (uint32_t cpu = 0; cpu < MASK_CPUS; cpu++) {
+        if (!mask_has(m, cpu)) continue;
+        uint32_t last = cpu;
+        while (last + 1 < MASK_CPUS && mask_has(m, last + 1)) last++;
+        _test_print_text(first ? " " : ",");
+        lc_print_unsigned(TEST_FD, cpu);
+        if (last > cpu) {
+            _test_print_text("-");
+            lc_print_unsigned(TEST_FD, last);
+        }
+        first = false;
+        cpu = last;
+    }
+    _test_print_text(first ? " none\n" : "\n");
+}
+
+static int hex_value(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* Reads the Cpus_allowed line of a status file of /proc, as
+ * "Cpus_allowed:\t00000000,000000ff": the mask in hex, with a comma
+ * between groups of 32 CPUs, the highest first. False if there is no such
+ * line, or the mask has a CPU past MASK_CPUS. */
+static bool read_cpus_allowed(const char *path, cpu_mask *m) {
+    uint8_t *data = NULL;
+    size_t size = 0;
+    if (lc_file_read_all(path, &data, &size).error) return false;
+    lc_bytes_fill(m, 0, sizeof *m);
+    static const char key[] = "Cpus_allowed:";
+    const size_t k = sizeof key - 1;
+    bool found = false, fits = true;
+    for (size_t at = 0; at < size && !found;) {
+        size_t end = at;
+        while (end < size && data[end] != '\n') end++;
+        if (end - at > k && lc_bytes_compare(data + at, key, k) == 0) {
+            found = true;
+            /* Digit d from the end holds CPUs 4d to 4d + 3; the commas and
+             * the tab are no digits. */
+            uint32_t d = 0;
+            for (size_t i = end; i > at + k; i--) {
+                int v = hex_value(data[i - 1]);
+                if (v < 0) continue;
+                for (uint32_t b = 0; b < 4; b++) {
+                    if (!((v >> b) & 1)) continue;
+                    if (4 * d + b < MASK_CPUS) mask_add(m, 4 * d + b);
+                    else fits = false;
+                }
+                d++;
+            }
+        }
+        at = end + 1;
+    }
+    lc_heap_free(data);
+    return found && fits;
+}
+
+/* Reads a number of a CPU list at *i: false if there is none. */
+static bool list_number(const uint8_t *data, size_t size, size_t *i, uint32_t *n) {
+    size_t start = *i;
+    *n = 0;
+    while (*i < size && data[*i] >= '0' && data[*i] <= '9' && *n < MASK_CPUS)
+        *n = *n * 10 + (uint32_t)(data[(*i)++] - '0');
+    return *i > start;
+}
+
+/* Reads a list of CPUs, as /sys/devices/system/cpu/online and possible
+ * give one: "0-3,5". False if it cannot, or a CPU is past MASK_CPUS. */
+static bool read_cpu_list(const char *path, cpu_mask *m) {
+    uint8_t *data = NULL;
+    size_t size = 0;
+    if (lc_file_read_all(path, &data, &size).error) return false;
+    lc_bytes_fill(m, 0, sizeof *m);
+    bool ok = size > 0;
+    for (size_t i = 0; ok && i < size && data[i] != '\n';) {
+        uint32_t first, last;
+        ok = list_number(data, size, &i, &first);
+        last = first;
+        if (ok && i < size && data[i] == '-') {
+            i++;
+            ok = list_number(data, size, &i, &last);
+        }
+        ok = ok && first <= last && last < MASK_CPUS;
+        for (uint32_t cpu = first; ok && cpu <= last; cpu++) mask_add(m, cpu);
+        if (ok && i < size && data[i] == ',') i++;
+    }
+    lc_heap_free(data);
+    return ok;
+}
+
+static const char online_path[] = "/sys/devices/system/cpu/online";
+
+/* What sched_getaffinity gives the thread whose status file this is: the
+ * CPUs of its Cpus_allowed that are online. Where /sys cannot be read,
+ * every CPU is taken to be online. */
+static bool expected_cpus(const char *status, cpu_mask *m) {
+    if (!read_cpus_allowed(status, m)) return false;
+    cpu_mask online;
+    if (read_cpu_list(online_path, &online))
+        for (size_t i = 0; i < MASK_WORDS; i++) m->word[i] &= online.word[i];
+    return true;
+}
+
+/* The calling thread's mask, by the wrapper; the words past those the
+ * kernel wrote are 0. */
+static bool affinity(cpu_mask *m) {
+    lc_bytes_fill(m, 0, sizeof *m);
+    return lc_kernel_sched_getaffinity(0, sizeof m->word, m->word) > 0;
+}
+
+static lc_sysret pin(const cpu_mask *m) {
+    return lc_kernel_sched_setaffinity(0, sizeof m->word, m->word);
+}
+
+/* The count is the bits of Cpus_allowed, of the CPUs that are online:
+ * under taskset -c 0,2, 2. */
+static void test_count_is_the_bits_of_cpus_allowed(void) {
+    lc_result count = lc_cpu_count_available();
+    TEST_REQUIRE_OK(count);
+    _test_print_text("  lc_cpu_count_available: ");
+    lc_print_signed(TEST_FD, count.value);
+    _test_print_text("\n");
+    cpu_mask allowed, online, want;
+    TEST_REQUIRE(read_cpus_allowed("/proc/self/status", &allowed));
+    print_mask("  Cpus_allowed:", &allowed);
+    TEST_REQUIRE(expected_cpus("/proc/self/status", &want));
+    if (read_cpu_list(online_path, &online)) print_mask("  online:", &online);
+    else _test_print_text("  online: /sys/devices/system/cpu/online cannot be read, so every CPU counts\n");
+    TEST_ASSERT_EQ(count.value, mask_count(&want));
+    TEST_ASSERT(count.value >= 1);
+    /* And it counts what the wrapper gives. */
+    cpu_mask got;
+    TEST_REQUIRE(affinity(&got));
+    TEST_ASSERT(mask_equal(&got, &want));
+}
+
+/* lc_kernel_sched_getaffinity writes whole words, as many as the kernel's
+ * masks take, and leaves the rest; it refuses a mask with fewer bits than
+ * nr_cpu_ids, or of a size that is no multiple of 8, and one it cannot
+ * write. */
+static void test_getaffinity_writes_the_kernels_words(void) {
+    cpu_mask m;
+    lc_bytes_fill(&m, 0xa5, sizeof m);
+    lc_sysret wrote = lc_kernel_sched_getaffinity(0, sizeof m.word, m.word);
+    _test_print_text("  sched_getaffinity wrote ");
+    lc_print_signed(TEST_FD, wrote);
+    _test_print_text(" of 1024 bytes\n");
+    TEST_REQUIRE(wrote > 0);
+    TEST_ASSERT_EQ(wrote % 8, (lc_sysret)0);
+    TEST_REQUIRE(wrote <= (lc_sysret)sizeof m.word);
+    bool untouched = true;
+    for (size_t i = (size_t)wrote; i < sizeof m.word; i++)
+        untouched = untouched && ((const uint8_t *)m.word)[i] == 0xa5;
+    TEST_ASSERT(untouched);
+    for (size_t i = (size_t)wrote / 8; i < MASK_WORDS; i++) m.word[i] = 0;
+    cpu_mask want;
+    TEST_REQUIRE(expected_cpus("/proc/self/status", &want));
+    TEST_ASSERT(mask_equal(&m, &want));
+
+    /* nr_cpu_ids is one more than the last CPU of possible. The smallest
+     * mask the kernel takes is the words that hold that many bits. */
+    cpu_mask possible;
+    if (read_cpu_list("/sys/devices/system/cpu/possible", &possible)) {
+        uint32_t nr_cpu_ids = 0;
+        for (uint32_t cpu = 0; cpu < MASK_CPUS; cpu++)
+            if (mask_has(&possible, cpu)) nr_cpu_ids = cpu + 1;
+        uint32_t fits = (nr_cpu_ids + 63) / 64 * 8;
+        _test_print_text("  nr_cpu_ids ");
+        lc_print_unsigned(TEST_FD, nr_cpu_ids);
+        _test_print_text(": a mask of ");
+        lc_print_unsigned(TEST_FD, fits);
+        _test_print_text(" bytes is taken, and one of ");
+        lc_print_unsigned(TEST_FD, fits - 8);
+        _test_print_text(" refused\n");
+        TEST_ASSERT(lc_kernel_sched_getaffinity(0, fits, m.word) > 0);
+        TEST_ASSERT_EQ(lc_kernel_sched_getaffinity(0, fits - 8, m.word), -(lc_sysret)LC_ERR_INVAL);
+    }
+    TEST_ASSERT_EQ(lc_kernel_sched_getaffinity(0, 0, m.word), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_kernel_sched_getaffinity(0, sizeof m.word - 4, m.word), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_kernel_sched_getaffinity(0, sizeof m.word, NULL), -(lc_sysret)LC_ERR_FAULT);
+}
+
+/* The Done when of N.11, in the test's own process, which TEST_RUN forked:
+ * set to two CPUs, as taskset -c 0,2 sets it, the mask counts 2, and the
+ * kernel's Cpus_allowed shows those two. A process made after starts with
+ * the two. Then one CPU counts 1, and the whole mask again its count. */
+static void test_count_follows_the_affinity_mask(void) {
+    cpu_mask allowed;
+    TEST_REQUIRE(affinity(&allowed));
+    int64_t n = mask_count(&allowed);
+    TEST_REQUIRE(n >= 1);
+    /* The first and the third CPU it may use, or the last when it may use
+     * fewer than three: CPUs 0 and 2 when it may use them all. */
+    int32_t a = mask_nth(&allowed, 0), b = mask_nth(&allowed, n >= 3 ? 2 : n - 1);
+    cpu_mask two;
+    lc_bytes_fill(&two, 0, sizeof two);
+    mask_add(&two, (uint32_t)a);
+    mask_add(&two, (uint32_t)b);
+    TEST_REQUIRE_EQ(pin(&two), (lc_sysret)0);
+    lc_result count = lc_cpu_count_available();
+    TEST_REQUIRE_OK(count);
+    _test_print_text("  of");
+    print_mask("", &allowed);
+    print_mask("  set to", &two);
+    _test_print_text("  lc_cpu_count_available: ");
+    lc_print_signed(TEST_FD, count.value);
+    _test_print_text("\n");
+    TEST_ASSERT_EQ(count.value, mask_count(&two));
+    if (n >= 3) TEST_ASSERT_EQ(count.value, (int64_t)2);
+    else _test_print_text("  fewer than 3 CPUs to choose from: the two are all of them\n");
+    cpu_mask got, status;
+    TEST_REQUIRE(affinity(&got));
+    TEST_ASSERT(mask_equal(&got, &two));
+    TEST_REQUIRE(read_cpus_allowed("/proc/self/status", &status));
+    TEST_ASSERT(mask_equal(&status, &two));
+
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        lc_result inherited = lc_cpu_count_available();
+        lc_kernel_exit(inherited.error ? 255 : (int32_t)inherited.value);
+    }
+    TEST_REQUIRE(pid > 0);
+    int32_t status_code = -1;
+    TEST_REQUIRE_EQ(lc_kernel_wait_for_child((int32_t)pid, &status_code, 0), pid);
+    TEST_ASSERT_EQ(status_code, (int32_t)count.value << 8);
+
+    cpu_mask one;
+    lc_bytes_fill(&one, 0, sizeof one);
+    mask_add(&one, (uint32_t)b);
+    TEST_REQUIRE_EQ(pin(&one), (lc_sysret)0);
+    count = lc_cpu_count_available();
+    TEST_REQUIRE_OK(count);
+    TEST_ASSERT_EQ(count.value, (int64_t)1);
+
+    TEST_REQUIRE_EQ(pin(&allowed), (lc_sysret)0);
+    count = lc_cpu_count_available();
+    TEST_REQUIRE_OK(count);
+    TEST_ASSERT_EQ(count.value, n);
+}
+
+/* Pinned to each CPU it may use in turn, the thread runs there, as
+ * lc_kernel_getcpu tells, at once: the call returns on a CPU of the new
+ * mask. */
+static void test_getcpu_gives_the_cpu_it_is_pinned_to(void) {
+    cpu_mask allowed;
+    TEST_REQUIRE(affinity(&allowed));
+    int64_t n = mask_count(&allowed);
+    for (int64_t i = 0; i < n; i++) {
+        int32_t want = mask_nth(&allowed, i);
+        cpu_mask one;
+        lc_bytes_fill(&one, 0, sizeof one);
+        mask_add(&one, (uint32_t)want);
+        TEST_REQUIRE_EQ(pin(&one), (lc_sysret)0);
+        uint32_t cpu = UINT32_MAX, node = UINT32_MAX;
+        TEST_REQUIRE_EQ(lc_kernel_getcpu(&cpu, &node, NULL), (lc_sysret)0);
+        TEST_ASSERT_EQ(cpu, (uint32_t)want);
+        TEST_ASSERT_NEQ(node, UINT32_MAX);
+    }
+    _test_print_text("  getcpu gave each of the ");
+    lc_print_signed(TEST_FD, n);
+    _test_print_text(" CPUs the thread was pinned to\n");
+    TEST_ASSERT_EQ(lc_kernel_getcpu(NULL, NULL, NULL), (lc_sysret)0);
+    void *guard = lc_kernel_map_memory(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(guard != MAP_FAILED);
+    TEST_ASSERT_EQ(lc_kernel_getcpu(guard, NULL, NULL), -(lc_sysret)LC_ERR_FAULT);
+    TEST_ASSERT_EQ(lc_kernel_getcpu(NULL, guard, NULL), -(lc_sysret)LC_ERR_FAULT);
+}
+
+/* lc_kernel_sched_setaffinity refuses a mask with no CPU the thread may
+ * use, and one it cannot read, and changes nothing then. It takes a short
+ * mask with the bits past it as 0, and ignores the bits of a long one past
+ * the kernel's own masks. */
+static void test_setaffinity_refusals_and_sizes(void) {
+    cpu_mask before, after;
+    TEST_REQUIRE(affinity(&before));
+    cpu_mask none;
+    lc_bytes_fill(&none, 0, sizeof none);
+    TEST_ASSERT_EQ(pin(&none), -(lc_sysret)LC_ERR_INVAL);
+    cpu_mask past = none;
+    mask_add(&past, MASK_CPUS - 1);   /* past every CPU of any kernel of today */
+    TEST_ASSERT_EQ(pin(&past), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_kernel_sched_setaffinity(0, 8, NULL), -(lc_sysret)LC_ERR_FAULT);
+    TEST_REQUIRE(affinity(&after));
+    TEST_ASSERT(mask_equal(&after, &before));
+
+    /* Only the words up to the first CPU it may use. */
+    int32_t first = mask_nth(&before, 0);
+    cpu_mask want = none;
+    mask_add(&want, (uint32_t)first);
+    uint32_t words = (uint32_t)first / 64 + 1;
+    TEST_ASSERT_EQ(lc_kernel_sched_setaffinity(0, words * 8, want.word), (lc_sysret)0);
+    TEST_REQUIRE(affinity(&after));
+    TEST_ASSERT(mask_equal(&after, &want));
+
+    static uint64_t longer[4 * MASK_WORDS];   /* 32768 CPUs */
+    longer[first / 64] = UINT64_C(1) << (first % 64);
+    longer[4 * MASK_WORDS - 1] = UINT64_C(1) << 63;
+    TEST_ASSERT_EQ(pin(&before), (lc_sysret)0);
+    TEST_ASSERT_EQ(lc_kernel_sched_setaffinity(0, sizeof longer, longer), (lc_sysret)0);
+    TEST_REQUIRE(affinity(&after));
+    TEST_ASSERT(mask_equal(&after, &want));
+}
+
+/* Another thread's mask, by its id: a child pins itself, then tells the
+ * test, which reads the child's mask, sets another and reads it back. */
+static void test_affinity_of_another_thread(void) {
+    cpu_mask allowed;
+    TEST_REQUIRE(affinity(&allowed));
+    int64_t n = mask_count(&allowed);
+    int32_t a = mask_nth(&allowed, 0), b = mask_nth(&allowed, n - 1);
+    int32_t up[2], down[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(up, O_CLOEXEC), (lc_sysret)0);
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(down, O_CLOEXEC), (lc_sysret)0);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        (void)lc_kernel_close_file(up[0]);
+        (void)lc_kernel_close_file(down[1]);
+        cpu_mask one;
+        lc_bytes_fill(&one, 0, sizeof one);
+        mask_add(&one, (uint32_t)a);
+        char pinned = pin(&one) == 0 ? 'y' : 'n';
+        (void)lc_kernel_write_bytes(up[1], &pinned, 1);
+        char end;
+        (void)lc_kernel_read_bytes(down[0], &end, 1);   /* until the test closes its end */
+        lc_kernel_exit(0);
+    }
+    TEST_REQUIRE(pid > 0);
+    (void)lc_kernel_close_file(up[1]);
+    (void)lc_kernel_close_file(down[0]);
+    char pinned = 0;
+    TEST_ASSERT_EQ(lc_kernel_read_bytes(up[0], &pinned, 1), (lc_sysret)1);
+    TEST_ASSERT_EQ(pinned, 'y');
+
+    cpu_mask got, want;
+    lc_bytes_fill(&want, 0, sizeof want);
+    mask_add(&want, (uint32_t)a);
+    lc_bytes_fill(&got, 0, sizeof got);
+    TEST_ASSERT(lc_kernel_sched_getaffinity((int32_t)pid, sizeof got.word, got.word) > 0);
+    TEST_ASSERT(mask_equal(&got, &want));
+    lc_bytes_fill(&want, 0, sizeof want);
+    mask_add(&want, (uint32_t)b);
+    TEST_ASSERT_EQ(lc_kernel_sched_setaffinity((int32_t)pid, sizeof want.word, want.word), (lc_sysret)0);
+    lc_bytes_fill(&got, 0, sizeof got);
+    TEST_ASSERT(lc_kernel_sched_getaffinity((int32_t)pid, sizeof got.word, got.word) > 0);
+    TEST_ASSERT(mask_equal(&got, &want));
+    /* No thread has the id 2^31 - 1: pid_max is at most 2^22. */
+    TEST_ASSERT_EQ(lc_kernel_sched_getaffinity(INT32_MAX, sizeof got.word, got.word), -(lc_sysret)LC_ERR_SRCH);
+    TEST_ASSERT_EQ(lc_kernel_sched_setaffinity(INT32_MAX, sizeof want.word, want.word), -(lc_sysret)LC_ERR_SRCH);
+
+    (void)lc_kernel_close_file(down[1]);
+    int32_t status = -1;
+    TEST_REQUIRE_EQ(lc_kernel_wait_for_child((int32_t)pid, &status, 0), pid);
+    TEST_ASSERT_EQ(status, 0);
+}
+
+typedef struct {
+    int32_t   cpu;
+    lc_sysret pinned;
+    lc_result count;
+} pinned_thread;
+
+static int32_t pin_and_count(void *arg) {
+    pinned_thread *t = arg;
+    cpu_mask one;
+    lc_bytes_fill(&one, 0, sizeof one);
+    mask_add(&one, (uint32_t)t->cpu);
+    t->pinned = pin(&one);
+    t->count = lc_cpu_count_available();
+    return 0;
+}
+
+/* The count is the calling thread's: a thread that pins itself to one CPU
+ * counts 1, and the thread that made it still counts what it did. */
+static void test_count_is_the_calling_threads(void) {
+    lc_result before = lc_cpu_count_available();
+    TEST_REQUIRE_OK(before);
+    cpu_mask allowed;
+    TEST_REQUIRE(affinity(&allowed));
+    pinned_thread t = { mask_nth(&allowed, 0), -1, { 0, -1 } };
+    lc_thread thread;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, pin_and_count, &t));
+    lc_thread_join(&thread);
+    TEST_ASSERT_EQ(t.pinned, (lc_sysret)0);
+    TEST_ASSERT_OK(t.count);
+    TEST_ASSERT_EQ(t.count.value, (int64_t)1);
+    lc_result after = lc_cpu_count_available();
+    TEST_REQUIRE_OK(after);
+    TEST_ASSERT_EQ(after.value, before.value);
+}
+
+/* --- Under a seccomp filter that refuses sched_getaffinity ---
+ *
+ * A filter stands in for a kernel that refuses a mask as too small, which
+ * one whose nr_cpu_ids is above 8192 does, and for a sandbox that refuses
+ * the call: in a child forked for it, it answers sched_getaffinity with an
+ * errno when its size is below a threshold, answers mmap as each test
+ * asks, allows munmap, exit and exit_group, and kills the process on any
+ * other call. qemu-user runs no guest's seccomp filter, so there these
+ * tests skip, as ci/qemu-skips.txt counts. */
+
+#define SECCOMP_SET_MODE_FILTER  1
+#define SECCOMP_RET_KILL_PROCESS 0x80000000u
+#define SECCOMP_RET_ERRNO        0x00050000u
+#define SECCOMP_RET_ALLOW        0x7fff0000u
+#define BPF_LD_W_ABS             0x20    /* BPF_LD | BPF_W | BPF_ABS */
+#define BPF_JEQ_K                0x15    /* BPF_JMP | BPF_JEQ | BPF_K */
+#define BPF_JGE_K                0x35    /* BPF_JMP | BPF_JGE | BPF_K */
+#define BPF_RET_K                0x06    /* BPF_RET | BPF_K */
+#define ITIMER_REAL              0
+/* struct seccomp_data: nr at 0, arch at 4, and args[1], the size, at 24,
+ * its low 32 bits on both arches, which are little-endian. */
+#define SECCOMP_DATA_SIZE_ARG    24
+
+#if defined(__x86_64__)
+#define AUDIT_ARCH_THIS 0xc000003eu
+#elif defined(__aarch64__)
+#define AUDIT_ARCH_THIS 0xc00000b7u
+#endif
+
+/* struct sock_filter and struct sock_fprog */
+typedef struct {
+    uint16_t code;
+    uint8_t  jt;
+    uint8_t  jf;
+    uint32_t k;
+} bpf_insn;
+
+typedef struct {
+    uint16_t        length;
+    const bpf_insn *filter;
+} bpf_program;
+
+/* What the filter does, and what the child under it found, on the page the
+ * suite's children share. */
+typedef struct {
+    uint32_t  below;          /* sched_getaffinity of a size below this... */
+    uint32_t  refusal;        /* ...gets this errno */
+    uint32_t  mmap_action;    /* the filter's answer to mmap */
+    int32_t   filtered;       /* the filter is in place */
+    lc_result count;
+} filtered_count;
+
+static void count_under_filter(void) {
+    filtered_count *f = (filtered_count *)shared;
+    const bpf_insn filter[] = {
+        { BPF_LD_W_ABS, 0, 0, 4 },
+        { BPF_JEQ_K, 1, 0, AUDIT_ARCH_THIS },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS },
+        { BPF_LD_W_ABS, 0, 0, 0 },
+        { BPF_JEQ_K, 0, 4, (uint32_t)SYS_sched_getaffinity },
+        { BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_SIZE_ARG },
+        { BPF_JGE_K, 1, 0, f->below },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | f->refusal },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW },
+        { BPF_JEQ_K, 0, 1, (uint32_t)SYS_mmap },
+        { BPF_RET_K, 0, 0, f->mmap_action },
+        { BPF_JEQ_K, 0, 1, (uint32_t)SYS_munmap },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW },
+        { BPF_JEQ_K, 0, 1, (uint32_t)SYS_exit_group },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW },
+        { BPF_JEQ_K, 0, 1, (uint32_t)SYS_exit },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS },
+    };
+    bpf_program program = { (uint16_t)(sizeof filter / sizeof filter[0]), filter };
+    if (lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) lc_kernel_exit(3);
+    if (lc_kernel_seccomp(SECCOMP_SET_MODE_FILTER, 0, &program) != 0) lc_kernel_exit(3);
+    f->filtered = 1;
+    f->count = lc_cpu_count_available();
+}
+
+/* Runs body() in a forked child, under a watchdog of 5 s. Returns the
+ * child's exit status, or 128 plus the signal that killed it: 159 is
+ * SIGSYS, from a filter, and 142 the watchdog's SIGALRM. */
+static int32_t in_child(void (*body)(void)) {
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        int64_t watchdog[4] = { 0, 0, 5, 0 };   /* struct itimerval, once */
+        (void)lc_syscall3(SYS_setitimer, ITIMER_REAL, (int64_t)watchdog, 0);
+        body();
+        lc_kernel_exit(0);
+    }
+    if (pid < 0) return -1;
+    int32_t status = 0;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    return (status & 0x7f) ? 128 + (status & 0x7f) : (status >> 8) & 0xff;
+}
+
+/* Exits 0 if it installs a filter that allows every call of this arch. */
+static void install_allow_all(void) {
+    static const bpf_insn allow_all[4] = {
+        { BPF_LD_W_ABS, 0, 0, 4 },
+        { BPF_JEQ_K, 1, 0, AUDIT_ARCH_THIS },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS },
+        { BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW },
+    };
+    bpf_program all = { 4, allow_all };
+    (void)lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    lc_kernel_exit(lc_kernel_seccomp(SECCOMP_SET_MODE_FILTER, 0, &all) == 0 ? 0 : 1);
+}
+
+/* Does a seccomp filter work here? An emulator that refuses the filter,
+ * or hands it to its host process, makes the child exit 1 or die. */
+static bool seccomp_works(void) {
+    return in_child(install_allow_all) == 0;
+}
+
+/* lc_cpu_count_available's result under a filter that answers a
+ * sched_getaffinity of fewer than `below` bytes with `refusal`, and mmap
+ * with `mmap_action`; false if the child did not get that far. */
+static bool count_filtered(uint32_t below, uint32_t refusal, uint32_t mmap_action, lc_result *count) {
+    filtered_count *f = (filtered_count *)shared;
+    lc_bytes_fill(f, 0, sizeof *f);
+    f->below = below;
+    f->refusal = refusal;
+    f->mmap_action = mmap_action;
+    int32_t status = in_child(count_under_filter);
+    if (status != 0 || !f->filtered) {
+        _test_print_text("  the child under the filter ended with status ");
+        lc_print_signed(TEST_FD, status);
+        _test_print_text(status == 159 ? ": SIGSYS, a call the filter does not allow\n"
+                         : status == 142 ? ": the watchdog's SIGALRM\n" : "\n");
+        return false;
+    }
+    *count = f->count;
+    return true;
+}
+
+/* A kernel that refuses the 1024 bytes as too few: the mask doubles until
+ * one is taken, and the count is the same. */
+static void test_count_grows_a_mask_the_kernel_refuses(void) {
+    if (!seccomp_works()) TEST_SKIP("seccomp filters do not work here: qemu-user does not implement them");
+    lc_result want = lc_cpu_count_available();
+    TEST_REQUIRE_OK(want);
+    static const uint32_t below[] = { 2048, 8192, 65536 };
+    for (size_t i = 0; i < sizeof below / sizeof below[0]; i++) {
+        lc_result count;
+        TEST_REQUIRE(count_filtered(below[i], LC_ERR_INVAL, SECCOMP_RET_ALLOW, &count));
+        TEST_ASSERT_OK(count);
+        TEST_ASSERT_EQ(count.value, want.value);
+        _test_print_text("  sizes below ");
+        lc_print_unsigned(TEST_FD, below[i]);
+        _test_print_text(" refused: count ");
+        lc_print_signed(TEST_FD, count.value);
+        _test_print_text("\n");
+    }
+    /* Every size refused, up to 64 KiB: the kernel's EINVAL. */
+    lc_result count;
+    TEST_REQUIRE(count_filtered(UINT32_MAX, LC_ERR_INVAL, SECCOMP_RET_ALLOW, &count));
+    TEST_ASSERT_EQ(count.error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(count.value, (int64_t)0);
+    /* And a mapping that fails: LC_ERR_NOMEM. */
+    TEST_REQUIRE(count_filtered(UINT32_MAX, LC_ERR_INVAL, SECCOMP_RET_ERRNO | LC_ERR_NOMEM, &count));
+    TEST_ASSERT_EQ(count.error, LC_ERR_NOMEM);
+}
+
+/* A refusal of every size comes back as its errno, and makes no mapping:
+ * the filter kills the child on an mmap. errno 0, which makes the call
+ * return 0 bytes, is LC_ERR_IO. */
+static void test_count_gives_a_refusal_as_its_error(void) {
+    if (!seccomp_works()) TEST_SKIP("seccomp filters do not work here: qemu-user does not implement them");
+    static const struct {
+        uint32_t refusal;
+        int32_t  error;
+    } refusals[] = {
+        { LC_ERR_PERM, LC_ERR_PERM }, { LC_ERR_NOSYS, LC_ERR_NOSYS },
+        { LC_ERR_ACCES, LC_ERR_ACCES }, { 0, LC_ERR_IO },
+    };
+    for (size_t i = 0; i < sizeof refusals / sizeof refusals[0]; i++) {
+        lc_result count;
+        TEST_REQUIRE(count_filtered(UINT32_MAX, refusals[i].refusal, SECCOMP_RET_KILL_PROCESS, &count));
+        TEST_ASSERT_EQ(count.error, refusals[i].error);
+        TEST_ASSERT_EQ(count.value, (int64_t)0);
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -895,6 +1528,7 @@ int main(int argc, char **argv, char **envp) {
         return 1;
     }
     _Static_assert(sizeof(race) <= 4096, "a race fits the page");
+    _Static_assert(sizeof(filtered_count) <= 4096, "a filtered count fits the page");
     take_out_what_the_environment_names();
     TEST_RUN(test_features_match_cpuinfo);
     TEST_RUN(test_level_agrees_with_features);
@@ -911,5 +1545,14 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_child_without_thread_pointer_fixes_the_set);
     TEST_RUN(test_clone_vm_child_fixes_the_set_for_its_parent);
     TEST_RUN(test_signal_handler_fixes_the_set);
+    TEST_RUN(test_count_is_the_bits_of_cpus_allowed);
+    TEST_RUN(test_getaffinity_writes_the_kernels_words);
+    TEST_RUN(test_count_follows_the_affinity_mask);
+    TEST_RUN(test_getcpu_gives_the_cpu_it_is_pinned_to);
+    TEST_RUN(test_setaffinity_refusals_and_sizes);
+    TEST_RUN(test_affinity_of_another_thread);
+    TEST_RUN(test_count_is_the_calling_threads);
+    TEST_RUN(test_count_grows_a_mask_the_kernel_refuses);
+    TEST_RUN(test_count_gives_a_refusal_as_its_error);
     return test_main();
 }

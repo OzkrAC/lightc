@@ -2433,6 +2433,66 @@ _Static_assert(sizeof(lc_cap_data) == 12, "lc_cap_data must be 12 bytes");
     return lc_syscall3(SYS_getrandom, (int64_t)buf, (int64_t)len, flags);
 }
 
+/* --- CPU affinity and the CPU a thread runs on ---
+ *
+ * A thread's affinity mask is the set of CPUs it may run on, a bit for
+ * each, by the CPU's number: CPU n is bit n % 64 of mask[n / 64]. taskset
+ * sets it, and a cgroup's cpuset, as a container's, narrows it. A thread
+ * or process starts with the mask of the thread that made it.
+ * lc_cpu_count_available, in <lightc/cpu.h>, counts the calling thread's.
+ */
+
+/*
+ * Write the affinity mask of the thread `pid` names to the len bytes at
+ * mask, as sched_getaffinity does, and return how many bytes it wrote.
+ *
+ * pid 0 is the calling thread, and any other a thread id, of any process
+ * (-ESRCH when no thread has it). The mask holds the CPUs the thread may
+ * run on that are online. The kernel writes as many bytes as its own masks
+ * take, a multiple of 8, or len when that is less, and leaves the rest of
+ * the buffer as it was. len must be a multiple of 8 and give a bit to each
+ * CPU the kernel could bring online, its nr_cpu_ids, which is one more
+ * than the last number of /sys/devices/system/cpu/possible: else -EINVAL.
+ * 1024 bytes, 8192 CPUs, is never too few on x86_64 or arm64, as the most
+ * CPUs either lets a kernel be built for, its CONFIG_NR_CPUS, is 8192.
+ * -EFAULT when it cannot write the mask.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_sched_getaffinity(int32_t pid, uint32_t len, uint64_t *mask) {
+    return lc_syscall3(SYS_sched_getaffinity, pid, len, (int64_t)mask);
+}
+
+/*
+ * Set the affinity mask of the thread `pid` names to the CPUs of the len
+ * bytes at mask, as sched_setaffinity does. Returns 0.
+ *
+ * pid 0 is the calling thread, which by the time the call returns runs on
+ * a CPU of the new mask; any other is a thread id (-ESRCH when no thread
+ * has it), and a thread of another user needs CAP_SYS_NICE (-EPERM). The
+ * kernel reads the bits past len as 0 and ignores those past its own
+ * masks' size, so len need not cover every CPU; a multiple of 8 is best,
+ * as qemu-user refuses any other with -EINVAL. The thread keeps the CPUs
+ * of the mask that its cpuset allows, and when none of them is online the
+ * call fails with -EINVAL and changes nothing. Threads and processes that
+ * the thread makes after start with its new mask; those made before keep
+ * theirs. -EFAULT when it cannot read the mask.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_sched_setaffinity(int32_t pid, uint32_t len, const uint64_t *mask) {
+    return lc_syscall3(SYS_sched_setaffinity, pid, len, (int64_t)mask);
+}
+
+/*
+ * Store the number of the CPU the calling thread runs on in *cpu, and the
+ * NUMA node of that CPU in *node, as getcpu does. Returns 0.
+ *
+ * Either pointer may be NULL, for nothing stored there. cache is unused
+ * since Linux 2.6.24: pass NULL. The thread may run on another CPU as soon
+ * as the call returns, unless its affinity mask holds only the one.
+ * -EFAULT when it cannot write cpu or node.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_getcpu(uint32_t *cpu, uint32_t *node, void *cache) {
+    return lc_syscall3(SYS_getcpu, (int64_t)cpu, (int64_t)node, (int64_t)cache);
+}
+
 /* --- Async I/O --- */
 
 /* Create an io_uring of `entries` entries. Returns its fd. */

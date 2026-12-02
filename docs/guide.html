@@ -538,8 +538,21 @@ The first call of `lc_cpu_features` or `lc_cpu_x86_64_level`, in any thread, wor
 
 The bits say what the CPU and the kernel allow, not all a kernel needs: AMX's tile data also needs the process to ask Linux for it with `arch_prctl(ARCH_REQ_XCOMP_PERM)`, and SVE and SME code reads its vector length with `prctl`.
 
+### The CPUs a thread may run on {#cpu-count}
+
+`lc_cpu_count_available()` counts the CPUs the calling thread may run on, the bits of its affinity mask, which is how many workers a program sizes its pool to. `taskset` sets that mask, and a cgroup's cpuset, as `docker run --cpuset-cpus` makes one, narrows it, so under `taskset -c 0,2` the count is 2 on any machine; it counts only CPUs that are online. A CPU quota, as `cpu.max` or `docker run --cpus` sets, leaves the mask as it is, and the count with it, and SMT siblings count as two. A thread or process starts with the mask of the thread that made it, and each call asks the kernel again, so a mask changed since counts as it is now.
+
+```c
+lc_result cpus = lc_cpu_count_available();
+int64_t workers = cpus.error ? 1 : cpus.value;
+```
+
+It returns the count, at least 1, in `.value`, or the errno of `sched_getaffinity` in `.error`, as a seccomp filter or a security module that refuses the call gives one, with `LC_ERR_IO` for an answer with no CPU in it. It passes a mask of 1024 bytes on its stack, 8192 CPUs, the most `CONFIG_NR_CPUS` allows on x86_64 and arm64; a kernel built for more refuses that with `EINVAL`, and then it doubles the mask in memory it maps, up to 64 KiB, and unmaps it. It makes no other system call, takes no lock, keeps no state and never reads the thread pointer, so a signal handler and the child of a raw clone can call it.
+
+The system calls are in `syscall.h`: `lc_kernel_sched_getaffinity(pid, len, mask)` and `lc_kernel_sched_setaffinity(pid, len, mask)` read and set the mask of a thread by its id, 0 for the caller's own, as words of 64 CPUs each, CPU `n` in bit `n % 64` of `mask[n / 64]`, with `len` in bytes, a multiple of 8, as qemu-user takes no other size; and `lc_kernel_getcpu(&cpu, &node, NULL)` gives the CPU the thread runs on and its NUMA node, which may change at once unless the mask holds one CPU.
+
 {.source}
-Header: `include/lightc/cpu.h`. Source: `src/cpu.c`. `tests/test_cpu.c` compares the set with `/proc/cpuinfo`, runs an instruction of each feature it has, and takes each tier out; `LIGHTC_TEST_CPU_DISABLE` runs the whole suite with features taken out in `main`.
+Header: `include/lightc/cpu.h`. Source: `src/cpu.c`. `tests/test_cpu.c` compares the set with `/proc/cpuinfo`, runs an instruction of each feature it has, and takes each tier out; `LIGHTC_TEST_CPU_DISABLE` runs the whole suite with features taken out in `main`. It compares the count with the `Cpus_allowed` line of `/proc/self/status`, sets its own mask to two CPUs and counts 2, and stands in for a kernel built for more than 8192 CPUs with a seccomp filter.
 
 ## Clocks in milliseconds and a process's start time {#proc}
 

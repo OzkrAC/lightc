@@ -79,6 +79,8 @@
 #define SYS_flistxattr        196  /* 3 args */
 #define SYS_fremovexattr      199  /* 2 args */
 #define SYS_futex             202  /* 6 args */
+#define SYS_sched_setaffinity 203  /* 3 args */
+#define SYS_sched_getaffinity 204  /* 3 args */
 #define SYS_getdents64        217  /* 3 args */
 #define SYS_clock_gettime     228  /* 2 args */
 #define SYS_clock_nanosleep   230  /* 4 args */
@@ -106,6 +108,7 @@
 #define SYS_pipe2             293  /* 2 args */
 #define SYS_prlimit64         302  /* 4 args */
 #define SYS_setns             308  /* 2 args */
+#define SYS_getcpu            309  /* 3 args */
 #define SYS_renameat2         316  /* 5 args */
 #define SYS_seccomp           317  /* 3 args */
 #define SYS_getrandom         318  /* 3 args */

@@ -15,10 +15,15 @@
  * lc_auxv_get keeps from startup: no system call, no lock, no allocation,
  * and no thread pointer, so a signal handler can call it, and so can the
  * child of a raw clone.
+ *
+ * And lc_cpu_count_available: the bits of the calling thread's affinity
+ * mask, which sched_getaffinity gives, at the end of the file. It keeps no
+ * state at all.
  */
 
 #include <lightc/cpu.h>
 #include <lightc/memory.h>   /* lc_auxv_get */
+#include <lightc/syscall.h>  /* lc_kernel_sched_getaffinity, lc_kernel_map_memory */
 #include <stdatomic.h>
 #include "kernel.h"          /* HWCAP_*, HWCAP2_* */
 
@@ -303,4 +308,44 @@ lc_result lc_cpu_features_disable(lc_cpu_feature_set features) {
     } while (!atomic_compare_exchange_weak_explicit(&cpu_state, &state, state | features,
                                                     memory_order_relaxed, memory_order_relaxed));
     return lc_ok(0);
+}
+
+/* --- The CPUs a thread may run on --- */
+
+/* The mask lc_cpu_count_available passes first, on the stack: a bit for
+ * each of 8192 CPUs, the most that x86_64's and arm64's CONFIG_NR_CPUS
+ * allow, so no kernel of today refuses it. One whose nr_cpu_ids is larger
+ * refuses it with EINVAL, and the mask doubles, in pages mapped for it, up
+ * to MASK_BYTES_MAX: 524,288 CPUs, far below the 512 MiB at which the
+ * kernel's count of a mask's bits, len * 8 in an unsigned int, wraps. */
+#define MASK_BYTES      1024u
+#define MASK_BYTES_MAX  (64u * 1024u)
+
+/* The count of the CPUs of a mask of `size` bytes, after the kernel's
+ * sched_getaffinity returned `wrote`: the bytes it wrote, whole words, as
+ * many as its own masks take, or -errno. */
+static lc_result count_of(const uint64_t *mask, lc_sysret wrote, uint32_t size) {
+    if (wrote < 0) return lc_err((int32_t)-wrote);
+    /* No kernel writes no byte, or more than it was given, but a seccomp
+     * filter that answers with errno 0 makes the call return 0, and a
+     * tracer can make it return anything. */
+    if (wrote == 0 || (uint64_t)wrote > size) return lc_err(LC_ERR_IO);
+    int64_t bits = 0;
+    for (int64_t i = 0; i < wrote / 8; i++) bits += __builtin_popcountll(mask[i]);
+    return bits > 0 ? lc_ok(bits) : lc_err(LC_ERR_IO);
+}
+
+lc_result lc_cpu_count_available(void) {
+    uint64_t mask[MASK_BYTES / 8];
+    lc_sysret wrote = lc_kernel_sched_getaffinity(0, MASK_BYTES, mask);
+    for (uint32_t size = 2 * MASK_BYTES; wrote == -LC_ERR_INVAL && size <= MASK_BYTES_MAX; size *= 2) {
+        uint64_t *larger = lc_kernel_map_memory(NULL, size, PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (larger == MAP_FAILED) return lc_err(LC_ERR_NOMEM);
+        wrote = lc_kernel_sched_getaffinity(0, size, larger);
+        lc_result count = count_of(larger, wrote, size);
+        (void)lc_kernel_unmap_memory(larger, size);
+        if (wrote != -LC_ERR_INVAL) return count;
+    }
+    return count_of(mask, wrote, MASK_BYTES);
 }

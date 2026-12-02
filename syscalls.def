@@ -223,6 +223,13 @@ syscall ppoll              271     73       5
 # <lightc/random.h>, and lc_kernel_get_random); getrandom came in Linux 3.17
 syscall getrandom          318     278      3
 
+# the CPUs a thread may run on, and the one it runs on
+# (lc_cpu_count_available, <lightc/cpu.h>, and lc_kernel_sched_getaffinity,
+# lc_kernel_sched_setaffinity and lc_kernel_getcpu, <lightc/syscall.h>)
+syscall sched_setaffinity  203     122      3
+syscall sched_getaffinity  204     123      3
+syscall getcpu             309     168      3
+
 # fault injection: the chaos points of the faultinject build (src/fault.c)
 syscall sched_yield        24      124      0
 

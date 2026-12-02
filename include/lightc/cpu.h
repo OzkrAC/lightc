@@ -204,4 +204,58 @@ int lc_cpu_x86_64_level(void);
  */
 [[nodiscard]] lc_result lc_cpu_features_disable(lc_cpu_feature_set features);
 
+/* --- The CPUs a thread may run on ---
+ *
+ * How many threads a program starts so that each has a CPU, counted from
+ * the calling thread's affinity mask, which <lightc/syscall.h>'s
+ * lc_kernel_sched_getaffinity reads. Counting the CPUs of /sys or
+ * /proc/cpuinfo counts every CPU of the machine; the mask holds only those
+ * the thread may use: taskset narrows it, and so does a cgroup's cpuset,
+ * as a container's --cpuset-cpus sets. The kernel gives only the CPUs of
+ * the mask that are online.
+ *
+ * What the count leaves out: a cgroup's CPU quota, cpu.max, as a
+ * container's --cpus sets, which limits the CPU time of the whole group
+ * and not which CPUs it runs on; and that two CPUs can be the two
+ * hardware threads of one core, which count as two.
+ *
+ * The mask is the calling thread's. A thread or process starts with the
+ * mask of the thread that made it, so the count that main gets before it
+ * starts its workers is theirs too. The mask can change while the program
+ * runs, by taskset -p, a cpuset's change or a CPU going offline, and each
+ * call asks the kernel again.
+ */
+
+/*
+ * Count the CPUs the calling thread may run on, the bits of its affinity
+ * mask, which taskset and cpusets narrow.
+ *
+ * Returns error 0 with the count, at least 1, in .value. Otherwise .error
+ * is sched_getaffinity's errno, with value 0:
+ *
+ *   LC_ERR_PERM, LC_ERR_NOSYS and others
+ *                  a seccomp filter or a security module refuses the call.
+ *   LC_ERR_NOMEM   the kernel is out of memory, or the mapping of a larger
+ *                  mask, below, fails, for whatever reason.
+ *   LC_ERR_INVAL   the kernel refused a mask of 524,288 CPUs as too small.
+ *   LC_ERR_IO      the call gave no mask, or one without a CPU, or more
+ *                  bytes than it was asked for. No kernel does that, but a
+ *                  seccomp filter that answers with errno 0 can, and a
+ *                  tracer.
+ *
+ * The mask it passes first is 1024 bytes on the caller's stack, a bit for
+ * each of 8192 CPUs, the most CPUs that x86_64 and arm64 let a kernel be
+ * built for, CONFIG_NR_CPUS. The kernel refuses with EINVAL a mask with
+ * fewer bits than the CPUs it could bring online, its nr_cpu_ids, which
+ * only a kernel built for more could have: then it doubles the mask, in
+ * memory it maps for the call and unmaps after, up to 64 KiB.
+ *
+ * It makes no system call but sched_getaffinity, and mmap and munmap only
+ * for a mask larger than 1024 bytes; it takes no lock, allocates nothing
+ * from the heap, keeps no state and reads no thread pointer, so the child
+ * of a raw clone, a signal handler, and threads at the same time can call
+ * it.
+ */
+[[nodiscard]] lc_result lc_cpu_count_available(void);
+
 #endif /* LIGHTC_CPU_H */

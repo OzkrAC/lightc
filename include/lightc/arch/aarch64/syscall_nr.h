@@ -62,6 +62,8 @@
 #define SYS_setitimer         103  /* 3 args */
 #define SYS_clock_gettime     113  /* 2 args */
 #define SYS_clock_nanosleep   115  /* 4 args */
+#define SYS_sched_setaffinity 122  /* 3 args */
+#define SYS_sched_getaffinity 123  /* 3 args */
 #define SYS_sched_yield       124  /* 0 args */
 #define SYS_kill              129  /* 2 args */
 #define SYS_tgkill            131  /* 3 args */
@@ -78,6 +80,7 @@
 #define SYS_sethostname       161  /* 2 args */
 #define SYS_umask             166  /* 1 arg */
 #define SYS_prctl             167  /* 5 args */
+#define SYS_getcpu            168  /* 3 args */
 #define SYS_getpid            172  /* 0 args */
 #define SYS_getuid            174  /* 0 args */
 #define SYS_geteuid           175  /* 0 args */

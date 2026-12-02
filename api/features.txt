@@ -194,3 +194,5 @@ LC_HAS_GETGID                               0.2.0-rc3  lc_kernel_getgid
 LC_HAS_GETEGID                              0.2.0-rc3  lc_kernel_getegid
 LC_HAS_FXATTR                               0.2.0-rc3  lc_kernel_fsetxattr lc_kernel_fgetxattr lc_kernel_flistxattr lc_kernel_fremovexattr
 LC_HAS_TERMIOS                              0.2.0-rc3  lc_termios lc_winsize
+LC_HAS_CPU_AFFINITY                         0.2.0-rc3  lc_kernel_sched_getaffinity lc_kernel_sched_setaffinity lc_cpu_count_available
+LC_HAS_GETCPU                               0.2.0-rc3  lc_kernel_getcpu

@@ -7,10 +7,10 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
-| 0.2.0-rc3 | not out yet | 20003 | 6 | 9 | 4 |
+| 0.2.0-rc3 | not out yet | 20003 | 8 | 13 | 4 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 91 | 215 | 44 |
+| All | | | 93 | 219 | 44 |
 
 ## 0.2.0-rc3, not out yet
 
@@ -22,10 +22,14 @@ What the tree has added since 0.2.0-rc2. Until 0.2.0-rc3 is out, its macros may 
 | `LC_HAS_CAPABILITIES` | `lc_kernel_capset` | `lightc/syscall.h` | Set the calling thread's effective, permitted and inheritable capabilities to those of data, as capset does. |
 | `LC_HAS_CAPABILITIES` | `lc_cap_data` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_cap_data;` |
 | `LC_HAS_CAPABILITIES` | `lc_cap_header` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_cap_header;` |
+| `LC_HAS_CPU_AFFINITY` | `lc_cpu_count_available` | `lightc/cpu.h` | Count the CPUs the calling thread may run on, the bits of its affinity mask, which taskset and cpusets narrow. |
+| `LC_HAS_CPU_AFFINITY` | `lc_kernel_sched_getaffinity` | `lightc/syscall.h` | Write the affinity mask of the thread `pid` names to the len bytes at mask, as sched_getaffinity does, and return how many bytes it wrote. |
+| `LC_HAS_CPU_AFFINITY` | `lc_kernel_sched_setaffinity` | `lightc/syscall.h` | Set the affinity mask of the thread `pid` names to the CPUs of the len bytes at mask, as sched_setaffinity does. |
 | `LC_HAS_FXATTR` | `lc_kernel_fgetxattr` | `lightc/syscall.h` | Read the value of the extended attribute name of the file fd is open on into the size bytes at value, as fgetxattr does, and return its length. |
 | `LC_HAS_FXATTR` | `lc_kernel_flistxattr` | `lightc/syscall.h` | Write the names of the extended attributes of the file fd is open on into the size bytes at list, as flistxattr does, and return the list's length. |
 | `LC_HAS_FXATTR` | `lc_kernel_fremovexattr` | `lightc/syscall.h` | Remove the extended attribute name from the file fd is open on, as fremovexattr does. |
 | `LC_HAS_FXATTR` | `lc_kernel_fsetxattr` | `lightc/syscall.h` | Set the extended attribute name of the file fd is open on to the size bytes at value, as fsetxattr does. |
+| `LC_HAS_GETCPU` | `lc_kernel_getcpu` | `lightc/syscall.h` | Store the number of the CPU the calling thread runs on in *cpu, and the NUMA node of that CPU in *node, as getcpu does. |
 | `LC_HAS_GETEGID` | `lc_kernel_getegid` | `lightc/syscall.h` | The effective group id of the caller, the one the kernel checks access by. |
 | `LC_HAS_GETEUID` | `lc_kernel_geteuid` | `lightc/syscall.h` | The effective user id of the caller, the one the kernel checks access by. |
 | `LC_HAS_GETGID` | `lc_kernel_getgid` | `lightc/syscall.h` | The real group id of the caller. |
