@@ -122,7 +122,7 @@ BENCH-resolution        gating
 # gate on in tests/heap_policy.h, so test_heap_policy gates it too.
 HEAP-reclaim-thrash     gating
 HEAP-fifo-walk          gating
-HEAP-large-bestfit      pending
-HEAP-large-retention    pending
+HEAP-large-bestfit      gating
+HEAP-large-retention    gating
 HEAP-large-shrink       pending
 HEAP-stats-peak         pending

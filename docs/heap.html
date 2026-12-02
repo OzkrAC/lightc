@@ -54,7 +54,14 @@ The first such free into a page on the owner's list of full pages, which no walk
 
 ### Large blocks {#large}
 
-A request whose block exceeds 4096 bytes gets its own `mmap`, with the true page count stored ahead of the header so `free` releases the exact extent. A freed large mapping goes into a 16-entry cache and is reused by the next large request it can hold, the smallest cached mapping that fits (best fit), avoiding the `mmap`/`munmap` round trip; when the cache is full, the smaller of the freed mapping and the smallest cached one is unmapped.
+A request whose block exceeds 4096 bytes gets its own `mmap`, with the true page count stored ahead of the header so `free` releases the exact extent. A freed large mapping goes into a cache, from which a later large request takes it instead of mapping one of its own, so that it makes no `mmap` or `munmap` and faults none of the mapping's pages in again. The cache has four bounds:
+
+- **Fit:** a request takes a cached mapping only when the mapping has at most twice the pages the request needs: of those, the one with the fewest pages, and the newest of those of a size. A request of 5000 bytes, 2 pages, takes a mapping of 2 to 4 pages, never one of 256 MiB, so a block holds at most twice the memory it needs and a large mapping stays for the large requests.
+- **An entry:** the free of a mapping larger than 32 MiB unmaps it at once, so the memory of a large spike goes back at its free.
+- **Entries:** 16 at most.
+- **Bytes:** 64 MiB at most, the cached mappings' sizes in all.
+
+A free that would take the cache past 16 entries or 64 MiB evicts the cache's oldest entries, the mappings freed longest ago, whatever their size, until the freed mapping fits. So the freed large blocks of a process keep at most 64 MiB mapped, and a buffer grown by doubling to 512 MiB and then freed leaves 32 MiB of it, its old mappings of 16 MiB and less. The free unmaps what it evicts once it has released the cache's lock, and a request whose mapping would be larger than 32 MiB maps its own without taking the lock. A reallocation of a large block that stays large and fits its mapping stays in place, with the whole mapping; one that moves takes its new mapping as an allocation does and frees the old one into the cache as a free does. `lc_heap_get_stats` gives the cache's entries in `large_cache_count`, in every build, and with `LC_STATS` the large requests it served in `large_cache_hits`. The child of a fork has the cache as it was at the fork.
 
 ### Reclamation {#reclaim}
 

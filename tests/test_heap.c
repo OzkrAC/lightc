@@ -2343,6 +2343,380 @@ static void test_heap_remote_frees_race_their_owners_exit(void) {
     if (full_counted()) TEST_ASSERT_EQ(full_in_use(), in_use);
 }
 
+/* ===== The large-block cache and its bounds =====
+ *
+ * lc_heap_free keeps a freed large mapping in a cache for a later large
+ * request, within the bounds of src/heap.c, which these mirror: a request
+ * takes a cached mapping only when it has at most CACHE_FIT times the
+ * pages the request needs, the one with the fewest pages of those, and the
+ * newest of those of a size; the free of a mapping over CACHE_ENTRY_MAX
+ * unmaps it; and a free that would take the cache past CACHE_ENTRIES
+ * entries or CACHE_BYTES_MAX bytes evicts its oldest entries until the
+ * freed mapping fits. A block of n pages is a request of up to n pages
+ * less the 32 bytes of its prefix and header. A request tells which
+ * mapping it got by its address: a mapping in the cache stays mapped, so
+ * no fresh mmap returns its address. One that the cache let go may be
+ * mapped again at its address, so the tests tell an eviction by the
+ * cache's count, which lc_heap_get_stats gives in every build. Each test
+ * starts with the cache empty, as it runs in a process of its own, and
+ * with a local for its thread, so that the debug heap's check that no
+ * munmap is made with the cache's lock held looks at its frees.
+ */
+#define CACHE_FIT       2
+#define CACHE_ENTRY_MAX ((size_t)32 << 20)
+#define CACHE_ENTRIES   16
+#define CACHE_BYTES_MAX ((size_t)64 << 20)
+#define CACHE_PREFIX    32                                 /* a large block's prefix and header */
+#define CACHE_MIB_PAGES (((size_t)1 << 20) / LC_PAGE_SIZE)
+#define CACHE_TOP_PAGES (CACHE_ENTRY_MAX / LC_PAGE_SIZE)   /* the most pages an entry has */
+
+/* The largest request whose block takes `pages` pages. */
+static size_t cache_request(size_t pages) {
+    return pages * LC_PAGE_SIZE - CACHE_PREFIX;
+}
+
+static uint8_t *cache_block(size_t pages) {
+    lc_result_ptr r = lc_heap_allocate(cache_request(pages));
+    return lc_ptr_is_ok(r) ? r.value : NULL;
+}
+
+static uint64_t cache_count(void) {
+    lc_heap_stats stats;
+    lc_heap_get_stats(&stats);
+    return stats.large_cache_count;
+}
+
+#if LC_STATS
+static uint64_t cache_hits(void) {
+    lc_heap_stats stats;
+    lc_heap_get_stats(&stats);
+    return stats.large_cache_hits;
+}
+#endif
+
+/* Gives the thread a local, and tells whether the cache is empty. */
+static bool cache_start(void) {
+    lc_heap_free(lc_heap_allocate(16).value);
+    return cache_count() == 0;
+}
+
+/* A request takes a cached mapping of at most twice its pages, the one
+ * with the fewest pages of those, and the newest of a size. */
+static void test_heap_large_cache_takes_a_mapping_within_twice_the_request(void) {
+    TEST_REQUIRE(cache_start());
+#if LC_STATS
+    uint64_t hits = cache_hits();
+#endif
+    uint8_t *nine = cache_block(9);
+    uint8_t *six_old = cache_block(6);
+    uint8_t *six_new = cache_block(6);
+    TEST_REQUIRE(nine != NULL && six_old != NULL && six_new != NULL);
+    lc_heap_free(nine);
+
+    /* 4 pages: 9 are more than twice as many, so it maps its own. */
+    uint8_t *four = cache_block(4);
+    TEST_REQUIRE_NOT_NULL(four);
+    TEST_ASSERT(four != nine);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+
+    /* 5 pages: 9 are at most twice as many. */
+    uint8_t *five = cache_block(5);
+    TEST_ASSERT(five == nine);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    lc_heap_free(five);
+
+    /* Of 9, 6 and 6, a request of 5 takes a 6, the newer first. */
+    lc_heap_free(six_old);
+    lc_heap_free(six_new);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)3);
+    uint8_t *first = cache_block(5);
+    uint8_t *second = cache_block(5);
+    uint8_t *third = cache_block(5);
+    TEST_ASSERT(first == six_new);
+    TEST_ASSERT(second == six_old);
+    TEST_ASSERT(third == nine);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+#if LC_STATS
+    TEST_ASSERT_EQ(cache_hits() - hits, (uint64_t)4);
+#endif
+    lc_heap_free(first);
+    lc_heap_free(second);
+    lc_heap_free(third);
+    lc_heap_free(four);
+}
+
+/* A block that a request takes from a larger mapping has that mapping's
+ * pages: it grows in place to all of them, its free gives them all back,
+ * and a reallocation that moves takes a cached mapping by the same rule
+ * and gives the cache the one it leaves. */
+static void test_heap_large_block_from_a_larger_mapping_keeps_its_pages(void) {
+    TEST_REQUIRE(cache_start());
+    uint8_t *nine = cache_block(9);
+    TEST_REQUIRE_NOT_NULL(nine);
+    lc_heap_free(nine);
+
+    uint8_t *p = cache_block(5);
+    TEST_REQUIRE(p == nine);
+    p[0] = 0x5A;
+    lc_result_ptr grown = lc_heap_reallocate(p, cache_request(9));
+    TEST_REQUIRE_PTR_OK(grown);
+    TEST_ASSERT(grown.value == p);
+    p[cache_request(9) - 1] = 0xA5;
+    TEST_ASSERT_EQ(p[0], (uint8_t)0x5A);
+    lc_heap_free(p);
+    uint8_t *again = cache_block(9);
+    TEST_ASSERT(again == nine);
+
+    uint8_t *small = cache_block(3);
+    TEST_REQUIRE_NOT_NULL(small);
+    for (size_t i = 0; i < cache_request(3); i++) small[i] = (uint8_t)(i * 7);
+    lc_heap_free(again);
+    lc_result_ptr moved = lc_heap_reallocate(small, cache_request(5));
+    TEST_REQUIRE_PTR_OK(moved);
+    TEST_ASSERT(moved.value == nine);
+    uint8_t *m = moved.value;
+    bool same = true;
+    for (size_t i = 0; i < cache_request(3); i++) same = same && m[i] == (uint8_t)(i * 7);
+    TEST_ASSERT(same);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+    uint8_t *back = cache_block(3);
+    TEST_ASSERT(back == small);
+    lc_heap_free(back);
+    lc_heap_free(m);
+}
+
+/* The free of a mapping over 32 MiB unmaps it; one of 32 MiB is kept, and
+ * serves a request of half its pages. */
+static void test_heap_large_cache_unmaps_a_mapping_over_32_mib(void) {
+    TEST_REQUIRE(cache_start());
+    uint8_t *top = cache_block(CACHE_TOP_PAGES);
+    uint8_t *over = cache_block(CACHE_TOP_PAGES + 1);
+    TEST_REQUIRE(top != NULL && over != NULL);
+    lc_heap_free(over);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    lc_heap_free(top);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+
+    uint8_t *half = cache_block(CACHE_TOP_PAGES / CACHE_FIT);
+    TEST_ASSERT(half == top);
+    lc_heap_free(half);
+    uint8_t *more = cache_block(CACHE_TOP_PAGES + 1);
+    TEST_REQUIRE_NOT_NULL(more);
+    TEST_ASSERT(more != top);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+    lc_heap_free(more);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+}
+
+/* A free into a full cache evicts its oldest entry, here its largest, and
+ * keeps the mapping it frees. */
+static void test_heap_large_cache_evicts_its_oldest_entry_when_full(void) {
+    TEST_REQUIRE(cache_start());
+    static uint8_t *two[CACHE_ENTRIES];
+    uint8_t *oldest = cache_block(8);
+    TEST_REQUIRE_NOT_NULL(oldest);
+    for (int i = 0; i < CACHE_ENTRIES; i++) {
+        two[i] = cache_block(2);
+        TEST_REQUIRE_NOT_NULL(two[i]);
+    }
+    lc_heap_free(oldest);
+    for (int i = 0; i < CACHE_ENTRIES - 1; i++) lc_heap_free(two[i]);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)CACHE_ENTRIES);
+    lc_heap_free(two[CACHE_ENTRIES - 1]);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)CACHE_ENTRIES);
+
+    /* Requests of 2 pages take the 2-page mappings, the newest first, and
+     * leave the cache empty: the 8-page one was evicted. */
+    for (int i = CACHE_ENTRIES - 1; i >= 0; i--) {
+        uint8_t *got = cache_block(2);
+        TEST_ASSERT(got == two[i]);
+        two[i] = got;
+    }
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    for (int i = 0; i < CACHE_ENTRIES; i++) lc_heap_free(two[i]);
+}
+
+/* The cache keeps 64 MiB at most: a free that would take it past that
+ * evicts its oldest entries, as many as it must. Three mappings of 20 MiB
+ * and one of 2 pages fit in it, and four of 20 MiB do not, which this test
+ * and the next count on. */
+_Static_assert(3 * 20 * ((size_t)1 << 20) + 2 * LC_PAGE_SIZE <= CACHE_BYTES_MAX &&
+               4 * 20 * ((size_t)1 << 20) > CACHE_BYTES_MAX, "the cache's 64 MiB");
+
+static void test_heap_large_cache_keeps_64_mib_at_most(void) {
+    TEST_REQUIRE(cache_start());
+    size_t twenty = 20 * CACHE_MIB_PAGES;
+    uint8_t *b[4];
+    for (int i = 0; i < 4; i++) {
+        b[i] = cache_block(twenty);
+        TEST_REQUIRE_NOT_NULL(b[i]);
+    }
+    uint8_t *top = cache_block(CACHE_TOP_PAGES);
+    TEST_REQUIRE_NOT_NULL(top);
+    for (int i = 0; i < 3; i++) lc_heap_free(b[i]);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)3);   /* 60 MiB */
+    lc_heap_free(b[3]);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)3);   /* 80 MiB, less the oldest's 20 */
+    lc_heap_free(top);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)2);   /* b[3]'s 20 and top's 32 */
+    uint8_t *got_top = cache_block(CACHE_TOP_PAGES);
+    uint8_t *got_b = cache_block(twenty);
+    TEST_ASSERT(got_top == top);
+    TEST_ASSERT(got_b == b[3]);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    lc_heap_free(got_top);
+    lc_heap_free(got_b);
+}
+
+/*
+ * The child of a fork has the parent's cache as it was at the fork, with
+ * its count of bytes: it takes the cached mappings, the newest first, and
+ * evicts the oldest of them, the parent's, when its own frees take the
+ * cache past 64 MiB. The parent's cache is as it was. The child's exit
+ * status says which step went wrong.
+ */
+static int32_t cache_fork_child(uint8_t *a, uint8_t *b, uint8_t *s) {
+    size_t twenty = 20 * CACHE_MIB_PAGES;
+#if LC_STATS
+    uint64_t hits = cache_hits();
+#endif
+    if (cache_count() != 3) return 1;
+    uint8_t *s_again = cache_block(2);
+    if (s_again != s) return 2;
+    lc_heap_free(s_again);                         /* a, b and s, as at the fork */
+    uint8_t *x = cache_block(twenty);
+    uint8_t *y = cache_block(twenty);
+    if (x != b || y != a) return 3;
+    uint8_t *c = cache_block(twenty);
+    uint8_t *d = cache_block(twenty);
+    if (c == NULL || d == NULL || cache_count() != 1) return 4;
+    lc_heap_free(y);
+    lc_heap_free(x);
+    lc_heap_free(c);                               /* s, a, b and c: 60 MiB and 2 pages */
+    if (cache_count() != 4) return 5;
+    lc_heap_free(d);                               /* evicts s and a */
+    if (cache_count() != 3) return 6;
+    if (cache_block(twenty) != d || cache_block(twenty) != c || cache_block(twenty) != b) return 7;
+    if (cache_count() != 0) return 8;
+#if LC_STATS
+    if (cache_hits() - hits != 6) return 9;
+#endif
+    return 0;
+}
+
+static void test_heap_fork_child_has_the_large_cache(void) {
+    TEST_REQUIRE(cache_start());
+    size_t twenty = 20 * CACHE_MIB_PAGES;
+    uint8_t *a = cache_block(twenty);
+    uint8_t *b = cache_block(twenty);
+    uint8_t *s = cache_block(2);
+    TEST_REQUIRE(a != NULL && b != NULL && s != NULL);
+    lc_heap_free(a);
+    lc_heap_free(b);
+    lc_heap_free(s);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(cache_fork_child(a, b, s));
+    int32_t status = fork_exit_status(pid);
+    if (status != 0) {
+        _test_print_text("  the child ended with wait status ");
+        lc_print_signed(TEST_FD, status);
+        _test_print_text(" (exit N: step N of cache_fork_child went wrong)\n");
+    }
+    TEST_ASSERT_EQ(status, 0);
+
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)3);
+    uint8_t *s_again = cache_block(2);
+    uint8_t *b_again = cache_block(twenty);
+    uint8_t *a_again = cache_block(twenty);
+    TEST_ASSERT(s_again == s);
+    TEST_ASSERT(b_again == b);
+    TEST_ASSERT(a_again == a);
+    lc_heap_free(s_again);
+    lc_heap_free(b_again);
+    lc_heap_free(a_again);
+}
+
+/*
+ * Threads that allocate and free large blocks at once, of sizes that make
+ * the cache take, keep, refuse and evict mappings, never get a mapping
+ * that another holds: each keeps a few blocks live, with a tag of its own
+ * at both ends of each, and checks the tags before it frees one. A
+ * mapping handed to two threads, or unmapped while a thread held it,
+ * would fail the check or kill the test.
+ */
+#define CT_THREADS 4
+#define CT_LIVE    4
+#define CT_ROUNDS  20000
+
+static const size_t ct_pages[] = { 2, 3, 4, 5, 9, 17, 257, 2049, CACHE_TOP_PAGES, CACHE_TOP_PAGES + 1 };
+#define CT_SIZES (sizeof(ct_pages) / sizeof(ct_pages[0]))
+
+typedef struct {
+    uint64_t id;
+    bool     ok;
+} ct_work;
+
+static void ct_tag(uint8_t *p, size_t size, uint64_t tag) {
+    lc_bytes_copy(p, &tag, sizeof(tag));
+    lc_bytes_copy(p + size - sizeof(tag), &tag, sizeof(tag));
+}
+
+static bool ct_tagged(const uint8_t *p, size_t size, uint64_t tag) {
+    uint64_t head, tail;
+    lc_bytes_copy(&head, p, sizeof(head));
+    lc_bytes_copy(&tail, p + size - sizeof(tail), sizeof(tail));
+    return head == tag && tail == tag;
+}
+
+static int32_t ct_worker(void *arg) {
+    ct_work *w = arg;
+    lc_heap_free(lc_heap_allocate(16).value);   /* a local, for the debug heap's check */
+    uint8_t *live[CT_LIVE] = { 0 };
+    size_t sizes[CT_LIVE] = { 0 };
+    uint64_t tags[CT_LIVE] = { 0 };
+    uint64_t random = UINT64_C(0x9E3779B97F4A7C15) * (w->id + 1);
+    w->ok = true;
+    for (uint32_t round = 0; round < CT_ROUNDS; round++) {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        uint32_t slot = round % CT_LIVE;
+        if (live[slot] != NULL) {
+            if (!ct_tagged(live[slot], sizes[slot], tags[slot])) w->ok = false;
+            lc_heap_free(live[slot]);
+        }
+        sizes[slot] = cache_request(ct_pages[random % CT_SIZES]);
+        tags[slot] = w->id << 32 | round;
+        lc_result_ptr r = lc_heap_allocate(sizes[slot]);
+        if (lc_ptr_is_err(r)) {
+            live[slot] = NULL;
+            w->ok = false;
+            continue;
+        }
+        live[slot] = r.value;
+        ct_tag(live[slot], sizes[slot], tags[slot]);
+    }
+    for (uint32_t slot = 0; slot < CT_LIVE; slot++) {
+        if (live[slot] == NULL) continue;
+        if (!ct_tagged(live[slot], sizes[slot], tags[slot])) w->ok = false;
+        lc_heap_free(live[slot]);
+    }
+    return 0;
+}
+
+static void test_heap_large_cache_threads_at_once(void) {
+    TEST_REQUIRE(cache_start());
+    ct_work work[CT_THREADS];
+    lc_thread threads[CT_THREADS];
+    for (uint32_t i = 0; i < CT_THREADS; i++) {
+        work[i] = (ct_work){ .id = i + 1, .ok = false };
+        TEST_REQUIRE_OK(lc_thread_create(&threads[i], ct_worker, &work[i]));
+    }
+    for (uint32_t i = 0; i < CT_THREADS; i++) lc_thread_join(&threads[i]);
+    for (uint32_t i = 0; i < CT_THREADS; i++) TEST_ASSERT(work[i].ok);
+    TEST_ASSERT(cache_count() <= (uint64_t)CACHE_ENTRIES);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -2442,6 +2816,16 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_e16_cross_thread_stress);
     TEST_RUN(test_heap_orphan_frees_from_threads_at_once);
     TEST_RUN(test_heap_remote_frees_race_their_owners_exit);
+
+    /* The large-block cache: its fit, its entry and byte caps, its
+     * eviction order, the fork child's copy and threads at once */
+    TEST_RUN(test_heap_large_cache_takes_a_mapping_within_twice_the_request);
+    TEST_RUN(test_heap_large_block_from_a_larger_mapping_keeps_its_pages);
+    TEST_RUN(test_heap_large_cache_unmaps_a_mapping_over_32_mib);
+    TEST_RUN(test_heap_large_cache_evicts_its_oldest_entry_when_full);
+    TEST_RUN(test_heap_large_cache_keeps_64_mib_at_most);
+    TEST_RUN(test_heap_fork_child_has_the_large_cache);
+    TEST_RUN(test_heap_large_cache_threads_at_once);
 
     return test_main();
 }

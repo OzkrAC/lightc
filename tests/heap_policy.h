@@ -71,10 +71,10 @@
 #define POLICY_GATE_FIFO_WALK       1   /* HEAP-fifo-walk: 3.5 */
 #endif
 #ifndef POLICY_GATE_LARGE_BESTFIT
-#define POLICY_GATE_LARGE_BESTFIT   0   /* HEAP-large-bestfit: 3.6 */
+#define POLICY_GATE_LARGE_BESTFIT   1   /* HEAP-large-bestfit: 3.6 */
 #endif
 #ifndef POLICY_GATE_LARGE_RETENTION
-#define POLICY_GATE_LARGE_RETENTION 0   /* HEAP-large-retention: 3.6 */
+#define POLICY_GATE_LARGE_RETENTION 1   /* HEAP-large-retention: 3.6 */
 #endif
 #ifndef POLICY_GATE_LARGE_SHRINK
 #define POLICY_GATE_LARGE_SHRINK    0   /* HEAP-large-shrink: 3.7 */

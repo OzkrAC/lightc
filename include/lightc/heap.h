@@ -8,8 +8,10 @@
  *
  * Small allocations (block ≤ 4096 bytes): a per-thread bucket allocator over
  * 64 KiB slab pages carved from 4 MiB segments, with lock-free cross-thread
- * frees. Large allocations: a dedicated mmap, kept in a small reuse cache on
- * free rather than unmapped immediately. Every allocation is 16-byte aligned.
+ * frees. Large allocations: a dedicated mmap. One of at most 32 MiB is kept
+ * on free in a small reuse cache, of at most 16 mappings and 64 MiB, and
+ * taken by a request it fits within twice; a larger one is unmapped at once.
+ * Every allocation is 16-byte aligned.
  *
  * Each allocation has a hidden 16-byte header storing its size class, so
  * lc_heap_free knows how to return it. See docs/heap.html for the full design.

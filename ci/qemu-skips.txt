@@ -187,8 +187,15 @@ test_heap                        3
 # test_heap_policy and in the id's regress program. That is every test of
 # the program, so the job's LIGHTC_TEST_ALLOW_SKIP names it; the suite's
 # other guards run.
-test_heap_policy                 4
+# VmRSS is the emulator's there too, as for HEAP-thread-exit-leak above,
+# so the two guards of HEAP-large-retention, gating since 3.6, measure
+# nothing and skip, in test_heap_policy and in the id's regress program,
+# every test of it, which the job's LIGHTC_TEST_ALLOW_SKIP names too.
+# HEAP-large-bestfit's guard, gating since 3.6, says it cannot measure
+# VmRSS and still checks which mapping each request got: it runs.
+test_heap_policy                 6
 regress/HEAP-reclaim-thrash      4
+regress/HEAP-large-retention     2
 
 # test_httpd and EX-httpd-robustness start examples/httpd.c's server, which
 # needs io_uring, which qemu-user lacks, so each of their tests that starts

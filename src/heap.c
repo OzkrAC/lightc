@@ -23,8 +23,10 @@ typedef struct {
 
 /*
  * Large (mmap-backed) blocks prefix the standard header with the mapping's true
- * page count. Best-fit reuse can hand out a cached mapping larger than the
- * request, so the page count must travel with the block itself — recomputing it
+ * page count. The large-block cache can hand out a mapping of up to
+ * LARGE_CACHE_FIT times the pages the request needs, and a reallocation in
+ * place keeps the mapping it has, so the page count must travel with the
+ * block itself — recomputing it
  * from the requested size would under-count and leak the tail pages on free.
  * The prefix is padded to 16 bytes so the returned pointer keeps the heap's
  * 16-byte alignment (block is page-aligned; block + LARGE_HEADER_SIZE stays so).
@@ -116,19 +118,58 @@ static const size_t bucket_block_sizes[BUCKET_COUNT] = { BUCKET_SIZES(BUCKET_SIZ
 #undef BUCKET_SIZE_ENTRY
 
 /*
- * Large block cache — avoids mmap/munmap syscalls for repeated
- * large allocations. Freed large blocks are cached here and reused
- * on subsequent allocations of equal or smaller size.
+ * The large-block cache: freed large mappings, kept for a later large
+ * request instead of unmapped, so that a program that allocates and frees
+ * large blocks of like sizes makes no mmap or munmap for them, and faults
+ * none of their pages in again. Its bounds, each named once here:
+ *
+ *   LARGE_CACHE_FIT          a request takes a cached mapping only when it
+ *                            has at most this many times the pages that the
+ *                            request needs, 2: of those, the one with the
+ *                            fewest pages, and the newest of those of a
+ *                            size. So a request of 5000 bytes, 2 pages,
+ *                            never pins a mapping of more than 4, as one of
+ *                            256 MiB did, and the next request of 256 MiB
+ *                            then mapped a second (HEAP-large-bestfit).
+ *   LARGE_CACHE_ENTRY_MAX    the free of a mapping larger than this, 32 MiB,
+ *                            unmaps it at once instead of keeping it, so
+ *                            that a spike's memory goes back at its free.
+ *   LARGE_CACHE_SIZE         the entries, at most 16; and
+ *   LARGE_CACHE_BYTES_MAX    the bytes of their mappings, at most 64 MiB in
+ *                            all. A free that would take the cache past
+ *                            either evicts its oldest entries, however
+ *                            large, until the freed mapping fits, where the
+ *                            cache used to keep any 16 mappings and evict
+ *                            the smallest, so that it could pin gigabytes
+ *                            that went back to the kernel only at exit
+ *                            (HEAP-large-retention).
+ *
+ * The entries are kept in the order their blocks were freed, the oldest
+ * first, at large_cache[0]: a free appends one, and a take or an eviction
+ * moves the newer ones down. A mapping is counted in LC_PAGE_SIZE pages,
+ * as its block's prefix records it, and in bytes, as those pages make, in
+ * large_cache_bytes. All three, the array, its count and its bytes, are
+ * under large_cache_lock, and so the child of a fork has them as they
+ * were at the fork, as the fork hooks hold the lock around the clone. The
+ * lock is held for a scan of at most 16 entries and the moves after it,
+ * never for a system call: the mappings that a free evicts are unmapped
+ * once the lock is released (see No system call under a heap lock), from
+ * a list on the freeing thread's stack, and one that it will not keep is
+ * unmapped with no lock taken.
  */
-#define LARGE_CACHE_SIZE 16
+#define LARGE_CACHE_FIT       2
+#define LARGE_CACHE_ENTRY_MAX ((size_t)32 << 20)
+#define LARGE_CACHE_SIZE      16
+#define LARGE_CACHE_BYTES_MAX ((size_t)64 << 20)
 
 typedef struct {
-    void  *ptr;    /* mmap'd region (includes header) */
-    size_t pages;  /* number of pages in the mapping */
+    void  *ptr;    /* the mapping, which starts with its block's prefix */
+    size_t pages;  /* its pages, the count that prefix records */
 } lc_large_cache_entry;
 
-static lc_large_cache_entry large_cache[LARGE_CACHE_SIZE];
+static lc_large_cache_entry large_cache[LARGE_CACHE_SIZE];   /* oldest first */
 static uint32_t large_cache_count = 0;
+static size_t large_cache_bytes = 0;   /* the bytes of the entries' mappings, in all */
 static lc_heap_lock large_cache_lock = HEAP_LOCK_INIT;
 
 /*
@@ -397,7 +438,14 @@ typedef struct lc_free_node {
  * lc_heap_fork_prepare waits until it is 0 before it keeps the locks, so
  * that the child of a fork has no segment that only a thread it does not
  * have knew of. The fork hooks release heap_global_lock after the others,
- * so that what heap_global_unlock does after it holds no lock.
+ * so that what heap_global_unlock does after it holds no lock. A large
+ * block is mapped with no lock held, a mapping that a free will not put in
+ * the large-block cache is unmapped with none taken (heap_free_large), and
+ * one that a free evicts from the cache is unmapped once large_cache_lock
+ * is released (large_cache_put_evicting). An evicted mapping is the
+ * freeing thread's alone from the release on, as a block it holds is: the
+ * child of a fork made meanwhile has it mapped, as it has the blocks of
+ * the threads it does not have, and the cache's copy is whole without it.
  */
 enum {
     PAGE_FREE = 0,
@@ -972,6 +1020,79 @@ static lc_sysret heap_unmap(void *address, size_t length) {
 static void heap_advise(lc_heap_page *page) {
     heap_check_unlocked();
     (void)lc_kernel_advise_memory(page->data_start, ALLOC_PAGE_SIZE, MADV_DONTNEED);
+}
+
+/* --- The large-block cache (see large_cache for its bounds) --- */
+
+/* Takes entry `at` out of the cache, keeping the others in their order.
+ * Under large_cache_lock. */
+static void large_cache_remove(uint32_t at) {
+    large_cache_bytes -= large_cache[at].pages * LC_PAGE_SIZE;
+    large_cache_count--;
+    for (uint32_t i = at; i < large_cache_count; i++) large_cache[i] = large_cache[i + 1];
+}
+
+/* Takes out of the cache a mapping for a request of `pages` pages: of the
+ * entries of `pages` to LARGE_CACHE_FIT times as many, the one with the
+ * fewest, and the newest of those of a size; an entry with no mapping when
+ * none is in that range. Under large_cache_lock. */
+static lc_large_cache_entry large_cache_take(size_t pages) {
+    uint32_t best = UINT32_MAX;
+    size_t best_pages = LARGE_CACHE_FIT * pages + 1;
+    for (uint32_t i = large_cache_count; i-- > 0;) {
+        size_t have = large_cache[i].pages;
+        if (have >= pages && have < best_pages) {
+            best = i;
+            best_pages = have;
+            if (have == pages) break;
+        }
+    }
+    if (best == UINT32_MAX) return (lc_large_cache_entry){ .ptr = NULL, .pages = 0 };
+    lc_large_cache_entry hit = large_cache[best];
+    large_cache_remove(best);
+    return hit;
+}
+
+/* Evicts the oldest entries of the cache into `out` until it holds at most
+ * `entries` entries of at most `bytes` in all, and returns how many it
+ * evicted, at most LARGE_CACHE_SIZE. The caller unmaps them once it has
+ * released the lock (large_cache_unmap). Under large_cache_lock. */
+static uint32_t large_cache_evict(uint32_t entries, size_t bytes, lc_large_cache_entry *out) {
+    uint32_t evicted = 0;
+    while (large_cache_count - evicted > entries || large_cache_bytes > bytes) {
+        out[evicted] = large_cache[evicted];
+        large_cache_bytes -= large_cache[evicted].pages * LC_PAGE_SIZE;
+        evicted++;
+    }
+    if (evicted == 0) return 0;
+    large_cache_count -= evicted;
+    for (uint32_t i = 0; i < large_cache_count; i++) large_cache[i] = large_cache[i + evicted];
+    return evicted;
+}
+
+/* Unmaps the `count` mappings of `list`, which large_cache_evict took out
+ * of the cache. With no heap lock held. A munmap that fails leaves its
+ * mapping, which nothing points to any more, as lc_heap_free always has
+ * for a large block. */
+static void large_cache_unmap(const lc_large_cache_entry *list, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) (void)heap_unmap(list[i].ptr, list[i].pages * LC_PAGE_SIZE);
+}
+
+/* Puts the mapping `block`, of `pages` pages and at most
+ * LARGE_CACHE_ENTRY_MAX, into a cache that has no room for it, as the
+ * newest entry: evicts the oldest entries until it has, releases
+ * large_cache_lock, which the caller holds, and then unmaps what it
+ * evicted. Out of line, for the list of what it evicts on its stack, which
+ * the free of a mapping that fits does without. */
+[[gnu::noinline]]
+static void large_cache_put_evicting(uint8_t *block, size_t pages) {
+    size_t bytes = pages * LC_PAGE_SIZE;
+    lc_large_cache_entry evicted[LARGE_CACHE_SIZE];
+    uint32_t count = large_cache_evict(LARGE_CACHE_SIZE - 1, LARGE_CACHE_BYTES_MAX - bytes, evicted);
+    large_cache[large_cache_count++] = (lc_large_cache_entry){ .ptr = block, .pages = pages };
+    large_cache_bytes += bytes;
+    heap_lock_release(&large_cache_lock);
+    large_cache_unmap(evicted, count);
 }
 
 /* --- Thread-local heap lookup --- */
@@ -2165,37 +2286,26 @@ static lc_result_ptr heap_allocate_large(size_t size) {
     lc_heap_local *local = tls_read();
     if (local != NULL) heap_count_op(local);
 
-    /* Try the large block cache first */
+    /* The large-block cache first, which holds no mapping of more than
+     * LARGE_CACHE_ENTRY_MAX: a larger request skips its lock. */
     uint8_t *block = NULL;
     size_t block_pages = pages;  /* actual page count of the mapping we use */
-    heap_lock_acquire(&large_cache_lock);
-    uint32_t best = UINT32_MAX;
-    size_t best_pages = (size_t)-1;
-    for (uint32_t i = 0; i < large_cache_count; i++) {
-        if (large_cache[i].pages >= pages && large_cache[i].pages < best_pages) {
-            best = i;
-            best_pages = large_cache[i].pages;
-            if (best_pages == pages) break; /* exact match */
+    if (pages * LC_PAGE_SIZE <= LARGE_CACHE_ENTRY_MAX) {
+        heap_lock_acquire(&large_cache_lock);
+        lc_large_cache_entry hit = large_cache_take(pages);
+        heap_lock_release(&large_cache_lock);
+        if (hit.ptr != NULL) {
+            block = hit.ptr;
+            block_pages = hit.pages;   /* the mapping's TRUE size */
+#if LC_STATS
+            atomic_fetch_add_explicit(&stat_large_cache_hits, 1, memory_order_relaxed);
+#endif
         }
     }
-    if (best != UINT32_MAX) {
-        block = large_cache[best].ptr;
-        block_pages = large_cache[best].pages;  /* the mapping's TRUE size */
-        /* Remove from cache by swapping with last */
-        large_cache[best] = large_cache[--large_cache_count];
-    }
-    heap_lock_release(&large_cache_lock);
 
-    if (block != NULL) {
-#if LC_STATS
-        atomic_fetch_add_explicit(&stat_large_cache_hits, 1, memory_order_relaxed);
-#endif
-    } else {
-        heap_check_unlocked();
-        lc_result_ptr page_alloc = lc_allocate_pages(pages);
-        if (__builtin_expect(lc_ptr_is_err(page_alloc), 0)) return lc_err_ptr(LC_ERR_NOMEM);
-        block = page_alloc.value;
-        block_pages = pages;
+    if (block == NULL) {
+        block = heap_map(pages * LC_PAGE_SIZE);
+        if (__builtin_expect(block == MAP_FAILED, 0)) return lc_err_ptr(LC_ERR_NOMEM);
     }
 
 #if LC_STATS
@@ -2212,6 +2322,44 @@ static lc_result_ptr heap_allocate_large(size_t size) {
     header->bucket = BUCKET_LARGE;
     header->magic = HEAP_MAGIC;
     return lc_ok_ptr((uint8_t *)header + HEADER_SIZE);
+}
+
+/* The large path of lc_heap_free, for the block whose header is `header`:
+ * its mapping goes into the large-block cache, as the newest entry, and
+ * when the cache has no room for it, its oldest entries are evicted until
+ * it holds LARGE_CACHE_SIZE entries and LARGE_CACHE_BYTES_MAX bytes at
+ * most (large_cache_put_evicting), and unmapped once the cache's lock is
+ * released; a mapping larger than LARGE_CACHE_ENTRY_MAX is unmapped
+ * instead, with no lock taken. Out of line, so that its code stays out of
+ * lc_heap_free's small path, but not cold, as a free that the cache keeps
+ * is the half of a hit. */
+[[gnu::noinline]]
+static void heap_free_large(lc_heap_header *header) {
+    /* The mapping base and its TRUE page count live in the large prefix,
+     * ahead of the header — use them verbatim so the whole mapping is
+     * released, including any tail beyond the requested size. */
+    uint8_t *block = (uint8_t *)header - LARGE_PREHEADER_SIZE;
+    size_t pages = *(size_t *)block;
+    size_t bytes = pages * LC_PAGE_SIZE;
+#if LC_HEAP_DEBUG
+    header->magic = HEAP_MAGIC_FREED;
+#endif
+    /* An operation of the thread, as in heap_allocate_large. */
+    lc_heap_local *local = tls_read();
+    if (local != NULL) heap_count_op(local);
+
+    if (bytes > LARGE_CACHE_ENTRY_MAX) {
+        (void)heap_unmap(block, bytes);
+        return;
+    }
+    heap_lock_acquire(&large_cache_lock);
+    if (large_cache_count == LARGE_CACHE_SIZE || large_cache_bytes > LARGE_CACHE_BYTES_MAX - bytes) {
+        large_cache_put_evicting(block, pages);   /* releases the lock */
+        return;
+    }
+    large_cache[large_cache_count++] = (lc_large_cache_entry){ .ptr = block, .pages = pages };
+    large_cache_bytes += bytes;
+    heap_lock_release(&large_cache_lock);
 }
 
 /*
@@ -2342,45 +2490,7 @@ void lc_heap_free(void *ptr) {
     stat_track_free(header->size);
 
     if (header->bucket == BUCKET_LARGE) {
-        /* The mapping base and its TRUE page count live in the large prefix,
-         * ahead of the header — use them verbatim so the whole mapping is
-         * released, including any tail beyond the requested size. */
-        uint8_t *block = (uint8_t *)header - LARGE_PREHEADER_SIZE;
-        size_t pages = *(size_t *)block;
-#if LC_HEAP_DEBUG
-        header->magic = HEAP_MAGIC_FREED;
-#endif
-        /* An operation of the thread, as in heap_allocate_large. */
-        lc_heap_local *local = tls_read();
-        if (local != NULL) heap_count_op(local);
-        /* Try to cache for reuse instead of unmapping */
-        heap_lock_acquire(&large_cache_lock);
-        if (large_cache_count < LARGE_CACHE_SIZE) {
-            large_cache[large_cache_count].ptr = block;
-            large_cache[large_cache_count].pages = pages;
-            large_cache_count++;
-            heap_lock_release(&large_cache_lock);
-        } else {
-            /* Cache full — evict the smallest entry if ours is larger */
-            uint32_t smallest = 0;
-            for (uint32_t i = 1; i < LARGE_CACHE_SIZE; i++) {
-                if (large_cache[i].pages < large_cache[smallest].pages)
-                    smallest = i;
-            }
-            if (pages > large_cache[smallest].pages) {
-                void *evict_ptr = large_cache[smallest].ptr;
-                size_t evict_pages = large_cache[smallest].pages;
-                large_cache[smallest].ptr = block;
-                large_cache[smallest].pages = pages;
-                heap_lock_release(&large_cache_lock);
-                heap_check_unlocked();
-                lc_free_pages(evict_ptr, evict_pages);
-            } else {
-                heap_lock_release(&large_cache_lock);
-                heap_check_unlocked();
-                lc_free_pages(block, pages);
-            }
-        }
+        heap_free_large(header);
         return;
     }
 
