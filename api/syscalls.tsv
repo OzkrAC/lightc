@@ -81,13 +81,17 @@ lc_condvar_broadcast	futex	x86_64 aarch64
 lc_condvar_signal	futex	x86_64 aarch64
 lc_condvar_wait	futex	x86_64 aarch64
 lc_coroutine_create	arch_prctl	x86_64
+lc_coroutine_create	exit_group	x86_64 aarch64
 lc_coroutine_create	gettid	x86_64 aarch64
 lc_coroutine_create	mmap	x86_64 aarch64
 lc_coroutine_create	mprotect	x86_64 aarch64
 lc_coroutine_create	munmap	x86_64 aarch64
+lc_coroutine_create	write	x86_64 aarch64
 lc_coroutine_yield	arch_prctl	x86_64
+lc_coroutine_yield	exit_group	x86_64 aarch64
 lc_coroutine_yield	gettid	x86_64 aarch64
 lc_coroutine_yield	mmap	x86_64 aarch64
+lc_coroutine_yield	write	x86_64 aarch64
 lc_directory_close	close	x86_64 aarch64
 lc_directory_create_all	mkdirat	x86_64 aarch64
 lc_directory_create_all	statx	x86_64 aarch64
@@ -228,8 +232,10 @@ lc_heap_reallocate	mmap	x86_64 aarch64
 lc_heap_reallocate	munmap	x86_64 aarch64
 lc_heap_reallocate	write	x86_64 aarch64
 lc_heap_tls_slots	arch_prctl	x86_64
+lc_heap_tls_slots	exit_group	x86_64 aarch64
 lc_heap_tls_slots	gettid	x86_64 aarch64
 lc_heap_tls_slots	mmap	x86_64 aarch64
+lc_heap_tls_slots	write	x86_64 aarch64
 lc_kernel_advise_memory	madvise	x86_64 aarch64
 lc_kernel_capget	capget	x86_64 aarch64
 lc_kernel_capset	capset	x86_64 aarch64
@@ -566,8 +572,10 @@ lc_scheduler_destroy	mmap	x86_64 aarch64
 lc_scheduler_destroy	munmap	x86_64 aarch64
 lc_scheduler_destroy	write	x86_64 aarch64
 lc_scheduler_run	arch_prctl	x86_64
+lc_scheduler_run	exit_group	x86_64 aarch64
 lc_scheduler_run	gettid	x86_64 aarch64
 lc_scheduler_run	mmap	x86_64 aarch64
+lc_scheduler_run	write	x86_64 aarch64
 lc_signal_action	rt_sigaction	x86_64 aarch64
 lc_signal_block	rt_sigprocmask	x86_64 aarch64
 lc_signal_fd_create	signalfd4	x86_64 aarch64
@@ -655,11 +663,15 @@ lc_timer_fd_create	timerfd_create	x86_64 aarch64
 lc_timer_fd_read	read	x86_64 aarch64
 lc_timer_fd_set	timerfd_settime	x86_64 aarch64
 lc_tls_get	arch_prctl	x86_64
+lc_tls_get	exit_group	x86_64 aarch64
 lc_tls_get	gettid	x86_64 aarch64
 lc_tls_get	mmap	x86_64 aarch64
+lc_tls_get	write	x86_64 aarch64
 lc_tls_set	arch_prctl	x86_64
+lc_tls_set	exit_group	x86_64 aarch64
 lc_tls_set	gettid	x86_64 aarch64
 lc_tls_set	mmap	x86_64 aarch64
+lc_tls_set	write	x86_64 aarch64
 lc_userns_set_maps	close	x86_64 aarch64
 lc_userns_set_maps	openat	x86_64 aarch64
 lc_userns_set_maps	write	x86_64 aarch64
@@ -725,6 +737,7 @@ lio_loop_destroy	shutdown	x86_64 aarch64
 lio_loop_destroy	write	x86_64 aarch64
 lio_loop_run	arch_prctl	x86_64
 lio_loop_run	close	x86_64 aarch64
+lio_loop_run	exit_group	x86_64 aarch64
 lio_loop_run	gettid	x86_64 aarch64
 lio_loop_run	io_uring_enter	x86_64 aarch64
 lio_loop_run	mmap	x86_64 aarch64

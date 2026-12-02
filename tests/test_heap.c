@@ -12,6 +12,13 @@
 #include <stdatomic.h>
 #include "../src/kernel.h"   /* CLONE_VM, CLONE_VFORK */
 
+/* The purge delay of src/heap.c: how many allocations and frees of its
+ * owner pass before a reserve page goes back to its segment. A build that
+ * sets another passes it in CFLAGS, which the tests are built with too. */
+#ifndef LC_HEAP_PURGE_OPS
+#define LC_HEAP_PURGE_OPS 4096
+#endif
+
 /* ===== lc_heap_allocate — basic ===== */
 
 static void test_heap_allocate_basic(void) {
@@ -622,38 +629,34 @@ static void test_heap_exit_reclaims_pages(void) {
 /*
  * A free into an abandoned page that finds the heap's lock taken is applied
  * by the time the thread that held the lock has released it, with no thread
- * exit and no later free. The test holds the lock in a known state: a busy
- * thread takes it over and over, in the 3584-byte class (each round
- * allocates 19 blocks, so that the 19th takes a fresh page, and frees them,
- * so that the page it filled goes back: one reclaimed page a round), and a
- * SIGUSR1, which only that thread does not block, stops it in a handler
- * that waits until main lets it go. Each attempt prepares 8 abandoned pages
- * of the 4096-byte class with one block left in each, stops the busy
- * thread, and frees the 8 blocks from main. As no other thread runs then,
- * either all 8 frees found the lock free and their pages came back at once,
- * and the attempt is made again, or the busy thread stopped holding the
- * lock and none did: then main lets it go and stops it after its round,
- * and the 8 pages must be back, besides the at most one page of its own
- * that the round returned. Only builds with LC_STATS count the pages; under
- * the faultinject build's chaos points the busy thread holds the lock
- * longer.
+ * exit and no later free. A holder thread takes the heap's locks as the
+ * fork's prepare hook does, with that hook, and releases them with the
+ * parent's hook, which releases the global lock as every holder of it
+ * does. Between the two, main frees the last block of each of 8 abandoned
+ * pages of the 4096-byte class: each free finds the lock taken and waits on
+ * the heap's list of orphan frees, as nothing but the holder can apply it.
+ * By the time the holder has released the lock, the 8 pages must be back,
+ * and no more. Main makes no other heap call meanwhile: it has its local
+ * before the locks are taken, and reads the statistics, which take the
+ * large-block cache's lock, before and after. The test used to stop a
+ * thread that allocated and freed in a loop, with a signal, until one
+ * stopped it with the lock held; now that no system call is made under the
+ * lock, a signal lands there too seldom. Only builds with LC_STATS count
+ * the pages.
  */
 #if LC_STATS
-#define WAIT_SIGNAL    10      /* SIGUSR1, on both arches */
 #define PROBE_SIZE     4000
 #define PROBE_PAGES    8
-#define BUSY_SIZE      3500
-#define BUSY_BLOCKS    19
-#define WAIT_ATTEMPTS  5000    /* a few percent of attempts stop it in the lock */
-#define WAIT_TOTAL_MS  30000   /* and a bound on them all, for a slow emulator */
 #define WAIT_LIMIT_MS  10000
 
+/* The fork hooks of heap.c, which no header declares. */
+void lc_heap_fork_prepare(void);
+void lc_heap_fork_parent(void);
+
 static void *probe_blocks[PROBE_PAGES];
-static _Atomic(int32_t) busy_frozen;     /* the busy thread is in the handler */
-static _Atomic(int32_t) busy_thaw;       /* main lets it go */
-static _Atomic(int32_t) busy_stop;       /* main asks it to stop after its round */
-static _Atomic(int32_t) busy_stopped;    /* it has, and waits for busy_exit */
-static _Atomic(int32_t) busy_exit;
+static _Atomic(int32_t) holder_holds;      /* the holder has the locks */
+static _Atomic(int32_t) holder_release;    /* main lets it release them */
+static _Atomic(int32_t) holder_released;   /* it has */
 
 static bool wait_flag(_Atomic(int32_t) *flag, int32_t value) {
     int64_t start = lc_time_start_timer();
@@ -664,27 +667,16 @@ static bool wait_flag(_Atomic(int32_t) *flag, int32_t value) {
     return true;
 }
 
-static void busy_freeze(int signo) {
-    (void)signo;
-    atomic_store_explicit(&busy_frozen, 1, memory_order_release);
-    (void)wait_flag(&busy_thaw, 1);
-    atomic_store_explicit(&busy_frozen, 0, memory_order_release);
-}
-
-static int32_t busy_locker(void *arg) {
+/* Holds the heap's locks until main lets it go. It makes no heap call of
+ * its own, so its exit has no page to give back. */
+static int32_t lock_holder(void *arg) {
     (void)arg;
-    void *blocks[BUSY_BLOCKS];
-    if (lc_is_err(lc_signal_unblock(WAIT_SIGNAL))) return 1;
-    while (atomic_load_explicit(&busy_stop, memory_order_acquire) == 0) {
-        for (int i = 0; i < BUSY_BLOCKS; i++) {
-            lc_result_ptr r = lc_heap_allocate(BUSY_SIZE);
-            blocks[i] = lc_ptr_is_ok(r) ? r.value : NULL;
-        }
-        for (int i = 0; i < BUSY_BLOCKS; i++) lc_heap_free(blocks[i]);
-    }
-    atomic_store_explicit(&busy_stopped, 1, memory_order_release);
-    (void)wait_flag(&busy_exit, 1);
-    return 0;
+    lc_heap_fork_prepare();
+    atomic_store_explicit(&holder_holds, 1, memory_order_release);
+    bool told = wait_flag(&holder_release, 1);
+    lc_heap_fork_parent();
+    atomic_store_explicit(&holder_released, 1, memory_order_release);
+    return told ? 0 : 1;
 }
 
 /* Leaves PROBE_PAGES abandoned pages of the 4096-byte class with one block
@@ -711,66 +703,35 @@ static int32_t probe_holder(void *arg) {
 
 static void test_heap_waiting_free_is_applied_without_an_exit(void) {
 #if LC_STATS
-    TEST_REQUIRE_OK(lc_signal_block(WAIT_SIGNAL));   /* every thread but the busy one */
-    TEST_REQUIRE_OK(lc_signal_handle(WAIT_SIGNAL, busy_freeze));
-    atomic_store(&busy_stop, 0);
-    atomic_store(&busy_stopped, 0);
-    atomic_store(&busy_exit, 0);
-    lc_thread busy;
-    TEST_REQUIRE_OK(lc_thread_create(&busy, busy_locker, NULL));
+    lc_heap_free(lc_heap_allocate(16).value);   /* main's local, before the locks */
+    int32_t ok = 0;
+    lc_thread prober;
+    TEST_REQUIRE_OK(lc_thread_create(&prober, probe_holder, &ok));
+    lc_thread_join(&prober);
+    TEST_REQUIRE(ok);
 
-    int attempts = 0, waited = 0;
-    uint64_t at_once = 0, afterwards = 0;
-    bool consistent = true;
-    int64_t started = lc_time_start_timer();
-    while (attempts < WAIT_ATTEMPTS && !waited &&
-           lc_time_elapsed_milliseconds(started) < WAIT_TOTAL_MS) {
-        attempts++;
-        int32_t ok = 0;
-        lc_thread holder;
-        TEST_REQUIRE_OK(lc_thread_create(&holder, probe_holder, &ok));
-        lc_thread_join(&holder);
-        TEST_REQUIRE(ok);
-
-        atomic_store(&busy_thaw, 0);
-        TEST_REQUIRE(lc_kernel_send_signal(lc_kernel_get_process_id(), WAIT_SIGNAL) == 0);
-        TEST_REQUIRE(wait_flag(&busy_frozen, 1));
-        lc_heap_stats s0, s1, s2;
-        lc_heap_get_stats(&s0);
+    lc_heap_stats before, after;
+    lc_heap_get_stats(&before);
+    atomic_store(&holder_holds, 0);
+    atomic_store(&holder_release, 0);
+    atomic_store(&holder_released, 0);
+    lc_thread holder;
+    TEST_REQUIRE_OK(lc_thread_create(&holder, lock_holder, NULL));
+    bool held = wait_flag(&holder_holds, 1);
+    if (held) {
         for (int p = 0; p < PROBE_PAGES; p++) lc_heap_free(probe_blocks[p]);
-        lc_heap_get_stats(&s1);
-        at_once = s1.heap_pages_reclaimed - s0.heap_pages_reclaimed;
-        if (at_once != 0) {
-            /* The lock was free: the busy thread stopped outside it. */
-            if (at_once != PROBE_PAGES) consistent = false;
-            atomic_store_explicit(&busy_thaw, 1, memory_order_release);
-            TEST_REQUIRE(wait_flag(&busy_frozen, 0));
-            continue;
-        }
-        waited = 1;
-        atomic_store_explicit(&busy_stop, 1, memory_order_release);
-        atomic_store_explicit(&busy_thaw, 1, memory_order_release);
-        TEST_REQUIRE(wait_flag(&busy_stopped, 1));
-        lc_heap_get_stats(&s2);
-        afterwards = s2.heap_pages_reclaimed - s1.heap_pages_reclaimed;
     }
-    atomic_store_explicit(&busy_stop, 1, memory_order_release);
-    atomic_store_explicit(&busy_thaw, 1, memory_order_release);
-    TEST_ASSERT(wait_flag(&busy_stopped, 1));
-    atomic_store_explicit(&busy_exit, 1, memory_order_release);
-    lc_thread_join(&busy);
-    TEST_ASSERT_OK(lc_signal_reset(WAIT_SIGNAL));
-    TEST_ASSERT_OK(lc_signal_unblock(WAIT_SIGNAL));
+    atomic_store_explicit(&holder_release, 1, memory_order_release);
+    bool released = wait_flag(&holder_released, 1);
+    if (released) lc_heap_get_stats(&after);
+    int32_t status = lc_thread_join_result(&holder).value;
+    TEST_REQUIRE(held && released);
+    TEST_ASSERT_EQ(status, 0);
 
     _test_print_text("  ");
-    lc_print_signed(TEST_FD, attempts);
-    _test_print_text(waited ? " attempts until the 8 frees waited; then "
-                            : " attempts, and the 8 frees never waited; ");
-    lc_print_unsigned(TEST_FD, afterwards);
-    _test_print_text(" pages came back by the time the busy thread let the lock go\n");
-    TEST_ASSERT(consistent);
-    TEST_ASSERT(waited);
-    TEST_ASSERT(afterwards >= PROBE_PAGES && afterwards <= PROBE_PAGES + 1);
+    lc_print_unsigned(TEST_FD, after.heap_pages_reclaimed - before.heap_pages_reclaimed);
+    _test_print_text(" pages came back by the time the holder had released the lock\n");
+    TEST_ASSERT_EQ(after.heap_pages_reclaimed - before.heap_pages_reclaimed, (uint64_t)PROBE_PAGES);
 #endif
 }
 
@@ -1076,11 +1037,12 @@ static void test_heap_fork_child_applies_frees_parked_in_its_copy(void) {
 /* Fills two fresh pages of its own, then forks: the child frees every
  * block of the second page, the head of the class's list, then a block of
  * the first, which was full. Its frees, its own ones, move the first page
- * to the head, and give the second, empty, back to its segment, as it is
- * no longer the head. Had the hook left
- * the pages keyed by the parent thread's id, each free would have gone
- * onto the page's remote list, where no thread's allocation of the class
- * drained it, and the page would have stayed. */
+ * to the head, and put the second, empty, in the class's reserve, as it is
+ * no longer the head; once LC_HEAP_PURGE_OPS more allocations and frees of
+ * the child's have not taken it back, it goes back to its segment. Had the
+ * hook left the pages keyed by the parent thread's id, each free would
+ * have gone onto the page's remote list, where no thread's allocation of
+ * the class drained it, and the page would have stayed. */
 static int32_t fork_own_frees(void *arg) {
     int32_t *status = arg;
     static void *blocks[2 * FORK_OWN_BLOCKS];
@@ -1094,12 +1056,15 @@ static int32_t fork_own_frees(void *arg) {
         if (!same_page(blocks[FORK_OWN_BLOCKS + i], last) || same_page(blocks[i], last)) return 0;
     lc_sysret pid = lc_kernel_fork();
     if (pid == 0) {
-        lc_heap_stats before, after;
+        lc_heap_stats before, emptied, after;
         lc_heap_get_stats(&before);
         for (int i = FORK_OWN_BLOCKS; i < 2 * FORK_OWN_BLOCKS; i++) lc_heap_free(blocks[i]);
         lc_heap_free(blocks[0]);
+        lc_heap_get_stats(&emptied);
+        for (int i = 0; i < LC_HEAP_PURGE_OPS / 2 + 1; i++) lc_heap_free(lc_heap_allocate(16).value);
         lc_heap_get_stats(&after);
-        lc_kernel_exit(after.heap_pages_reclaimed == before.heap_pages_reclaimed + 1 ? 0 : 1);
+        lc_kernel_exit(emptied.heap_pages_reclaimed == before.heap_pages_reclaimed &&
+                       after.heap_pages_reclaimed == before.heap_pages_reclaimed + 1 ? 0 : 1);
     }
     *status = fork_exit_status(pid);
     for (int i = 0; i < 2 * FORK_OWN_BLOCKS; i++) lc_heap_free(blocks[i]);
@@ -1265,6 +1230,7 @@ static void test_heap_remote_free_finds_its_block_in_every_class(void) {
 #define HEAD_SIZE   48
 #define HEAD_BLOCKS 1024
 #define ORDER_PAGES 20
+#define RESERVE_PAGES 2   /* the reserve pages a thread keeps per class, at most */
 static void *head_blocks[ORDER_PAGES * HEAD_BLOCKS + 1];
 
 /*
@@ -1324,11 +1290,12 @@ static void test_heap_free_into_a_full_page_moves_it_to_the_head(void) {
 
 /*
  * Freeing every block of a class, in the order they were allocated or the
- * reverse, gives back every page but the head. Each free into a full page
- * moves it to the head, and the page it displaces goes back when it is
- * empty: kept, it would stay in the list, empty, as no free can come into
- * it, and the heap would keep every page the class had used. Only builds
- * with LC_STATS count the pages.
+ * reverse, gives back every page but the head and the two of the class's
+ * reserve. Each free into a full page moves it to the head, and the page it
+ * displaces goes to the reserve when it is empty, or back to its segment
+ * when the reserve is full: kept in the list, it would stay there, empty,
+ * as no free can come into it, and the heap would keep every page the class
+ * had used. Only builds with LC_STATS count the pages.
  */
 static bool order_fill(void) {
     for (uint32_t i = 0; i < ORDER_PAGES * HEAD_BLOCKS; i++) {
@@ -1351,7 +1318,7 @@ static void test_heap_pages_freed_in_either_order_go_back(void) {
     for (uint32_t i = 0; i < ORDER_PAGES * HEAD_BLOCKS; i++) lc_heap_free(head_blocks[i]);
     lc_heap_get_stats(&after);
 #if LC_STATS
-    TEST_ASSERT(after.heap_pages_reclaimed - before.heap_pages_reclaimed >= ORDER_PAGES - 1);
+    TEST_ASSERT(after.heap_pages_reclaimed - before.heap_pages_reclaimed >= ORDER_PAGES - 1 - RESERVE_PAGES);
 #endif
 
     TEST_REQUIRE(order_fill());
@@ -1359,7 +1326,333 @@ static void test_heap_pages_freed_in_either_order_go_back(void) {
     for (uint32_t i = ORDER_PAGES * HEAD_BLOCKS; i-- > 0; ) lc_heap_free(head_blocks[i]);
     lc_heap_get_stats(&after);
 #if LC_STATS
-    TEST_ASSERT(after.heap_pages_reclaimed - before.heap_pages_reclaimed >= ORDER_PAGES - 1);
+    TEST_ASSERT(after.heap_pages_reclaimed - before.heap_pages_reclaimed >= ORDER_PAGES - 1 - RESERVE_PAGES);
+#endif
+}
+
+/* ===== The reserve: emptied pages kept for reuse, and the purge delay =====
+ *
+ * A page of the owner's that empties where it is not the head of its
+ * class's list joins the class's reserve, at most RESERVE_PAGES of them,
+ * instead of going back to its segment: it stays resident, on no list, and
+ * the next allocation of the class that finds every page of its list full
+ * takes it back, the newest first, with no lock and no page fault. A page
+ * that empties when the reserve is full goes back at once. A reserve page
+ * that LC_HEAP_PURGE_OPS allocations and frees of its owner have passed
+ * without taking it back goes back then. These tests tell the pages apart
+ * by their addresses, and count the pages given back where LC_STATS keeps
+ * the count. They use 3500-byte requests, in the 3584-byte class, 18 blocks
+ * a page, so that filling and emptying pages costs a few dozen operations,
+ * far from the purge delay, except where a test spends the delay itself.
+ */
+#define RESERVE_SIZE   3500
+#define RESERVE_BLOCKS 18
+#define RESERVE_MOST   4   /* the pages a test fills at once, at most */
+
+static void *reserve_blocks[RESERVE_MOST * RESERVE_BLOCKS];
+
+static uint64_t pages_reclaimed(void) {
+    lc_heap_stats stats;
+    lc_heap_get_stats(&stats);
+    return stats.heap_pages_reclaimed;
+}
+
+#if LC_STATS
+/* `count` allocations and frees of 16 bytes, a class none of these tests
+ * keeps pages of in its reserve: operations of the thread's that count
+ * towards the purge delay of its reserve pages. */
+static void reserve_spend_ops(int count) {
+    void *block = NULL;
+    for (int i = 0; i < count; i++) {
+        if (i % 2 == 0) {
+            lc_result_ptr r = lc_heap_allocate(16);
+            if (lc_ptr_is_err(r)) return;
+            block = r.value;
+        } else {
+            lc_heap_free(block);
+        }
+    }
+}
+#endif
+
+/* Fills `pages` pages of the class into reserve_blocks: block i is on
+ * page i / RESERVE_BLOCKS, as each page is empty when its turn comes and is
+ * filled in order. */
+static bool reserve_fill(uint32_t pages) {
+    for (uint32_t i = 0; i < pages * RESERVE_BLOCKS; i++) {
+        lc_result_ptr r = lc_heap_allocate(RESERVE_SIZE);
+        if (lc_ptr_is_err(r)) return false;
+        reserve_blocks[i] = r.value;
+        if (i % RESERVE_BLOCKS != 0 && !same_page(r.value, reserve_blocks[i - 1])) return false;
+    }
+    return true;
+}
+
+/* Frees the first `pages` pages' blocks of reserve_blocks, in order. */
+static void reserve_free(uint32_t pages) {
+    for (uint32_t i = 0; i < pages * RESERVE_BLOCKS; i++) lc_heap_free(reserve_blocks[i]);
+}
+
+#if LC_STATS
+/* A full page and one block on a second page, the head; the frees in the
+ * order of the allocations move the full page to the head, where it
+ * empties, and empty the second page where it is not the head: it joins
+ * the reserve. Returns the second page's block, which is free now. */
+static void *reserve_one_page(void) {
+    if (!reserve_fill(1)) return NULL;
+    lc_result_ptr r = lc_heap_allocate(RESERVE_SIZE);
+    if (lc_ptr_is_err(r)) return NULL;
+    reserve_free(1);
+    lc_heap_free(r.value);
+    return r.value;
+}
+#endif
+
+/*
+ * examples/bench_heap.c's batch of 256 blocks of 256 bytes, in the 320-byte
+ * class: 204 blocks fill a page, and the other 52 spill onto a second, the
+ * head. Freed in the order they were allocated, the full page moves to the
+ * head, where it empties, and the second page empties where it is not the
+ * head. It joins the reserve, and every later batch spills onto it again:
+ * no page goes back, and none is faulted in (HEAP-reclaim-thrash's batch
+ * case, which gave the page back and faulted a fresh one in every batch).
+ */
+#define BATCH_SIZE   256
+#define BATCH_BLOCKS 256
+#define BATCH_FILL   204   /* 65536 / 320 */
+
+static void test_heap_batch_spills_onto_its_reserve_page(void) {
+    void **blocks = head_blocks;
+    uint64_t before = pages_reclaimed();
+    void *spill = NULL;
+    for (int round = 0; round < 100; round++) {
+        for (int i = 0; i < BATCH_BLOCKS; i++) {
+            lc_result_ptr r = lc_heap_allocate(BATCH_SIZE);
+            TEST_REQUIRE_PTR_OK(r);
+            blocks[i] = r.value;
+        }
+        TEST_REQUIRE(same_page(blocks[0], blocks[BATCH_FILL - 1]));
+        TEST_REQUIRE(!same_page(blocks[0], blocks[BATCH_FILL]));
+        if (round == 0) spill = blocks[BATCH_FILL];
+        TEST_ASSERT(same_page(blocks[BATCH_FILL], spill));
+        for (int i = 0; i < BATCH_BLOCKS; i++) lc_heap_free(blocks[i]);
+    }
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), before);
+#else
+    (void)before;
+#endif
+}
+
+/*
+ * Four full pages of a class, freed in the order of their blocks: each
+ * free into a full page moves it to the head and displaces the head, which
+ * is empty from the second page on. The first two displaced heads join the
+ * reserve, and the third goes back to its segment, as the reserve is full.
+ * The next allocations that find the list full take the reserve pages
+ * back, the newest first, and then a fresh page.
+ */
+static void test_heap_reserve_keeps_two_displaced_heads(void) {
+    TEST_REQUIRE(reserve_fill(4));
+    void *page[4];
+    for (int p = 0; p < 4; p++) page[p] = reserve_blocks[p * RESERVE_BLOCKS];
+    uint64_t before = pages_reclaimed();
+    reserve_free(4);
+    uint64_t freed = pages_reclaimed();
+#if LC_STATS
+    TEST_ASSERT_EQ(freed - before, (uint64_t)1);   /* the third page */
+#else
+    (void)before;
+    (void)freed;
+#endif
+
+    /* The head, the fourth page, then the reserve's second and first, and
+     * then a free page, which may be the third again. */
+    TEST_REQUIRE(reserve_fill(4));
+    TEST_ASSERT(same_page(reserve_blocks[0], page[3]));
+    TEST_ASSERT(same_page(reserve_blocks[RESERVE_BLOCKS], page[1]));
+    TEST_ASSERT(same_page(reserve_blocks[2 * RESERVE_BLOCKS], page[0]));
+    TEST_ASSERT(!same_page(reserve_blocks[3 * RESERVE_BLOCKS], page[0]));
+    TEST_ASSERT(!same_page(reserve_blocks[3 * RESERVE_BLOCKS], page[1]));
+    TEST_ASSERT(!same_page(reserve_blocks[3 * RESERVE_BLOCKS], page[3]));
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), freed);
+#endif
+    reserve_free(4);
+}
+
+/*
+ * A reserve page goes back to its segment at the LC_HEAP_PURGE_OPS-th
+ * allocation or free of its owner after the free that put it there, and
+ * not one before; one that an allocation took back in the meantime starts
+ * its delay again when it next joins the reserve.
+ */
+static void test_heap_reserve_page_goes_back_after_the_purge_delay(void) {
+#if LC_STATS
+    void *spare = reserve_one_page();
+    TEST_REQUIRE_NOT_NULL(spare);
+    uint64_t before = pages_reclaimed();
+    reserve_spend_ops(LC_HEAP_PURGE_OPS - 1);
+    TEST_ASSERT_EQ(pages_reclaimed(), before);
+    reserve_spend_ops(1);
+    TEST_ASSERT_EQ(pages_reclaimed(), before + 1);
+
+    /* Again, and halfway through the delay a page's worth and one more
+     * block take the reserve page back, and their frees put it there
+     * again: its delay starts over. */
+    spare = reserve_one_page();
+    TEST_REQUIRE_NOT_NULL(spare);
+    before = pages_reclaimed();
+    reserve_spend_ops(LC_HEAP_PURGE_OPS / 2);
+    void *again = reserve_one_page();
+    TEST_REQUIRE_NOT_NULL(again);
+    TEST_ASSERT(same_page(again, spare));
+    TEST_ASSERT_EQ(pages_reclaimed(), before);
+    reserve_spend_ops(LC_HEAP_PURGE_OPS - 1);
+    TEST_ASSERT_EQ(pages_reclaimed(), before);
+    reserve_spend_ops(1);
+    TEST_ASSERT_EQ(pages_reclaimed(), before + 1);
+#endif
+}
+
+/* A thread with a head page and two reserve pages of a class, and a page
+ * that went back as the reserve was full, gives the three it keeps back at
+ * its exit. */
+#if LC_STATS
+typedef struct {
+    uint64_t during;   /* the pages it gave back before its exit */
+    bool     ok;
+} reserve_exit_work;
+
+static int32_t reserve_exit_worker(void *arg) {
+    reserve_exit_work *w = arg;
+    uint64_t before = pages_reclaimed();
+    w->ok = reserve_fill(4);
+    if (!w->ok) return 0;
+    reserve_free(4);
+    w->during = pages_reclaimed() - before;
+    return 0;
+}
+#endif
+
+static void test_heap_exit_gives_back_the_reserve(void) {
+#if LC_STATS
+    reserve_exit_work w = { 0 };
+    uint64_t before = pages_reclaimed();
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, reserve_exit_worker, &w));
+    lc_thread_join(&t);
+    TEST_REQUIRE(w.ok);
+    TEST_ASSERT_EQ(w.during, (uint64_t)1);
+    TEST_ASSERT_EQ(pages_reclaimed() - before, (uint64_t)4);
+#endif
+}
+
+/*
+ * In the child of a fork, the forking thread's reserve page is its own
+ * still, keyed by its new id: the child's hook keeps it, and it goes back
+ * after the purge delay, as the child's. The pages of a thread the child
+ * does not have, its empty head page and its reserve page, go back in the
+ * hook. The other thread waits, holding no lock, from before the fork to
+ * after it, so the fork comes while no thread starts one.
+ */
+#if LC_STATS
+typedef struct {
+    bool             ok;
+    _Atomic(int32_t) ready;
+    _Atomic(int32_t) done;
+} reserve_fork_other;
+
+static int32_t reserve_fork_holder(void *arg) {
+    reserve_fork_other *o = arg;
+    o->ok = reserve_one_page() != NULL;
+    atomic_store_explicit(&o->ready, 1, memory_order_release);
+    (void)fork_wait_flag(&o->done, 1);
+    return 0;
+}
+#endif
+
+static void test_heap_fork_child_keeps_its_reserve(void) {
+#if LC_STATS
+    reserve_fork_other other = { 0 };
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, reserve_fork_holder, &other));
+    bool ready = fork_wait_flag(&other.ready, 1) && other.ok;
+    void *spare = ready ? reserve_one_page() : NULL;
+    uint64_t before = pages_reclaimed();
+    lc_sysret pid = ready && spare != NULL ? lc_kernel_fork() : -1;
+    if (pid == 0) {
+        uint64_t hooked = pages_reclaimed();
+        reserve_spend_ops(LC_HEAP_PURGE_OPS);
+        uint64_t purged = pages_reclaimed();
+        lc_kernel_exit(hooked != before + 2 ? 3 : purged != hooked + 1 ? 4 : 0);
+    }
+    int32_t status = fork_exit_status(pid);
+    atomic_store_explicit(&other.done, 1, memory_order_release);
+    lc_thread_join(&t);
+    TEST_REQUIRE(ready);
+    TEST_REQUIRE_NOT_NULL(spare);
+    if (status != 0) {
+        _test_print_text("  the child ended with wait status ");
+        lc_print_signed(TEST_FD, status);
+        _test_print_text(" (exit 3: the hook did not give back the other thread's two pages alone;"
+                         " exit 4: the purge did not give back the child's reserve page)\n");
+    }
+    TEST_ASSERT_EQ(status, 0);
+#endif
+}
+
+/*
+ * A page that a thread adopted from one that exited keeps the rules of the
+ * adopter's pages: once the adopter has emptied it where it is not the
+ * head, it joins the adopter's reserve, and the adopter's next allocation
+ * that finds its list full takes it back. 1200-byte requests take the
+ * 1280-byte class, 51 blocks a page, which no other test uses.
+ */
+#define ADOPT_SIZE   1200
+#define ADOPT_BLOCKS 51
+
+static void test_heap_adopted_page_joins_the_adopters_reserve(void) {
+    exit_work dead = { .size = ADOPT_SIZE, .count = 1, .free_them = false };
+    TEST_REQUIRE(run_exit_worker(&dead));
+    void *x = dead.blocks[0];
+    static void *b[3 * ADOPT_BLOCKS];
+    /* The abandoned page, x's, is adopted, and fills; then a page y, full,
+     * and a page z, the head, with one block. */
+    for (uint32_t i = 0; i < 2 * ADOPT_BLOCKS; i++) {
+        lc_result_ptr r = lc_heap_allocate(ADOPT_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        b[i] = r.value;
+    }
+    for (uint32_t i = 0; i < ADOPT_BLOCKS - 1; i++) TEST_REQUIRE(same_page(b[i], x));
+    void *y = b[ADOPT_BLOCKS - 1];
+    for (uint32_t i = ADOPT_BLOCKS; i < 2 * ADOPT_BLOCKS - 1; i++) TEST_REQUIRE(same_page(b[i], y));
+    void *z = b[2 * ADOPT_BLOCKS - 1];
+    TEST_REQUIRE(!same_page(z, x) && !same_page(z, y));
+
+    uint64_t before = pages_reclaimed();
+    lc_heap_free(x);       /* x's page, full, to the head */
+    lc_heap_free(y);       /* y's page, full, to the head */
+    for (uint32_t i = 0; i < ADOPT_BLOCKS - 1; i++) lc_heap_free(b[i]);   /* x's page empties */
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), before);
+#else
+    (void)before;
+#endif
+
+    /* y's page has one block free, z's page fifty: then the list is full,
+     * and the next block is on x's page again. */
+    for (uint32_t i = 0; i < ADOPT_BLOCKS; i++) {
+        lc_result_ptr r = lc_heap_allocate(ADOPT_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        b[i] = r.value;
+        TEST_ASSERT(!same_page(r.value, x));
+    }
+    lc_result_ptr r = lc_heap_allocate(ADOPT_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(same_page(r.value, x));
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), before);
 #endif
 }
 
@@ -1442,6 +1735,14 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_pairs_beside_a_full_page_keep_their_page);
     TEST_RUN(test_heap_free_into_a_full_page_moves_it_to_the_head);
     TEST_RUN(test_heap_pages_freed_in_either_order_go_back);
+
+    /* The reserve: emptied pages kept for reuse, and the purge delay */
+    TEST_RUN(test_heap_batch_spills_onto_its_reserve_page);
+    TEST_RUN(test_heap_reserve_keeps_two_displaced_heads);
+    TEST_RUN(test_heap_reserve_page_goes_back_after_the_purge_delay);
+    TEST_RUN(test_heap_exit_gives_back_the_reserve);
+    TEST_RUN(test_heap_fork_child_keeps_its_reserve);
+    TEST_RUN(test_heap_adopted_page_joins_the_adopters_reserve);
 
     return test_main();
 }

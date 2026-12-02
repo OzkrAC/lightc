@@ -65,7 +65,7 @@
 /* --- The gates --- */
 
 #ifndef POLICY_GATE_RECLAIM_THRASH
-#define POLICY_GATE_RECLAIM_THRASH  0   /* HEAP-reclaim-thrash: 3.4 */
+#define POLICY_GATE_RECLAIM_THRASH  1   /* HEAP-reclaim-thrash: 3.4 */
 #endif
 #ifndef POLICY_GATE_FIFO_WALK
 #define POLICY_GATE_FIFO_WALK       0   /* HEAP-fifo-walk: 3.5 */
@@ -505,11 +505,11 @@ typedef struct {
 }
 
 /* e13_mt's thrash mode: threads that each hold a full page of 48 B blocks
- * of their own, then make pairs at once. Each pair's MADV_DONTNEED runs
- * under heap_global_lock, so the threads also wait on each other: the
- * time per pair at N threads against 1 is printed, and 3.4 bounds it at
- * 2x, but the guard is the faults. As many threads as CPUs the process
- * may run on, up to 8. */
+ * of their own, then make pairs at once. Before 3.4, each pair's
+ * MADV_DONTNEED ran under heap_global_lock, so the threads also waited on
+ * each other: the time per pair at N threads against 1 is printed, and 3.4
+ * bounds it at 2x, but the guard is the faults. As many threads as CPUs
+ * the process may run on, up to 8. */
 #define E13_MAX_THREADS 8
 #define E13_PAIRS       5000
 #define E13_WAIT_MS     10000

@@ -179,6 +179,15 @@ regress/HEAP-thread-exit-leak    3
 # not hold its parent, so test_heap's three tests of a vfork skip.
 test_heap                        3
 
+# Under qemu-user the minor faults of /proc/self/stat are the emulator's,
+# all 0, so a gating guard of tests/heap_policy.h that counts them measures
+# nothing and skips: the four of HEAP-reclaim-thrash, gating since 3.4, in
+# test_heap_policy and in the id's regress program. That is every test of
+# the program, so the job's LIGHTC_TEST_ALLOW_SKIP names it; the suite's
+# other guards run.
+test_heap_policy                 4
+regress/HEAP-reclaim-thrash      4
+
 # test_httpd and EX-httpd-robustness start examples/httpd.c's server, which
 # needs io_uring, which qemu-user lacks, so each of their tests that starts
 # one skips, and so does the regress program's test of a short send, which
