@@ -2,9 +2,15 @@ prefix=@PREFIX@
 includedir=${prefix}/include
 libdir=${prefix}/lib
 ldscript_tiny=${libdir}/lightc/lightc-tiny.ld
+# lightc's stand-ins for headers of the compiler's that would reach the C
+# library: mm_malloc.h, which GCC's <immintrin.h> includes. Cflags pass it
+# with -I, which compilers search before every -isystem directory, so it is
+# found before the compiler's own include directory in either order of the
+# flags, also under -nostdinc -isystem $(cc -print-file-name=include).
+compatdir=${includedir}/lightc/compat
 
 Name: lightc
 Description: Freestanding C runtime for Linux
 Version: @VERSION@
-Cflags: -I${includedir} -ffreestanding -fno-stack-protector -fno-math-errno @ARCH_CFLAGS@
+Cflags: -I${compatdir} -I${includedir} -ffreestanding -fno-stack-protector -fno-math-errno @ARCH_CFLAGS@
 Libs: -static -nostdlib -nostartfiles -L${libdir} -T${libdir}/lightc/lightc.ld -llightc

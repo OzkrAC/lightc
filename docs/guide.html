@@ -581,6 +581,26 @@ The system calls are in `syscall.h`: `lc_kernel_sched_getaffinity(pid, len, mask
 {.source}
 Header: `include/lightc/cpu.h`. Source: `src/cpu.c`. `tests/test_cpu.c` compares the set with `/proc/cpuinfo`, runs an instruction of each feature it has, and takes each tier out; `LIGHTC_TEST_CPU_DISABLE` runs the whole suite with features taken out in `main`. It compares the count with the `Cpus_allowed` line of `/proc/self/status`, sets its own mask to two CPUs and counts 2, and stands in for a kernel built for more than 8192 CPUs with a seccomp filter.
 
+## Intrinsics headers {#intrinsics}
+
+A program on lightc can include the compiler's intrinsics headers, `<immintrin.h>`, `<x86intrin.h>` and `<cpuid.h>` on x86_64 and `<arm_neon.h>` on aarch64, also under `-nostdinc`. Of these, only GCC's `<immintrin.h>` reaches a header of the C library: its `<xmmintrin.h>` includes `<mm_malloc.h>`, and GCC's `mm_malloc.h` writes `_mm_malloc` and `_mm_free` on `malloc`, `posix_memalign` and `free`, so it includes `<stdlib.h>`. clang's `<xmmintrin.h>` includes its `mm_malloc.h` only in a hosted build, and `-ffreestanding` makes the build freestanding.
+
+So `ninja install` puts a `mm_malloc.h` of lightc's in `include/lightc/compat/`, and `lightc.pc`'s Cflags pass that directory with `-I`. A compiler searches every `-I` directory before any `-isystem` one, and before its own, so lightc's is found first whichever order the flags come in, as here:
+
+```sh
+cc -nostdinc -isystem $(cc -print-file-name=include) $(pkg-config --cflags lightc) \
+    kernels.c $(pkg-config --libs lightc) -o kernels
+```
+
+It includes nothing, and it marks itself a system header, as the compiler's is, so the program's warnings do not reach it. A directory passed with `-isystem` would not do: those are searched in the order given, so after `-isystem $(cc -print-file-name=include)` GCC would find its own `mm_malloc.h` first. No compiler searches `include/lightc/compat/` unless told to, so only a program built with lightc's flags gets lightc's `mm_malloc.h`. A program built against a lightc tree in place, not an install, passes the tree's `include/compat/` with `-I` itself.
+
+lightc's heap has no aligned allocation yet, so `_mm_malloc` and `_mm_free` are declared unavailable: a program that names either fails to compile, with a message that points to `lc_arena_allocate_aligned` of `memory.h`, which gives memory at any power-of-two alignment. They are to be defined on the heap once it allocates at an alignment.
+
+`<cpuid.h>` includes nothing, and `<arm_neon.h>` includes `<stdint.h>`, which is the compiler's own under `-ffreestanding`, as the Cflags give; without it, GCC's `<stdint.h>` includes the C library's. Neither needs anything of lightc's.
+
+{.source}
+Header: `include/compat/mm_malloc.h`, installed as `include/lightc/compat/mm_malloc.h`. `ci/consumer.sh` builds a program that includes these headers against an install, under `-nostdinc` with the flags in either order and with `-Wpedantic -Werror`, and runs it; with the Cflags alone it must reach no header but the compiler's and lightc's. CI runs it with GCC 13, GCC 14 and clang 18, on x86_64 and on arm64.
+
 ## Clocks in milliseconds and a process's start time {#proc}
 
 `time.h` reads two clocks in whole milliseconds, for a program that keeps its timeouts so. Both count from boot, and setting the wall clock moves neither.

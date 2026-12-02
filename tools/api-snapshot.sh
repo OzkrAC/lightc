@@ -30,9 +30,11 @@
 #                       that covers it
 #
 # The public headers are every *.h under include/ but the syscall_nr.h
-# files, as in ci/headers.sh. The library's objects are those that the
-# liblightc.a edge of configure lists, built from the sources that their cc
-# and as edges name.
+# files, as in ci/headers.sh, and those of include/compat/, which stand in
+# for headers of the compiler's, as mm_malloc.h does, and declare nothing
+# of lightc's API; ci/headers.sh compiles them. The library's objects are
+# those that the liblightc.a edge of configure lists, built from the
+# sources that their cc and as edges name.
 #
 # symbols.txt: the objects are compiled for each arch, with configure's
 # flags at -O0, and nm lists the symbols they define that are not local, so
@@ -2104,6 +2106,8 @@ END {
 # --- Generate ---
 
 headers=$(find include -name '*.h' ! -path 'include/lightc/arch/*/syscall_nr.h' | LC_ALL=C sort)
+# Not include/compat/'s, which are not lightc's API (see the top).
+headers=$(printf '%s\n' $headers | grep -v '^include/compat/' || true)
 if [ -z "$headers" ]; then
     echo "api-snapshot: no headers under include/" >&2
     exit 1

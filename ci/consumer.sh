@@ -45,10 +45,25 @@
 #     aarch64 a program that uses lc_atexit, lc_lifecycle_shutdown_fd and
 #     lc_exit_by_signal but no thread links no thread.o; it must run its
 #     exit handler and end by the SIGTERM it reads from its fd.
+#   - the intrinsics headers, <immintrin.h>, <x86intrin.h> and <cpuid.h> on
+#     x86_64 and <arm_neon.h> on aarch64, with each compiler of
+#     INTRINSICS_CC: ninja install must put lightc's mm_malloc.h in the
+#     Cflags' compat directory, and no mm_malloc.h in include/; a program
+#     that uses them must compile with -Wall -Wextra -Wpedantic -Werror,
+#     -nostdinc, the compiler's own include directory by -isystem and the
+#     Cflags, in either order, then link with Libs and run, adding floats
+#     with _mm_add_ps or vaddq_f32 (and, on x86_64, with an AVX2 and FMA
+#     kernel where lc_cpu_features has them); with the Cflags alone, every
+#     header it reaches must be the compiler's or the install's; and a call
+#     of _mm_malloc or _mm_free must fail to compile, in either order, with
+#     the messages of lightc's mm_malloc.h.
 #
 # Usage, from a configured tree (the built programs are run, so CC must
 # target this machine; it defaults to gcc):
 #   ./configure release && sh ci/consumer.sh
+# INTRINSICS_CC lists the compilers of the intrinsics check, a command of
+# one word each, which must target this machine too. It defaults to CC and,
+# when one is installed and CC is not it, clang.
 
 set -eu
 
@@ -551,5 +566,164 @@ out=$("$work/stopper") || status=$?
 [ "$status" -eq 143 ] || fail "the program that reads its shutdown fd ended with status $status, not 143 (SIGTERM)"
 [ "$out" = handled ] || fail "the program that reads its shutdown fd printed '$out', not its exit handler's 'handled'"
 echo "ok: it runs its exit handler and ends by the SIGTERM it read"
+
+# --- The intrinsics headers under -nostdinc, with lightc's <mm_malloc.h> ---
+
+# GCC's <xmmintrin.h>, which <immintrin.h> includes, includes <mm_malloc.h>,
+# and GCC's includes the C library's <stdlib.h>. lightc installs its own
+# mm_malloc.h, which includes nothing, in the compat directory, and the
+# Cflags pass that with -I, which compilers search before any -isystem
+# directory, so it is found first whether the program puts the Cflags before
+# or after -isystem $(cc -print-file-name=include); include/compat/mm_malloc.h
+# says more. <cpuid.h> and <arm_neon.h> reach no C library header under
+# -ffreestanding, which the Cflags give: without it GCC's <stdint.h>, which
+# <arm_neon.h> includes, includes the C library's.
+compatdir=$(pkg-config --define-variable=prefix="$prefix" --variable=compatdir lightc)
+[ -f "$compatdir/mm_malloc.h" ] || fail "ninja install put no mm_malloc.h in the compat directory, '$compatdir'"
+case " $cflags " in
+    *" -I$compatdir "*) ;;
+    *) fail "the Cflags do not pass the compat directory $compatdir with -I" ;;
+esac
+# Not where a compiler would find it without lightc's flags.
+[ ! -e "$prefix/include/mm_malloc.h" ] || fail "ninja install put a mm_malloc.h in $prefix/include"
+
+if [ -z "${INTRINSICS_CC:-}" ]; then
+    INTRINSICS_CC=$CC
+    if [ "$CC" != clang ] && command -v clang >/dev/null 2>&1; then
+        INTRINSICS_CC="$CC clang"
+    fi
+fi
+
+cat > "$work/intrinsics.c" << 'EOF'
+#include <lightc/cpu.h>
+
+#if defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#include <x86intrin.h>
+
+/* An AVX2 and FMA kernel, compiled for those features alone and run only
+ * where lc_cpu_features has them, as a program on lightc picks its kernels. */
+__attribute__((target("avx2,fma")))
+static void fma8(const float *a, const float *b, const float *c, float *out) {
+    _mm256_storeu_ps(out, _mm256_fmadd_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b),
+                                          _mm256_loadu_ps(c)));
+}
+#else
+#include <arm_neon.h>
+#endif
+
+int main(int argc, char **argv, char **envp) {
+    (void)argv; (void)envp;
+    /* From argc, which is 1, so that the compiler folds none of it. */
+    float in[8], out[8];
+    for (int i = 0; i < 8; i++) in[i] = (float)(argc * (i + 1));
+#if defined(__x86_64__)
+    unsigned int eax, ebx, ecx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(edx & bit_SSE2)) return 2;
+    _mm_storeu_ps(out, _mm_add_ps(_mm_loadu_ps(in), _mm_set1_ps(0.5f)));
+#else
+    vst1q_f32(out, vaddq_f32(vld1q_f32(in), vdupq_n_f32(0.5f)));
+#endif
+    for (int i = 0; i < 4; i++)
+        if (out[i] != (float)(i + 1) + 0.5f) return 3;
+#if defined(__x86_64__)
+    lc_cpu_feature_set cpu = lc_cpu_features();
+    if ((cpu & LC_CPU_X86_AVX2) && (cpu & LC_CPU_X86_FMA)) {
+        float twos[8], ones[8];
+        for (int i = 0; i < 8; i++) {
+            twos[i] = 2.0f;
+            ones[i] = 1.0f;
+        }
+        fma8(in, twos, ones, out);
+        for (int i = 0; i < 8; i++)
+            if (out[i] != (float)(2 * (i + 1) + 1)) return 4;
+    }
+#endif
+    return 0;
+}
+EOF
+
+cat > "$work/mm_malloc.c" << 'EOF'
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+#include <mm_malloc.h>
+
+void *get(void);
+void *get(void) { return _mm_malloc(64, 32); }
+void put(void *block);
+void put(void *block) { _mm_free(block); }
+EOF
+
+for icc in $INTRINSICS_CC; do
+    command -v "$icc" >/dev/null 2>&1 || fail "$icc, of INTRINSICS_CC, is not installed"
+    if $icc -std=c23 -x c -E /dev/null >/dev/null 2>&1; then
+        istd=-std=c23
+    else
+        istd=-std=c2x
+    fi
+    inc=$($icc -print-file-name=include)
+    [ -d "$inc" ] || fail "$icc -print-file-name=include gives '$inc', not a directory"
+    name=$(printf '%s' "$icc" | tr -c 'A-Za-z0-9_.-' _)
+    for order in compiler-first lightc-first; do
+        # $cflags and $libs are lists of words, as above.
+        case $order in
+            compiler-first) set -- -nostdinc -isystem "$inc" $cflags ;;
+            lightc-first)   set -- $cflags -nostdinc -isystem "$inc" ;;
+        esac
+        how="$icc, -isystem of its include directory ${order%-first} first"
+        exe="$work/intrinsics-$name-$order"
+        $icc $istd -Wall -Wextra -Wpedantic -Werror "$@" "$work/intrinsics.c" $libs -o "$exe" 2> "$work/intrinsics.log" || {
+            cat "$work/intrinsics.log" >&2
+            fail "the intrinsics program did not build under -nostdinc ($how)"
+        }
+        status=0
+        "$exe" || status=$?
+        [ "$status" -eq 0 ] || fail "the intrinsics program exited with status $status ($how)"
+        if $icc $istd "$@" -c "$work/mm_malloc.c" -o "$work/mm_malloc.o" 2> "$work/mm_malloc.log"; then
+            fail "a call of _mm_malloc compiled ($how)"
+        fi
+        for message in "lightc has no _mm_malloc yet" "lightc has no _mm_free yet"; do
+            grep -q "$message" "$work/mm_malloc.log" || {
+                cat "$work/mm_malloc.log" >&2
+                fail "a call of _mm_malloc or _mm_free failed to compile without the message '$message' ($how)"
+            }
+        done
+    done
+    echo "ok: $icc compiles the intrinsics headers under -nostdinc with lightc's mm_malloc.h in either order, the program runs, and _mm_malloc and _mm_free are refused"
+
+    # With the Cflags alone, as a program that gives no -nostdinc builds:
+    # every header that the program reaches must be under the compiler's
+    # include directory or the install. -H prints each header opened, a
+    # line of dots and its path; clang's -M would also list the C
+    # library's <stdint.h>, which its own tests with __has_include_next
+    # under -ffreestanding but does not include.
+    $icc $istd $cflags -H -E "$work/intrinsics.c" -o /dev/null 2> "$work/intrinsics.h.log" ||
+        fail "$icc -H did not list the headers of the intrinsics program"
+    inc_real=$(readlink -f "$inc")
+    prefix_real=$(readlink -f "$prefix")
+    headers=0
+    # The compiler's headers that are not intrinsics headers, by name, so
+    # that the log shows what else each compiler's headers include.
+    others=
+    for dep in $(sed -n 's/^\.\.* //p' "$work/intrinsics.h.log"); do
+        real=$(readlink -f "$dep")
+        case $real in
+            "$inc_real"/*)
+                headers=$((headers + 1))
+                case ${real##*/} in
+                    *intrin.h|arm_*.h|cpuid.h|mm3dnow.h) ;;
+                    *) others="$others ${real##*/}" ;;
+                esac
+                ;;
+            "$prefix_real"/*) headers=$((headers + 1)) ;;
+            *) fail "with the Cflags alone, $icc's intrinsics program reaches $dep, which is neither the compiler's nor lightc's" ;;
+        esac
+    done
+    [ "$headers" -gt 0 ] || fail "$icc -H listed no header of the intrinsics program"
+    others=$(printf '%s\n' $others | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')
+    echo "ok: with the Cflags alone, the $headers headers $icc's intrinsics program reaches are the compiler's and lightc's (of the compiler's, besides intrinsics headers: ${others:-none})"
+done
 
 echo "PASS: pkg-config consumer"

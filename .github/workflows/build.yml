@@ -804,6 +804,53 @@ jobs:
       - name: Install and build consumers with pkg-config
         run: sh ci/consumer.sh
 
+  # The compilers' intrinsics headers on an installed lightc, with GCC 13
+  # (the runner's gcc, which builds lightc), GCC 14 and clang (18), natively
+  # on x86_64 and on arm64: <immintrin.h>, <x86intrin.h> and <cpuid.h>, and
+  # <arm_neon.h>. GCC's <immintrin.h> includes <mm_malloc.h>, which
+  # includes the C library's <stdlib.h>, so lightc installs a mm_malloc.h of
+  # its own in a directory that lightc.pc's Cflags pass with -I, which every
+  # compiler searches before its own include directory (see
+  # include/compat/mm_malloc.h). ci/consumer.sh checks it with each compiler
+  # of INTRINSICS_CC, after its other checks, which run with GCC 13: a
+  # program that uses the headers must compile under
+  # -nostdinc -isystem $(cc -print-file-name=include) and the Cflags, in
+  # either order, with -Wpedantic -Werror, then link and run, adding floats
+  # with _mm_add_ps or vaddq_f32, and on x86_64 with an AVX2 and FMA kernel
+  # where the CPU has them; with the Cflags alone it must reach no header
+  # but the compiler's and the install's; and a call of _mm_malloc or
+  # _mm_free must fail to compile with the message of lightc's mm_malloc.h.
+  intrinsics:
+    name: intrinsics headers ${{ matrix.arch }} (gcc 13, gcc 14, clang)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      CC: gcc-13
+      INTRINSICS_CC: gcc-13 gcc-14 clang
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-13 gcc-14 clang pkg-config
+      - name: Build (release)
+        run: |
+          for cc in $INTRINSICS_CC; do
+            "$cc" --version | head -n 1
+            echo "  its include directory: $("$cc" -print-file-name=include)"
+          done
+          ./configure release
+          grep -qx 'arch = ${{ matrix.arch }}' build.ninja
+          ninja build/liblightc.a
+      - name: Check the intrinsics headers against the install
+        run: sh ci/consumer.sh
+
   # Each public header compiled alone, as C23 with -Wpedantic -Werror and
   # as C17: see ci/headers.sh, which finds the headers in the tree, so a new
   # one is checked too. gcc is GCC 13, which takes -std=c2x, gcc-14 takes

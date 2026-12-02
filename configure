@@ -969,12 +969,20 @@ build api-additive: api_snapshot
 
 prefix = /usr/local
 
+# include/compat/ is installed as include/lightc/compat/, which lightc.pc's
+# Cflags pass with -I: it holds lightc's stand-ins for headers of the
+# compiler's that would reach the C library, mm_malloc.h for GCC's
+# <immintrin.h> (see its comment). Under lightc/, only a program built with
+# lightc.pc's flags finds it, as no compiler searches there on its own; and
+# the tree's own builds, which pass -Iinclude, find none of it as
+# <mm_malloc.h>.
 rule install_cmd
   command = mkdir -p \$\${DESTDIR}\$prefix/lib \$\${DESTDIR}\$prefix/include && \$
     cp \$builddir/liblightc.a \$\${DESTDIR}\$prefix/lib/ && \$
     mkdir -p \$\${DESTDIR}\$prefix/lib/lightc && \$
     cp lightc.ld lightc-tiny.ld \$\${DESTDIR}\$prefix/lib/lightc/ && \$
     cp -r include/lightc include/lightdata include/lightio \$\${DESTDIR}\$prefix/include/ && \$
+    cp -r include/compat \$\${DESTDIR}\$prefix/include/lightc/ && \$
     ${CONFIG_H_PRINTF} > \$\${DESTDIR}\$prefix/include/lightc/config.h && \$
     mkdir -p \$\${DESTDIR}\$prefix/lib/pkgconfig && \$
     sed -e "s|@PREFIX@|\$prefix|g" -e "s|@VERSION@|${VERSION}|" -e "s| *@ARCH_CFLAGS@|${ARCH_FLAGS:+ ${ARCH_FLAGS}}|" lightc.pc.in > \$\${DESTDIR}\$prefix/lib/pkgconfig/lightc.pc

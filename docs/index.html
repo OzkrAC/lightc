@@ -153,4 +153,6 @@ gcc $(pkg-config --cflags lightc) hello.c \
     $(pkg-config --libs lightc | sed "s|-T[^ ]*lightc\.ld|-T$(pkg-config --variable=ldscript_tiny lightc)|") -o hello
 ```
 
+The `--cflags` flags also pass `include/lightc/compat/` with `-I`. `ninja install` puts lightc's `mm_malloc.h` there, which GCC's `<immintrin.h>` then finds in place of the compiler's, as that one includes the C library's `<stdlib.h>`: see [Intrinsics headers](guide.html#intrinsics).
+
 See [Core & conventions](guide.html) for the startup sequence, the error model and the syscall layer.
