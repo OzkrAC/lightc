@@ -47,6 +47,8 @@
 #define SYS_timerfd_create    85   /* 2 args */
 #define SYS_timerfd_settime   86   /* 4 args */
 #define SYS_utimensat         88   /* 4 args */
+#define SYS_capget            90   /* 2 args */
+#define SYS_capset            91   /* 2 args */
 #define SYS_exit              93   /* 1 arg */
 #define SYS_exit_group        94   /* 1 arg */
 #define SYS_waitid            95   /* 5 args */
@@ -74,6 +76,9 @@
 #define SYS_prctl             167  /* 5 args */
 #define SYS_getpid            172  /* 0 args */
 #define SYS_getuid            174  /* 0 args */
+#define SYS_geteuid           175  /* 0 args */
+#define SYS_getgid            176  /* 0 args */
+#define SYS_getegid           177  /* 0 args */
 #define SYS_gettid            178  /* 0 args */
 #define SYS_socket            198  /* 3 args */
 #define SYS_bind              200  /* 3 args */

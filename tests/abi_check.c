@@ -55,6 +55,7 @@
 #include <asm/statfs.h>      /* struct statfs */
 #include <asm/unistd.h>      /* __NR_* */
 #include <linux/auxvec.h>    /* AT_NULL, AT_PAGESZ */
+#include <linux/capability.h>  /* CAP_*, _LINUX_CAPABILITY_*, struct __user_cap_* */
 #include <linux/close_range.h>  /* CLOSE_RANGE_* */
 #include <linux/elf.h>       /* Elf64_*, ELFMAG*, PT_*, DT_*, ... */
 #include <linux/eventfd.h>   /* EFD_* */
@@ -71,9 +72,11 @@
 #include <linux/openat2.h>   /* RESOLVE_*, struct open_how */
 #include <linux/pidfd.h>     /* PIDFD_NONBLOCK */
 #include <linux/poll.h>      /* POLL*, struct pollfd */
+#include <linux/prctl.h>     /* PR_* */
 #include <linux/random.h>    /* GRND_* */
 #include <linux/resource.h>  /* struct rusage */
 #include <linux/sched.h>     /* CLONE_* */
+#include <linux/seccomp.h>   /* SECCOMP_MODE_* */
 #include <linux/signal.h>    /* SS_ONSTACK, SS_DISABLE */
 #include <linux/signalfd.h>  /* SFD_*, struct signalfd_siginfo */
 #include <linux/stat.h>      /* S_IF*, STATX_*, struct statx */
@@ -165,6 +168,29 @@ struct sockaddr {
     /* <lightc/syscall.h>: ppoll's events (<linux/poll.h>) */               \
     X(POLLIN) X(POLLPRI) X(POLLOUT) X(POLLERR) X(POLLHUP) X(POLLNVAL)       \
     X(POLLRDHUP)                                                            \
+    /* <lightc/syscall.h>: the capabilities (<linux/capability.h>), the     \
+     * privilege options of prctl (<linux/prctl.h>) and the seccomp modes   \
+     * PR_SET_SECCOMP takes (<linux/seccomp.h>). UAPI headers of a Linux   \
+     * that adds a capability fail CAP_LAST_CAP's check: name the new one,  \
+     * and make CAP_LAST_CAP that */                                        \
+    X(CAP_CHOWN) X(CAP_DAC_OVERRIDE) X(CAP_DAC_READ_SEARCH) X(CAP_FOWNER)   \
+    X(CAP_FSETID) X(CAP_KILL) X(CAP_SETGID) X(CAP_SETUID) X(CAP_SETPCAP)    \
+    X(CAP_LINUX_IMMUTABLE) X(CAP_NET_BIND_SERVICE) X(CAP_NET_BROADCAST)     \
+    X(CAP_NET_ADMIN) X(CAP_NET_RAW) X(CAP_IPC_LOCK) X(CAP_IPC_OWNER)        \
+    X(CAP_SYS_MODULE) X(CAP_SYS_RAWIO) X(CAP_SYS_CHROOT) X(CAP_SYS_PTRACE)  \
+    X(CAP_SYS_PACCT) X(CAP_SYS_ADMIN) X(CAP_SYS_BOOT) X(CAP_SYS_NICE)       \
+    X(CAP_SYS_RESOURCE) X(CAP_SYS_TIME) X(CAP_SYS_TTY_CONFIG) X(CAP_MKNOD)  \
+    X(CAP_LEASE) X(CAP_AUDIT_WRITE) X(CAP_AUDIT_CONTROL) X(CAP_SETFCAP)     \
+    X(CAP_MAC_OVERRIDE) X(CAP_MAC_ADMIN) X(CAP_SYSLOG) X(CAP_WAKE_ALARM)    \
+    X(CAP_BLOCK_SUSPEND) X(CAP_AUDIT_READ) X(CAP_PERFMON) X(CAP_BPF)        \
+    X(CAP_CHECKPOINT_RESTORE) X(CAP_LAST_CAP)                               \
+    X(PR_GET_DUMPABLE) X(PR_SET_DUMPABLE) X(PR_GET_KEEPCAPS)                \
+    X(PR_SET_KEEPCAPS) X(PR_SET_NAME) X(PR_GET_NAME) X(PR_GET_SECCOMP)      \
+    X(PR_SET_SECCOMP) X(PR_CAPBSET_READ) X(PR_CAPBSET_DROP)                 \
+    X(PR_SET_NO_NEW_PRIVS) X(PR_GET_NO_NEW_PRIVS) X(PR_CAP_AMBIENT)         \
+    X(PR_CAP_AMBIENT_IS_SET) X(PR_CAP_AMBIENT_RAISE) X(PR_CAP_AMBIENT_LOWER) \
+    X(PR_CAP_AMBIENT_CLEAR_ALL) X(SECCOMP_MODE_DISABLED)                    \
+    X(SECCOMP_MODE_STRICT) X(SECCOMP_MODE_FILTER)                           \
     /* <lightc/netlink.h>: route netlink's protocol, message types, flags   \
      * and attributes (<linux/netlink.h>, <linux/rtnetlink.h>,              \
      * <linux/if_link.h>, <linux/if_addr.h>, <linux/veth.h>), and an        \
@@ -288,6 +314,19 @@ struct sockaddr {
     X(LC_SIGALRM, SIGALRM) X(LC_SIGTERM, SIGTERM)                           \
     X(LC_SIGHUP, SIGHUP) X(LC_SIGILL, SIGILL) X(LC_SIGTRAP, SIGTRAP)        \
     X(LC_SIGFPE, SIGFPE) X(LC_SIGUSR1, SIGUSR1) X(LC_SIGSYS, SIGSYS)        \
+    /* <lightc/signal.h>: the other standard signals, from x86_64's         \
+     * <asm/signal.h> and arm64's <asm-generic/signal.h>, so each is        \
+     * checked on both arches */                                            \
+    X(LC_SIGKILL, SIGKILL) X(LC_SIGUSR2, SIGUSR2) X(LC_SIGSTKFLT, SIGSTKFLT) \
+    X(LC_SIGCHLD, SIGCHLD) X(LC_SIGCONT, SIGCONT) X(LC_SIGSTOP, SIGSTOP)    \
+    X(LC_SIGTSTP, SIGTSTP) X(LC_SIGTTIN, SIGTTIN) X(LC_SIGTTOU, SIGTTOU)    \
+    X(LC_SIGURG, SIGURG) X(LC_SIGXCPU, SIGXCPU) X(LC_SIGXFSZ, SIGXFSZ)      \
+    X(LC_SIGVTALRM, SIGVTALRM) X(LC_SIGPROF, SIGPROF)                       \
+    X(LC_SIGWINCH, SIGWINCH) X(LC_SIGIO, SIGIO) X(LC_SIGPWR, SIGPWR)        \
+    /* <lightc/syscall.h>: capget's and capset's version 3, the kernel's    \
+     * _LINUX_CAPABILITY_VERSION_3, and its count of lc_cap_data */         \
+    X(LC_CAPABILITY_VERSION_3, _LINUX_CAPABILITY_VERSION_3)                 \
+    X(LC_CAPABILITY_U32S_3, _LINUX_CAPABILITY_U32S_3)                       \
     X(LC_SIGNAL_RESTART, SA_RESTART)                                        \
     /* LC_SIGNAL_MAX is the kernel's _NSIG, which x86_64's UAPI headers do  \
      * not define: each bit of sigset_t is one signal. */                   \
@@ -364,6 +403,11 @@ struct sockaddr {
  * changes the result.
  */
 #define UAPI_FUNCTIONS(X)                                                   \
+    /* <lightc/syscall.h>: a capability's element and bit in an array of    \
+     * lc_cap_data. 55 is in the second element, at bit 23: a shift one    \
+     * bit off gives 3 or 0, a mask one bit narrower bit 7, and one wider   \
+     * a shift past 31, which does not compile */                           \
+    X(CAP_TO_INDEX, 55) X(CAP_TO_MASK, 55)                                  \
     /* src/kernel.h */                                                      \
     X(ELF64_ST_BIND, 0x9d) X(ELF64_ST_TYPE, 0x9d)                           \
     X(ELF64_R_SYM, 0x9234567987654321) X(ELF64_R_TYPE, 0x9234567987654321)
@@ -853,6 +897,71 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef POLLHUP
 #undef POLLNVAL
 #undef POLLRDHUP
+/* <lightc/syscall.h>'s capabilities, prctl options and seccomp modes */
+#undef CAP_CHOWN
+#undef CAP_DAC_OVERRIDE
+#undef CAP_DAC_READ_SEARCH
+#undef CAP_FOWNER
+#undef CAP_FSETID
+#undef CAP_KILL
+#undef CAP_SETGID
+#undef CAP_SETUID
+#undef CAP_SETPCAP
+#undef CAP_LINUX_IMMUTABLE
+#undef CAP_NET_BIND_SERVICE
+#undef CAP_NET_BROADCAST
+#undef CAP_NET_ADMIN
+#undef CAP_NET_RAW
+#undef CAP_IPC_LOCK
+#undef CAP_IPC_OWNER
+#undef CAP_SYS_MODULE
+#undef CAP_SYS_RAWIO
+#undef CAP_SYS_CHROOT
+#undef CAP_SYS_PTRACE
+#undef CAP_SYS_PACCT
+#undef CAP_SYS_ADMIN
+#undef CAP_SYS_BOOT
+#undef CAP_SYS_NICE
+#undef CAP_SYS_RESOURCE
+#undef CAP_SYS_TIME
+#undef CAP_SYS_TTY_CONFIG
+#undef CAP_MKNOD
+#undef CAP_LEASE
+#undef CAP_AUDIT_WRITE
+#undef CAP_AUDIT_CONTROL
+#undef CAP_SETFCAP
+#undef CAP_MAC_OVERRIDE
+#undef CAP_MAC_ADMIN
+#undef CAP_SYSLOG
+#undef CAP_WAKE_ALARM
+#undef CAP_BLOCK_SUSPEND
+#undef CAP_AUDIT_READ
+#undef CAP_PERFMON
+#undef CAP_BPF
+#undef CAP_CHECKPOINT_RESTORE
+#undef CAP_LAST_CAP
+#undef CAP_TO_INDEX
+#undef CAP_TO_MASK
+#undef PR_GET_DUMPABLE
+#undef PR_SET_DUMPABLE
+#undef PR_GET_KEEPCAPS
+#undef PR_SET_KEEPCAPS
+#undef PR_SET_NAME
+#undef PR_GET_NAME
+#undef PR_GET_SECCOMP
+#undef PR_SET_SECCOMP
+#undef PR_CAPBSET_READ
+#undef PR_CAPBSET_DROP
+#undef PR_SET_NO_NEW_PRIVS
+#undef PR_GET_NO_NEW_PRIVS
+#undef PR_CAP_AMBIENT
+#undef PR_CAP_AMBIENT_IS_SET
+#undef PR_CAP_AMBIENT_RAISE
+#undef PR_CAP_AMBIENT_LOWER
+#undef PR_CAP_AMBIENT_CLEAR_ALL
+#undef SECCOMP_MODE_DISABLED
+#undef SECCOMP_MODE_STRICT
+#undef SECCOMP_MODE_FILTER
 /* <lightc/netlink.h>'s. IFLA_*, IFA_*, RTA_*, RTN_*, RT_SCOPE_*, RT_TABLE_*,
  * VETH_INFO_* and IFLA_INFO_* are enum constants of the UAPI, some with a
  * macro of the same name too: an #undef of one without does nothing, and
@@ -1150,9 +1259,10 @@ AARCH64_HWCAPS(CHECK_HWCAP)
     X(chroot) X(linkat) X(utimensat) X(umask) X(flock) X(statfs) X(fstatfs) \
     X(memfd_create) X(execveat) X(unshare) X(setns) X(sethostname) X(prctl) \
     X(seccomp) X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid)      \
-    X(setresgid) X(io_uring_setup) X(io_uring_enter) X(io_uring_register)   \
-    X(open_tree) X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick)   \
-    X(pidfd_open) X(clone3) X(close_range) X(openat2) X(mount_setattr)      \
+    X(setresgid) X(geteuid) X(getgid) X(getegid) X(capget) X(capset)        \
+    X(io_uring_setup) X(io_uring_enter) X(io_uring_register) X(open_tree)   \
+    X(move_mount) X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open)  \
+    X(clone3) X(close_range) X(openat2) X(mount_setattr)                    \
     X(pidfd_send_signal) X(waitid) X(ppoll) X(getrandom) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
@@ -1475,6 +1585,16 @@ SAME_FIELD(lc_queued_signal, code, siginfo_t, si_code)
 SAME_FIELD(lc_queued_signal, pid, siginfo_t, _sifields._rt._pid)
 SAME_FIELD(lc_queued_signal, uid, siginfo_t, _sifields._rt._uid)
 SAME_FIELD(lc_queued_signal, value, siginfo_t, si_value)
+
+/* capget and capset read a struct __user_cap_header_struct and read or
+ * write an array of struct __user_cap_data_struct (<linux/capability.h>). */
+SAME_SIZE(lc_cap_header, struct __user_cap_header_struct)
+SAME_FIELD(lc_cap_header, version, struct __user_cap_header_struct, version)
+SAME_FIELD(lc_cap_header, pid, struct __user_cap_header_struct, pid)
+SAME_SIZE(lc_cap_data, struct __user_cap_data_struct)
+SAME_FIELD(lc_cap_data, effective, struct __user_cap_data_struct, effective)
+SAME_FIELD(lc_cap_data, permitted, struct __user_cap_data_struct, permitted)
+SAME_FIELD(lc_cap_data, inheritable, struct __user_cap_data_struct, inheritable)
 
 SAME_SIZE(lc_resource_usage, struct rusage)
 SAME_FIELD(lc_resource_usage, user_seconds, struct rusage, ru_utime.tv_sec)

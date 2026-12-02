@@ -3,7 +3,9 @@
  */
 
 #include "test.h"
+#include "sandbox.h"
 #include <lightc/io.h>
+#include <lightc/parse.h>
 #include <lightc/signal.h>
 #include <lightc/syscall.h>
 #include <lightc/time.h>
@@ -1140,6 +1142,447 @@ static void test_statfs_flags_of_mounts(void) {
     TEST_ASSERT_EQ(lc_kernel_unlinkat(AT_FDCWD, STATFS_DIR, AT_REMOVEDIR), 0);
 }
 
+/* ===== Identity, capabilities, prctl's privilege options and a queued signal =====
+ *
+ * lc_kernel_geteuid, lc_kernel_getgid and lc_kernel_getegid give the ids
+ * that /proc/self/status and the auxiliary vector give. lc_kernel_capget
+ * reads the sets /proc/self/status shows, and lc_kernel_capset sets them,
+ * which shrinks them but never grows them. Each PR_* option of
+ * lc_kernel_prctl sets what it names, and its PR_GET_* twin, or
+ * /proc/self/status, reads it back. A process with capabilities to drop is
+ * the body of a sandbox of tests/sandbox.h, the first process of a user
+ * namespace of its own, which holds every capability there: it drops one
+ * from its bounding set with PR_CAPBSET_DROP and sees it gone, and
+ * reduces its other sets with lc_kernel_capset and PR_CAP_AMBIENT. Where
+ * no sandbox can be made, as under qemu-user, that test skips, and so does
+ * the test of PR_SET_SECCOMP, which qemu-user refuses. Last, a signal
+ * queued with a value, as lightbox's stop sends init the seconds it may
+ * take, arrives in an lc_queued_signal with its value and SI_QUEUE.
+ */
+
+/* The bit of capability cap in a set of all 64. */
+#define CAP_BIT(cap) ((uint64_t)1 << (cap))
+
+/* The three sets lc_kernel_capget gives, each in one mask of 64 bits. */
+typedef struct {
+    uint64_t effective;
+    uint64_t permitted;
+    uint64_t inheritable;
+} cap_sets;
+
+/* The calling thread's sets, by lc_kernel_capget. False if it fails. */
+static bool get_sets(cap_sets *sets) {
+    lc_cap_header header = { LC_CAPABILITY_VERSION_3, 0 };
+    lc_cap_data data[LC_CAPABILITY_U32S_3];
+    if (lc_kernel_capget(&header, data) != 0) return false;
+    *sets = (cap_sets){ 0 };
+    for (int i = 0; i < LC_CAPABILITY_U32S_3; i++) {
+        sets->effective |= (uint64_t)data[i].effective << (32 * i);
+        sets->permitted |= (uint64_t)data[i].permitted << (32 * i);
+        sets->inheritable |= (uint64_t)data[i].inheritable << (32 * i);
+    }
+    return true;
+}
+
+/* Set the calling thread's sets to sets, by lc_kernel_capset. */
+static lc_sysret set_sets(cap_sets sets) {
+    lc_cap_header header = { LC_CAPABILITY_VERSION_3, 0 };
+    lc_cap_data data[LC_CAPABILITY_U32S_3];
+    for (int i = 0; i < LC_CAPABILITY_U32S_3; i++) {
+        data[i].effective = (uint32_t)(sets.effective >> (32 * i));
+        data[i].permitted = (uint32_t)(sets.permitted >> (32 * i));
+        data[i].inheritable = (uint32_t)(sets.inheritable >> (32 * i));
+    }
+    return lc_kernel_capset(&header, data);
+}
+
+/* The hex number after key, such as "CapEff:", on its line of
+ * /proc/self/status. False if the file or the line cannot be read. */
+static bool status_hex(const char *key, uint64_t *value) {
+    static char text[8192];
+    lc_sysret fd = lc_kernel_open_file("/proc/self/status", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return false;
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, text, sizeof text - 1);
+    lc_kernel_close_file((int32_t)fd);
+    if (n <= 0) return false;
+    size_t length = (size_t)n, key_length = lc_string_length(key);
+    for (size_t at = 0; at + key_length <= length;) {
+        if ((at == 0 || text[at - 1] == '\n') && lc_bytes_compare(text + at, key, key_length) == 0) {
+            size_t i = at + key_length, digits = 0;
+            while (i < length && (text[i] == ' ' || text[i] == '\t')) i++;
+            uint64_t number = 0;
+            for (; i < length && digits < 16; i++, digits++) {
+                char c = text[i];
+                if (c >= '0' && c <= '9') number = number << 4 | (uint64_t)(c - '0');
+                else if (c >= 'a' && c <= 'f') number = number << 4 | (uint64_t)(c - 'a' + 10);
+                else break;
+            }
+            if (digits == 0) return false;
+            *value = number;
+            return true;
+        }
+        while (at < length && text[at] != '\n') at++;
+        at++;
+    }
+    return false;
+}
+
+/* The last capability the running kernel knows, from
+ * /proc/sys/kernel/cap_last_cap, or -1. */
+static int64_t kernel_last_cap(void) {
+    char text[32];
+    lc_sysret fd = lc_kernel_open_file("/proc/sys/kernel/cap_last_cap", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, text, sizeof text);
+    lc_kernel_close_file((int32_t)fd);
+    if (n < 2 || text[n - 1] != '\n') return -1;
+    lc_result r = lc_parse_uint64(text, (size_t)n - 1, 0, 63);
+    return r.error ? -1 : r.value;
+}
+
+/* The ids beside getuid's are those /proc/self/status gives, real then
+ * effective, and so are those the kernel put in the auxiliary vector. */
+static void test_identity_ids(void) {
+    uint32_t uids[4], gids[4];
+    TEST_REQUIRE(sandbox_status_ids("Uid:", uids));
+    TEST_REQUIRE(sandbox_status_ids("Gid:", gids));
+    TEST_ASSERT_EQ(lc_kernel_getuid(), uids[0]);
+    TEST_ASSERT_EQ(lc_kernel_geteuid(), uids[1]);
+    TEST_ASSERT_EQ(lc_kernel_getgid(), gids[0]);
+    TEST_ASSERT_EQ(lc_kernel_getegid(), gids[1]);
+
+    static const struct { uint64_t type; uint32_t (*id)(void); } aux[] = {
+        { LC_AT_UID, lc_kernel_getuid }, { LC_AT_EUID, lc_kernel_geteuid },
+        { LC_AT_GID, lc_kernel_getgid }, { LC_AT_EGID, lc_kernel_getegid },
+    };
+    for (size_t i = 0; i < sizeof aux / sizeof aux[0]; i++) {
+        lc_result r = lc_auxv_get(aux[i].type);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ((uint32_t)r.value, aux[i].id());
+    }
+}
+
+/* capget reads the calling thread's effective, permitted and inheritable
+ * sets, which /proc/self/status shows too, for pid 0 and for the caller's
+ * own id; it refuses an id below 0 and one that no thread has; and it
+ * answers a version it does not know with its own. */
+static void test_capget_reads_the_sets(void) {
+    lc_cap_header header = { LC_CAPABILITY_VERSION_3, 0 };
+    lc_cap_data data[LC_CAPABILITY_U32S_3];
+    lc_bytes_fill(data, 0x5a, sizeof data);
+    TEST_REQUIRE_EQ(lc_kernel_capget(&header, data), 0);
+    TEST_ASSERT_EQ(header.version, (uint32_t)LC_CAPABILITY_VERSION_3);
+
+    uint64_t effective = 0, permitted = 0, inheritable = 0;
+    TEST_REQUIRE(status_hex("CapEff:", &effective));
+    TEST_REQUIRE(status_hex("CapPrm:", &permitted));
+    TEST_REQUIRE(status_hex("CapInh:", &inheritable));
+    TEST_ASSERT_EQ((uint64_t)data[1].effective << 32 | data[0].effective, effective);
+    TEST_ASSERT_EQ((uint64_t)data[1].permitted << 32 | data[0].permitted, permitted);
+    TEST_ASSERT_EQ((uint64_t)data[1].inheritable << 32 | data[0].inheritable, inheritable);
+    _test_print_text("  CapEff ");
+    lc_print_hex(TEST_FD, effective);
+    _test_print_text(", CapPrm ");
+    lc_print_hex(TEST_FD, permitted);
+    _test_print_text(", CapInh ");
+    lc_print_hex(TEST_FD, inheritable);
+    _test_print_text("\n");
+
+    lc_cap_data again[LC_CAPABILITY_U32S_3];
+    header.pid = lc_kernel_get_process_id();
+    TEST_ASSERT_EQ(lc_kernel_capget(&header, again), 0);
+    TEST_ASSERT_EQ(lc_bytes_compare(again, data, sizeof data), 0);
+    header.pid = -1;
+    TEST_ASSERT_EQ(lc_kernel_capget(&header, again), -(lc_sysret)LC_ERR_INVAL);
+    header.pid = INT32_MAX;     /* above any pid_max */
+    TEST_ASSERT_EQ(lc_kernel_capget(&header, again), -(lc_sysret)LC_ERR_SRCH);
+
+    lc_cap_header ask = { 0, 0 };
+    TEST_ASSERT_EQ(lc_kernel_capget(&ask, NULL), 0);
+    TEST_ASSERT_EQ(ask.version, (uint32_t)LC_CAPABILITY_VERSION_3);
+    ask.version = 0;
+    TEST_ASSERT_EQ(lc_kernel_capget(&ask, again), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ask.version, (uint32_t)LC_CAPABILITY_VERSION_3);
+}
+
+/* capset takes the sets the thread has, but never a capability the
+ * permitted set lacks, in any set; and it sets the calling thread's alone. */
+static void test_capset_never_grows_the_sets(void) {
+    cap_sets now;
+    TEST_REQUIRE(get_sets(&now));
+    TEST_ASSERT_EQ(set_sets(now), 0);
+
+    lc_cap_header header = { LC_CAPABILITY_VERSION_3, 1 };   /* init, not this process */
+    lc_cap_data data[LC_CAPABILITY_U32S_3] = { 0 };
+    TEST_ASSERT_EQ(lc_kernel_capset(&header, data), -(lc_sysret)LC_ERR_PERM);
+    header = (lc_cap_header){ 0, 0 };
+    TEST_ASSERT_EQ(lc_kernel_capset(&header, data), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(header.version, (uint32_t)LC_CAPABILITY_VERSION_3);
+
+    int missing = -1;
+    for (int cap = 0; cap <= CAP_LAST_CAP && missing < 0; cap++)
+        if (!(now.permitted & CAP_BIT(cap))) missing = cap;
+    if (missing < 0) {
+        _test_print_text("  every capability is permitted here, so none can be added\n");
+        return;
+    }
+    cap_sets more = now;
+    more.permitted |= CAP_BIT(missing);
+    TEST_ASSERT_EQ(set_sets(more), -(lc_sysret)LC_ERR_PERM);
+    more = now;
+    more.effective |= CAP_BIT(missing);
+    TEST_ASSERT_EQ(set_sets(more), -(lc_sysret)LC_ERR_PERM);
+    if (!(now.effective & CAP_BIT(CAP_SETPCAP))) {
+        more = now;
+        more.inheritable |= CAP_BIT(missing);
+        TEST_ASSERT_EQ(set_sets(more), -(lc_sysret)LC_ERR_PERM);
+    }
+    cap_sets after;
+    TEST_REQUIRE(get_sets(&after));
+    TEST_ASSERT_EQ(after.effective, now.effective);
+    TEST_ASSERT_EQ(after.permitted, now.permitted);
+    TEST_ASSERT_EQ(after.inheritable, now.inheritable);
+}
+
+/* PR_SET_DUMPABLE, PR_SET_KEEPCAPS, PR_SET_NAME and PR_SET_NO_NEW_PRIVS
+ * each set what they name, which PR_GET_* and /proc read back, and refuse
+ * a value they do not take. */
+static void test_prctl_privilege_options(void) {
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_DUMPABLE, 2, 0, 0, 0), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), 1);
+
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0), 1);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_KEEPCAPS, 2, 0, 0, 0), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0), 0);
+
+    /* The kernel keeps 15 bytes of a name, and a NUL. */
+    static const char long_name[] = "lightc-1b4-a-name-too-long";
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_NAME, (uint64_t)(uintptr_t)long_name, 0, 0, 0), 0);
+    char name[16];
+    lc_bytes_fill(name, 'x', sizeof name);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_GET_NAME, (uint64_t)(uintptr_t)name, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(name[15], '\0');
+    TEST_ASSERT_STR_EQ(name, lc_string_length(name), long_name, 15);
+    char comm[32];
+    lc_sysret fd = lc_kernel_open_file("/proc/thread-self/comm", O_RDONLY | O_CLOEXEC, 0);
+    TEST_ASSERT(fd >= 0);
+    if (fd >= 0) {
+        lc_sysret n = lc_kernel_read_all((int32_t)fd, comm, sizeof comm);
+        lc_kernel_close_file((int32_t)fd);
+        TEST_ASSERT_STR_EQ(comm, n > 0 ? (size_t)n : 0, "lightc-1b4-a-na\n", 16);
+    }
+
+    /* No new privileges: only 1 sets it, with 0 after it, and it holds. */
+    lc_sysret before = lc_kernel_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    TEST_ASSERT(before == 0 || before == 1);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 1, 0, 0), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), 1);
+    uint64_t shown = 0;
+    TEST_ASSERT(status_hex("NoNewPrivs:", &shown));
+    TEST_ASSERT_EQ(shown, 1u);
+}
+
+/* PR_SET_SECCOMP with SECCOMP_MODE_FILTER needs no_new_privs, or
+ * CAP_SYS_ADMIN, and then adds the filter, as PR_GET_SECCOMP and
+ * /proc/self/status's Seccomp: line tell. SECCOMP_MODE_STRICT, in a child,
+ * lets it write and kills it at its next getpid; a process under a filter
+ * already, as in some containers, cannot take that mode, and skips that
+ * part. qemu-user refuses both options, so there the test skips. */
+static void test_prctl_seccomp(void) {
+    lc_sysret mode = lc_kernel_prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
+    if (mode == -LC_ERR_INVAL)
+        TEST_SKIP("PR_GET_SECCOMP gives -EINVAL: no seccomp here, as qemu-user refuses it");
+    TEST_ASSERT(mode == SECCOMP_MODE_DISABLED || mode == SECCOMP_MODE_FILTER);
+
+    if (mode == SECCOMP_MODE_DISABLED) {
+        int32_t fds[2];
+        TEST_REQUIRE_EQ(lc_kernel_create_pipe(fds, O_CLOEXEC), 0);
+        lc_sysret pid = lc_kernel_fork();
+        TEST_REQUIRE(pid >= 0);
+        if (pid == 0) {
+            if (lc_kernel_prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, 0, 0, 0) != 0) lc_kernel_exit(1);
+            (void)lc_kernel_write_bytes(fds[1], "s", 1);
+            (void)lc_kernel_get_process_id();
+            lc_kernel_exit(2);
+        }
+        lc_kernel_close_file(fds[1]);
+        char byte = 0;
+        TEST_ASSERT_EQ(lc_kernel_read_bytes(fds[0], &byte, 1), 1);
+        TEST_ASSERT_EQ(byte, 's');
+        lc_kernel_close_file(fds[0]);
+        int32_t status = -1;
+        TEST_ASSERT_EQ(lc_kernel_wait_for_child((int32_t)pid, &status, 0), pid);
+        TEST_ASSERT_EQ(status, LC_SIGKILL);     /* killed by SIGKILL, which dumps no core */
+    }
+
+    static const test_sock_filter allow[] = { { BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW } };
+    test_sock_fprog prog = { 1, allow };
+    uint64_t program = (uint64_t)(uintptr_t)&prog;
+    cap_sets sets;
+    TEST_REQUIRE(get_sets(&sets));
+    bool admin = (sets.effective & CAP_BIT(CAP_SYS_ADMIN)) != 0;
+    if (!admin && lc_kernel_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0)
+        TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, program, 0, 0), -(lc_sysret)LC_ERR_ACCES);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, program, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_GET_SECCOMP, 0, 0, 0, 0), SECCOMP_MODE_FILTER);
+    uint64_t shown = 0;
+    TEST_ASSERT(status_hex("Seccomp:", &shown));
+    TEST_ASSERT_EQ(shown, (uint64_t)SECCOMP_MODE_FILTER);
+}
+
+/* PR_CAP_AMBIENT's operation op on capability cap. */
+static lc_sysret ambient(uint64_t op, uint64_t cap) {
+    return lc_kernel_prctl(PR_CAP_AMBIENT, op, cap, 0, 0);
+}
+
+/* The body of a sandbox, which is uid 0 and gid 0 of its user namespace,
+ * with every capability there. */
+static void capabilities_body(void *arg) {
+    (void)arg;
+    TEST_ASSERT_EQ(lc_kernel_getuid(), 0u);
+    TEST_ASSERT_EQ(lc_kernel_geteuid(), 0u);
+    TEST_ASSERT_EQ(lc_kernel_getgid(), 0u);
+    TEST_ASSERT_EQ(lc_kernel_getegid(), 0u);
+
+    lc_cap_header header = { LC_CAPABILITY_VERSION_3, 0 };
+    lc_cap_data data[LC_CAPABILITY_U32S_3];
+    TEST_REQUIRE_EQ(lc_kernel_capget(&header, data), 0);
+    const lc_cap_data *chroot_word = &data[CAP_TO_INDEX(CAP_SYS_CHROOT)];
+    TEST_ASSERT(chroot_word->effective & CAP_TO_MASK(CAP_SYS_CHROOT));
+    TEST_ASSERT(chroot_word->permitted & CAP_TO_MASK(CAP_SYS_CHROOT));
+
+    /* The bounding set, capability by capability, is what CapBnd shows, up
+     * to the kernel's last; past it PR_CAPBSET_READ gives -EINVAL. */
+    int64_t last = kernel_last_cap();
+    TEST_REQUIRE(last >= CAP_LAST_CAP && last < 63);
+    uint64_t bounding = 0;
+    TEST_REQUIRE(status_hex("CapBnd:", &bounding));
+    for (int64_t cap = 0; cap <= last; cap++) {
+        lc_sysret held = (lc_sysret)((bounding >> cap) & 1);
+        TEST_ASSERT_EQ(lc_kernel_prctl(PR_CAPBSET_READ, (uint64_t)cap, 0, 0, 0), held);
+    }
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_CAPBSET_READ, (uint64_t)last + 1, 0, 0, 0), -(lc_sysret)LC_ERR_INVAL);
+    TEST_REQUIRE_EQ(lc_kernel_prctl(PR_CAPBSET_READ, CAP_SYS_CHROOT, 0, 0, 0), 1);
+
+    /* Dropped from the bounding set, CAP_SYS_CHROOT is gone from it alone. */
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_CAPBSET_DROP, CAP_SYS_CHROOT, 0, 0, 0), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_CAPBSET_READ, CAP_SYS_CHROOT, 0, 0, 0), 0);
+    uint64_t now = 0;
+    TEST_ASSERT(status_hex("CapBnd:", &now));
+    TEST_ASSERT_EQ(now, bounding & ~CAP_BIT(CAP_SYS_CHROOT));
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_CAPBSET_DROP, (uint64_t)last + 1, 0, 0, 0), -(lc_sysret)LC_ERR_INVAL);
+    cap_sets sets;
+    TEST_REQUIRE(get_sets(&sets));
+    TEST_ASSERT(sets.effective & sets.permitted & CAP_BIT(CAP_SYS_CHROOT));
+
+    /* The inheritable set cannot take it back, CAP_SETPCAP or not. */
+    cap_sets more = sets;
+    more.inheritable |= CAP_BIT(CAP_SYS_CHROOT);
+    TEST_ASSERT_EQ(set_sets(more), -(lc_sysret)LC_ERR_PERM);
+
+    /* The ambient set takes a capability once the inheritable set has it,
+     * and loses it with the inheritable set's. */
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE), -(lc_sysret)LC_ERR_PERM);
+    more = sets;
+    more.inheritable |= CAP_BIT(CAP_NET_BIND_SERVICE);
+    TEST_ASSERT_EQ(set_sets(more), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_IS_SET, CAP_NET_BIND_SERVICE), 1);
+    TEST_ASSERT(status_hex("CapAmb:", &now));
+    TEST_ASSERT_EQ(now, CAP_BIT(CAP_NET_BIND_SERVICE));
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_LOWER, CAP_NET_BIND_SERVICE), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_IS_SET, CAP_NET_BIND_SERVICE), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_CLEAR_ALL, 1), -(lc_sysret)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_CLEAR_ALL, 0), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_IS_SET, CAP_NET_BIND_SERVICE), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE), 0);
+    TEST_ASSERT_EQ(set_sets(sets), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_IS_SET, CAP_NET_BIND_SERVICE), 0);
+    TEST_ASSERT_EQ(ambient(PR_CAP_AMBIENT_IS_SET, (uint64_t)last + 1), -(lc_sysret)LC_ERR_INVAL);
+
+    /* Out of the effective and permitted sets, CAP_SYS_CHROOT is gone for
+     * good: chroot fails, and capset cannot give it back. */
+    cap_sets less = sets;
+    less.effective &= ~CAP_BIT(CAP_SYS_CHROOT);
+    less.permitted &= ~CAP_BIT(CAP_SYS_CHROOT);
+    TEST_ASSERT_EQ(set_sets(less), 0);
+    TEST_REQUIRE_EQ(lc_kernel_capget(&header, data), 0);
+    TEST_ASSERT(!(chroot_word->effective & CAP_TO_MASK(CAP_SYS_CHROOT)));
+    TEST_ASSERT(!(chroot_word->permitted & CAP_TO_MASK(CAP_SYS_CHROOT)));
+    TEST_ASSERT_EQ(lc_kernel_chroot("."), -(lc_sysret)LC_ERR_PERM);
+    TEST_ASSERT_EQ(set_sets(sets), -(lc_sysret)LC_ERR_PERM);
+
+    /* Without CAP_SETPCAP in the effective set, nothing more leaves the
+     * bounding set. */
+    less.effective &= ~CAP_BIT(CAP_SETPCAP);
+    TEST_ASSERT_EQ(set_sets(less), 0);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0), -(lc_sysret)LC_ERR_PERM);
+    TEST_ASSERT_EQ(lc_kernel_prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0), 1);
+}
+
+static void test_capabilities_in_a_sandbox(void) {
+    SANDBOX_RUN(capabilities_body, NULL, SANDBOX_DENY_SETGROUPS);
+}
+
+/* A signal queued with a value, through a pidfd as lightbox's stop sends
+ * it, arrives in the child with its value, the sender's pid and uid, and
+ * SI_QUEUE as its code: lc_kernel_wait_for_signal takes it into an
+ * lc_queued_signal, the type that sent it. The value has bits in both
+ * halves, so all 64 are seen to arrive. The signal is blocked before the
+ * fork, so it waits for the child however soon it is sent. */
+#define QUEUED_VALUE 0x5eed0000000000a5ull
+
+static void test_queued_signal_arrives_with_its_value(void) {
+    lc_signal_set set = lc_signal_set_empty();
+    TEST_REQUIRE_OK(lc_signal_set_add(&set, LC_SIGUSR2));
+    TEST_REQUIRE_EQ(lc_kernel_set_signal_mask(LC_SIG_BLOCK, &set.bits, NULL), 0);
+    int32_t sender = lc_kernel_get_process_id();
+    uint32_t uid = lc_kernel_getuid();
+
+    lc_sysret pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        lc_queued_signal got;
+        lc_bytes_fill(&got, 0xa5, sizeof got);
+        lc_timespec limit = { 5, 0 };
+        TEST_ASSERT_EQ(lc_kernel_wait_for_signal(&set.bits, &got, &limit), (lc_sysret)LC_SIGUSR2);
+        TEST_ASSERT_EQ(got.signal, LC_SIGUSR2);
+        TEST_ASSERT_EQ(got.error, 0);
+        TEST_ASSERT_EQ(got.code, SI_QUEUE);
+        TEST_ASSERT_EQ(got.pid, sender);
+        TEST_ASSERT_EQ(got.uid, uid);
+        TEST_ASSERT_EQ(got.value, (uint64_t)QUEUED_VALUE);
+        lc_kernel_exit(_test_current_failed ? 1 : 0);
+    }
+
+    lc_sysret fd = lc_kernel_pidfd_open((int32_t)pid, 0);
+    TEST_ASSERT(fd >= 0);
+    if (fd >= 0) {
+        lc_queued_signal q = { 0 };
+        q.signal = LC_SIGUSR2;
+        q.code = SI_QUEUE;
+        q.pid = sender;
+        q.uid = uid;
+        q.value = QUEUED_VALUE;
+        TEST_ASSERT_EQ(lc_kernel_pidfd_send_signal((int32_t)fd, LC_SIGUSR2, &q, 0), 0);
+        lc_kernel_close_file((int32_t)fd);
+    } else {
+        (void)lc_kernel_send_signal((int32_t)pid, LC_SIGKILL);
+    }
+    int32_t status = -1;
+    TEST_ASSERT_EQ(lc_kernel_wait_for_child((int32_t)pid, &status, 0), pid);
+    TEST_ASSERT_EQ(status, 0);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     /* The copy test_execveat_memfd_copy runs: it runs no test. */
@@ -1166,6 +1609,13 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_utimensat);
     TEST_RUN(test_statfs);
     TEST_RUN(test_statfs_flags_of_mounts);
+    TEST_RUN(test_identity_ids);
+    TEST_RUN(test_capget_reads_the_sets);
+    TEST_RUN(test_capset_never_grows_the_sets);
+    TEST_RUN(test_prctl_privilege_options);
+    TEST_RUN(test_prctl_seccomp);
+    TEST_RUN(test_capabilities_in_a_sandbox);
+    TEST_RUN(test_queued_signal_arrives_with_its_value);
 
     return test_main();
 }

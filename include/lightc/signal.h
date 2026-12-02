@@ -3,28 +3,59 @@
 
 #include <lightc/types.h>
 
-/* Signal numbers (Linux x86_64/aarch64) */
-#define LC_SIGINT    2
-#define LC_SIGQUIT   3
-#define LC_SIGABRT   6
-#define LC_SIGBUS    7
-#define LC_SIGSEGV  11
-#define LC_SIGPIPE  13
-#define LC_SIGALRM  14
-#define LC_SIGTERM  15
-
 /*
- * More signal numbers, the same on x86_64 and aarch64. Linux numbers its
- * signals 1 to LC_SIGNAL_MAX. Each function of this header that takes a
- * signal number returns LC_ERR_INVAL for one outside that range, and then
- * makes no system call.
+ * The standard signals, 1 to 31, by the kernel's names, each with its
+ * default action as signal(7) gives it: Term ends the process, Core ends
+ * it and dumps a core where cores are on, Ign does nothing, and Stop
+ * stops it until an LC_SIGCONT. The numbers are the same on x86_64 and
+ * aarch64: arm64 takes asm-generic/signal.h's, which x86_64's
+ * asm/signal.h repeats, LC_SIGSTKFLT and LC_SIGPWR among them. Each
+ * number has one name here: the kernel's other names, SIGIOT for SIGABRT,
+ * SIGPOLL for SIGIO and SIGUNUSED for SIGSYS, are left out.
+ *
+ * Linux numbers its signals 1 to LC_SIGNAL_MAX, and those from 32 up are
+ * the real-time signals, which have no names. Each function of this
+ * header that takes a signal number returns LC_ERR_INVAL for one outside
+ * that range, and then makes no system call.
+ *
+ * A signal sent with a value, as sigqueue sends one, carries the kernel's
+ * siginfo_t that lc_queued_signal of <lightc/syscall.h> mirrors, with
+ * SI_QUEUE as its code: lc_kernel_pidfd_send_signal sends one, and
+ * lc_kernel_wait_for_signal can take one into it. A handler of
+ * lc_signal_action, and a read of a signalfd, get its fields in an
+ * lc_signal_info.
  */
-#define LC_SIGHUP    1
-#define LC_SIGILL    4
-#define LC_SIGTRAP   5
-#define LC_SIGFPE    8
-#define LC_SIGUSR1  10
-#define LC_SIGSYS   31
+#define LC_SIGHUP      1   /* Term: the terminal or its controlling process ended */
+#define LC_SIGINT      2   /* Term: interrupt from the keyboard */
+#define LC_SIGQUIT     3   /* Core: quit from the keyboard */
+#define LC_SIGILL      4   /* Core: an illegal instruction */
+#define LC_SIGTRAP     5   /* Core: a breakpoint or trap */
+#define LC_SIGABRT     6   /* Core: abort */
+#define LC_SIGBUS      7   /* Core: a bus error, as past the end of a mapped file */
+#define LC_SIGFPE      8   /* Core: an arithmetic error, as a division by 0 */
+#define LC_SIGKILL     9   /* Term, and cannot be caught, blocked or ignored */
+#define LC_SIGUSR1    10   /* Term: the program's own */
+#define LC_SIGSEGV    11   /* Core: an access that the mappings do not allow */
+#define LC_SIGUSR2    12   /* Term: the program's own */
+#define LC_SIGPIPE    13   /* Term: a write to a pipe or socket no one reads */
+#define LC_SIGALRM    14   /* Term: a timer of ITIMER_REAL */
+#define LC_SIGTERM    15   /* Term: a request to end */
+#define LC_SIGSTKFLT  16   /* Term: a coprocessor's stack fault; never sent */
+#define LC_SIGCHLD    17   /* Ign: a child ended, stopped or continued */
+#define LC_SIGCONT    18   /* continues a stopped process; Ign in one that runs */
+#define LC_SIGSTOP    19   /* Stop, and cannot be caught, blocked or ignored */
+#define LC_SIGTSTP    20   /* Stop: stop from the keyboard */
+#define LC_SIGTTIN    21   /* Stop: a background read from the terminal */
+#define LC_SIGTTOU    22   /* Stop: a background write to the terminal, or tcsetattr */
+#define LC_SIGURG     23   /* Ign: urgent data on a socket */
+#define LC_SIGXCPU    24   /* Core: the limit of CPU time, RLIMIT_CPU, passed */
+#define LC_SIGXFSZ    25   /* Core: the limit of a file's size, RLIMIT_FSIZE, passed */
+#define LC_SIGVTALRM  26   /* Term: a timer of ITIMER_VIRTUAL */
+#define LC_SIGPROF    27   /* Term: a timer of ITIMER_PROF */
+#define LC_SIGWINCH   28   /* Ign: the terminal's window changed size */
+#define LC_SIGIO      29   /* Term: an O_ASYNC descriptor is ready */
+#define LC_SIGPWR     30   /* Term: the power is failing */
+#define LC_SIGSYS     31   /* Core: a bad system call, as a seccomp filter's trap */
 
 /* The highest signal number: a mask of the kernel's has one bit for each
  * of the 64 signals. */

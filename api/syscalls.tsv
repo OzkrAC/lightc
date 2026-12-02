@@ -231,6 +231,8 @@ lc_heap_tls_slots	arch_prctl	x86_64
 lc_heap_tls_slots	gettid	x86_64 aarch64
 lc_heap_tls_slots	mmap	x86_64 aarch64
 lc_kernel_advise_memory	madvise	x86_64 aarch64
+lc_kernel_capget	capget	x86_64 aarch64
+lc_kernel_capset	capset	x86_64 aarch64
 lc_kernel_chdir	chdir	x86_64 aarch64
 lc_kernel_chroot	chroot	x86_64 aarch64
 lc_kernel_clock_sleep	clock_nanosleep	x86_64 aarch64
@@ -277,6 +279,9 @@ lc_kernel_get_clock	clock_gettime	x86_64 aarch64
 lc_kernel_get_process_id	getpid	x86_64 aarch64
 lc_kernel_get_random	getrandom	x86_64 aarch64
 lc_kernel_get_thread_id	gettid	x86_64 aarch64
+lc_kernel_getegid	getegid	x86_64 aarch64
+lc_kernel_geteuid	geteuid	x86_64 aarch64
+lc_kernel_getgid	getgid	x86_64 aarch64
 lc_kernel_getsockname	getsockname	x86_64 aarch64
 lc_kernel_getuid	getuid	x86_64 aarch64
 lc_kernel_io_ring_enter	io_uring_enter	x86_64 aarch64

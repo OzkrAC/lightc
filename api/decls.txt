@@ -556,9 +556,13 @@ lightc/string.h: [[gnu::pure, gnu::nonnull(1, 3)]] int64_t lc_string_find_substr
 lightc/string.h: [[nodiscard, gnu::pure]] bool lc_string_has_control(const char *text, size_t length);
 lightc/string.h: [[gnu::pure, gnu::nonnull(1)]] size_t lc_string_length(const char *str);
 lightc/string.h: [[gnu::pure, gnu::nonnull(1, 3)]] bool lc_string_starts_with(const char *str, size_t str_length, const char *prefix, size_t prefix_length);
+lightc/syscall.h: typedef struct { ... } lc_cap_data;
+lightc/syscall.h: typedef struct { ... } lc_cap_header;
 lightc/syscall.h: typedef struct { ... } lc_child_info;
 lightc/syscall.h: typedef struct { ... } lc_flock;
 lightc/syscall.h: static inline lc_sysret lc_kernel_advise_memory(void *addr, size_t len, int32_t advice);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_capget(lc_cap_header *header, lc_cap_data *data);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_capset(lc_cap_header *header, const lc_cap_data *data);
 lightc/syscall.h: static inline lc_sysret lc_kernel_chdir(const char *path);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_chroot(const char *path);
 lightc/syscall.h: static inline lc_sysret lc_kernel_clock_sleep(int32_t clock_id, int32_t flags, const lc_timespec *request, lc_timespec *remaining);
@@ -591,6 +595,9 @@ lightc/syscall.h: static inline lc_sysret lc_kernel_get_clock(int32_t clock_id, 
 lightc/syscall.h: static inline int32_t lc_kernel_get_process_id(void);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_get_random(void *buf, size_t len, uint32_t flags);
 lightc/syscall.h: static inline int32_t lc_kernel_get_thread_id(void);
+lightc/syscall.h: static inline uint32_t lc_kernel_getegid(void);
+lightc/syscall.h: static inline uint32_t lc_kernel_geteuid(void);
+lightc/syscall.h: static inline uint32_t lc_kernel_getgid(void);
 lightc/syscall.h: static inline lc_sysret lc_kernel_getsockname(int32_t fd, void *addr, uint32_t *addr_length);
 lightc/syscall.h: static inline uint32_t lc_kernel_getuid(void);
 lightc/syscall.h: static inline lc_sysret lc_kernel_io_ring_enter(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags);

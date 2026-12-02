@@ -21,7 +21,10 @@ test_lightio    13
 # unshare(CLONE_NEWUSER) too, skip for the same reason: 2 more.
 # test_execveat_memfd_copy runs: the job's binfmt_misc handler runs the
 # aarch64 copy of the suite in a memfd (on a machine without one it skips).
-test_syscall    4
+# test_prctl_seccomp skips, as qemu-user answers PR_GET_SECCOMP and
+# PR_SET_SECCOMP with EINVAL, and test_capabilities_in_a_sandbox, as its
+# clone refuses the namespace flags of tests/sandbox.h: 2 more.
+test_syscall    6
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
 # function under one, so its twenty tests that do skip, one for each

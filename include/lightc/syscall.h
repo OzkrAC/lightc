@@ -1939,6 +1939,241 @@ static inline lc_sysret lc_kernel_setgroups(size_t size, const uint32_t *list) {
     return lc_syscall3(SYS_setresuid, ruid, euid, suid);
 }
 
+/* --- Identity, capabilities and prctl's privilege options --- */
+
+/*
+ * The ids beside lc_kernel_getuid's. Each is as the caller's user namespace
+ * sees it: an id that namespace does not map reads as the overflow id,
+ * 65534. The kernel never fails these calls; a seccomp filter that answers
+ * one with an errno makes it read as 4294967296 less that errno.
+ */
+
+/* The effective user id of the caller, the one the kernel checks access by. */
+static inline uint32_t lc_kernel_geteuid(void) {
+    return (uint32_t)lc_syscall0(SYS_geteuid);
+}
+
+/* The real group id of the caller. */
+static inline uint32_t lc_kernel_getgid(void) {
+    return (uint32_t)lc_syscall0(SYS_getgid);
+}
+
+/* The effective group id of the caller, the one the kernel checks access by. */
+static inline uint32_t lc_kernel_getegid(void) {
+    return (uint32_t)lc_syscall0(SYS_getegid);
+}
+
+/*
+ * The capabilities, by the kernel's names and numbers (<linux/capability.h>),
+ * the same on both arches. Each thread has five sets of them: effective,
+ * the ones the kernel checks; permitted, the most the effective set may
+ * hold; inheritable and ambient, what an execve passes on; and bounding,
+ * the most an execve can grant. lc_kernel_capget and lc_kernel_capset read
+ * and write the first three, and lc_kernel_prctl the other two, with the
+ * PR_* options below.
+ *
+ * CAP_LAST_CAP is the last capability lightc names, CAP_CHECKPOINT_RESTORE,
+ * from Linux 5.9, so every kernel lightc runs on knows it. A later kernel
+ * may know more: /proc/sys/kernel/cap_last_cap gives its last, and
+ * PR_CAPBSET_READ answers -EINVAL past it.
+ */
+#define CAP_CHOWN               0
+#define CAP_DAC_OVERRIDE        1
+#define CAP_DAC_READ_SEARCH     2
+#define CAP_FOWNER              3
+#define CAP_FSETID              4
+#define CAP_KILL                5
+#define CAP_SETGID              6
+#define CAP_SETUID              7
+#define CAP_SETPCAP             8
+#define CAP_LINUX_IMMUTABLE     9
+#define CAP_NET_BIND_SERVICE    10
+#define CAP_NET_BROADCAST       11
+#define CAP_NET_ADMIN           12
+#define CAP_NET_RAW             13
+#define CAP_IPC_LOCK            14
+#define CAP_IPC_OWNER           15
+#define CAP_SYS_MODULE          16
+#define CAP_SYS_RAWIO           17
+#define CAP_SYS_CHROOT          18
+#define CAP_SYS_PTRACE          19
+#define CAP_SYS_PACCT           20
+#define CAP_SYS_ADMIN           21
+#define CAP_SYS_BOOT            22
+#define CAP_SYS_NICE            23
+#define CAP_SYS_RESOURCE        24
+#define CAP_SYS_TIME            25
+#define CAP_SYS_TTY_CONFIG      26
+#define CAP_MKNOD               27
+#define CAP_LEASE               28
+#define CAP_AUDIT_WRITE         29
+#define CAP_AUDIT_CONTROL       30
+#define CAP_SETFCAP             31
+#define CAP_MAC_OVERRIDE        32
+#define CAP_MAC_ADMIN           33
+#define CAP_SYSLOG              34
+#define CAP_WAKE_ALARM          35
+#define CAP_BLOCK_SUSPEND       36
+#define CAP_AUDIT_READ          37
+#define CAP_PERFMON             38
+#define CAP_BPF                 39
+#define CAP_CHECKPOINT_RESTORE  40
+#define CAP_LAST_CAP            CAP_CHECKPOINT_RESTORE
+
+/* Where capability cap is in an array of lc_cap_data: in its element
+ * CAP_TO_INDEX(cap), 0 for 0 to 31 and 1 for 32 to 63, as the bit
+ * CAP_TO_MASK(cap) of each of its three sets. */
+#define CAP_TO_INDEX(cap)  ((cap) >> 5)
+#define CAP_TO_MASK(cap)   (1U << ((cap) & 31))
+
+/* The version of lc_cap_header that lightc's types are, the kernel's
+ * _LINUX_CAPABILITY_VERSION_3, and the number of lc_cap_data it reads and
+ * writes, _LINUX_CAPABILITY_U32S_3. */
+#define LC_CAPABILITY_VERSION_3  0x20080522
+#define LC_CAPABILITY_U32S_3     2
+
+/* The kernel's struct __user_cap_header_struct, 8 bytes on both arches:
+ * the version of the data that goes with it, and the thread whose
+ * capabilities they are, by its id, or 0 for the calling thread. */
+typedef struct {
+    uint32_t version;
+    int32_t  pid;
+} lc_cap_header;
+
+_Static_assert(sizeof(lc_cap_header) == 8, "lc_cap_header must be 8 bytes");
+
+/* The kernel's struct __user_cap_data_struct, 12 bytes on both arches: 32
+ * capabilities of each of the three sets. Version 3 takes an array of
+ * LC_CAPABILITY_U32S_3, the first for capabilities 0 to 31 and the second
+ * for 32 to 63, as CAP_TO_INDEX and CAP_TO_MASK place them. */
+typedef struct {
+    uint32_t effective;
+    uint32_t permitted;
+    uint32_t inheritable;
+} lc_cap_data;
+
+_Static_assert(sizeof(lc_cap_data) == 12, "lc_cap_data must be 12 bytes");
+
+/*
+ * Read the effective, permitted and inheritable capabilities of the thread
+ * header->pid names into data, as capget does. header->version is
+ * LC_CAPABILITY_VERSION_3 and data has room for LC_CAPABILITY_U32S_3
+ * lc_cap_data. header->pid is 0 for the calling thread, or the id of any
+ * thread: -ESRCH when none has it, -EINVAL below 0. Returns 0.
+ *
+ * A version the kernel does not know gives -EINVAL, and the kernel writes
+ * the one it prefers, LC_CAPABILITY_VERSION_3, to header->version; with
+ * data NULL it does only that and returns 0, so a call with version 0 and
+ * NULL asks the kernel which version it prefers.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_capget(lc_cap_header *header, lc_cap_data *data) {
+    return lc_syscall2(SYS_capget, (int64_t)header, (int64_t)data);
+}
+
+/*
+ * Set the calling thread's effective, permitted and inheritable
+ * capabilities to those of data, as capset does. header is as for
+ * lc_kernel_capget, but its pid must be 0 or the caller's own thread id
+ * (-EPERM for another), and data holds LC_CAPABILITY_U32S_3 lc_cap_data.
+ * Returns 0.
+ *
+ * The sets can shrink but not grow: -EPERM, with nothing changed, when the
+ * new permitted set holds a capability the old one lacks, when the new
+ * effective set holds one the new permitted set lacks, or when the new
+ * inheritable set adds one that the bounding set lacks or, without
+ * CAP_SETPCAP in the effective set, one the old permitted set lacks. Each
+ * capability that leaves the permitted or the inheritable set leaves the
+ * ambient set too. Only the calling thread's sets change: a thread made
+ * after starts with its maker's, but those made before keep theirs.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_capset(lc_cap_header *header, const lc_cap_data *data) {
+    return lc_syscall2(SYS_capset, (int64_t)header, (int64_t)data);
+}
+
+/*
+ * The options of lc_kernel_prctl that a process sets its privileges with,
+ * by the kernel's names and numbers (<linux/prctl.h>), the same on both
+ * arches. Each takes its value in arg2; the arguments after it that an
+ * option does not use are 0, as some give -EINVAL for any other value.
+ * The settings are the calling thread's, which a thread or process it
+ * makes after starts with, but for the dumpable flag, which is the whole
+ * process's.
+ *
+ * PR_SET_DUMPABLE: arg2 0 makes the process not dumpable, so that a crash
+ * dumps no core and only a process with CAP_SYS_PTRACE may trace it or
+ * read most of its /proc/PID files; 1 makes it dumpable. A change of its
+ * effective or filesystem ids, or new permitted capabilities, sets it to
+ * the sysctl fs.suid_dumpable, 0 by default, and an execve to 1, or to
+ * that for a set-user-id program or one the process may not read.
+ * PR_GET_DUMPABLE gives it.
+ */
+#define PR_GET_DUMPABLE  3
+#define PR_SET_DUMPABLE  4
+
+/* PR_SET_KEEPCAPS: arg2 1 keeps the permitted capabilities when a
+ * setresuid leaves none of the user ids 0, which otherwise empties them
+ * with the effective ones; 0, as after an execve, does not.
+ * PR_GET_KEEPCAPS gives it. */
+#define PR_GET_KEEPCAPS  7
+#define PR_SET_KEEPCAPS  8
+
+/* PR_SET_NAME: arg2 points at a name for the calling thread, of which the
+ * kernel keeps the first 15 bytes, as /proc/thread-self/comm shows it.
+ * PR_GET_NAME writes it, and a NUL, to the 16 bytes at arg2. */
+#define PR_SET_NAME      15
+#define PR_GET_NAME      16
+
+/*
+ * PR_SET_SECCOMP: arg2 SECCOMP_MODE_FILTER, with arg3 pointing at the
+ * kernel's struct sock_fprog of a BPF program, adds a seccomp filter to
+ * the calling thread, as seccomp(2)'s SECCOMP_SET_MODE_FILTER with no
+ * flags does. A filter needs PR_SET_NO_NEW_PRIVS first, or CAP_SYS_ADMIN,
+ * or gives -EACCES. arg2 SECCOMP_MODE_STRICT lets the thread make no
+ * system call after but read, write, exit and rt_sigreturn: any other
+ * kills it. PR_GET_SECCOMP gives the thread's mode, SECCOMP_MODE_DISABLED
+ * or SECCOMP_MODE_FILTER, as strict mode kills a thread that asks.
+ */
+#define PR_GET_SECCOMP   21
+#define PR_SET_SECCOMP   22
+#define SECCOMP_MODE_DISABLED  0
+#define SECCOMP_MODE_STRICT    1
+#define SECCOMP_MODE_FILTER    2
+
+/*
+ * PR_CAPBSET_READ: arg2 a capability; 1 when the calling thread's bounding
+ * set holds it, 0 when not. PR_CAPBSET_DROP takes it out of that set, for
+ * good, which needs CAP_SETPCAP (-EPERM). The bounding set limits the
+ * permitted set an execve grants and what capset may add to the
+ * inheritable set; a drop leaves the effective and permitted sets as they
+ * are. Both give -EINVAL for a capability past the kernel's last, so a
+ * loop from 0 up stops there.
+ */
+#define PR_CAPBSET_READ  23
+#define PR_CAPBSET_DROP  24
+
+/* PR_SET_NO_NEW_PRIVS: arg2 1, and arg3 to arg5 0, makes an execve grant
+ * no privilege: set-user-id and set-group-id bits and file capabilities
+ * do nothing. It cannot be cleared, and it is kept across an execve.
+ * PR_GET_NO_NEW_PRIVS gives it. */
+#define PR_SET_NO_NEW_PRIVS  38
+#define PR_GET_NO_NEW_PRIVS  39
+
+/*
+ * PR_CAP_AMBIENT: arg2 one of the four operations below, on the calling
+ * thread's ambient set, the capabilities an execve of a program without
+ * file capabilities keeps in its permitted and effective sets; arg3 is a
+ * capability, and arg4 and arg5 are 0. PR_CAP_AMBIENT_IS_SET gives 1 when
+ * the set holds arg3 and 0 when not; PR_CAP_AMBIENT_RAISE adds it, which
+ * needs it in both the permitted and the inheritable set (-EPERM);
+ * PR_CAP_AMBIENT_LOWER takes it out; PR_CAP_AMBIENT_CLEAR_ALL, with arg3
+ * 0, empties the set. A capability past the kernel's last gives -EINVAL.
+ */
+#define PR_CAP_AMBIENT            47
+#define PR_CAP_AMBIENT_IS_SET     1
+#define PR_CAP_AMBIENT_RAISE      2
+#define PR_CAP_AMBIENT_LOWER      3
+#define PR_CAP_AMBIENT_CLEAR_ALL  4
+
 /* --- Random bytes --- */
 
 /* getrandom's flags, the kernel's GRND_*. The third, GRND_RANDOM, has done

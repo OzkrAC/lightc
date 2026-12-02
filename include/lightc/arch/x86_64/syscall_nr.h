@@ -51,12 +51,17 @@
 #define SYS_fchmod            91   /* 2 args */
 #define SYS_umask             95   /* 1 arg */
 #define SYS_getuid            102  /* 0 args */
+#define SYS_getgid            104  /* 0 args */
 #define SYS_setuid            105  /* 1 arg */
 #define SYS_setgid            106  /* 1 arg */
+#define SYS_geteuid           107  /* 0 args */
+#define SYS_getegid           108  /* 0 args */
 #define SYS_setsid            112  /* 0 args */
 #define SYS_setgroups         116  /* 2 args */
 #define SYS_setresuid         117  /* 3 args */
 #define SYS_setresgid         119  /* 3 args */
+#define SYS_capget            125  /* 2 args */
+#define SYS_capset            126  /* 2 args */
 #define SYS_rt_sigtimedwait   128  /* 4 args */
 #define SYS_sigaltstack       131  /* 2 args */
 #define SYS_statfs            137  /* 2 args */

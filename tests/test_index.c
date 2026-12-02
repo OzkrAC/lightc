@@ -503,6 +503,13 @@ static void case_lc_kernel_setgid(void) { enter(); (void)lc_kernel_setgid((uint3
 static void case_lc_kernel_setgroups(void) { enter(); (void)lc_kernel_setgroups(70000, NULL); }
 static void case_lc_kernel_setresuid(void) { enter(); (void)lc_kernel_setresuid((uint32_t)-1, (uint32_t)-1, (uint32_t)-1); }
 static void case_lc_kernel_setresgid(void) { enter(); (void)lc_kernel_setresgid((uint32_t)-1, (uint32_t)-1, (uint32_t)-1); }
+/* The ids beside getuid's, and the capability sets: capget and capset with
+ * version 0 and no data, which only ask the kernel its version. */
+static void case_lc_kernel_geteuid(void) { enter(); (void)lc_kernel_geteuid(); }
+static void case_lc_kernel_getgid(void) { enter(); (void)lc_kernel_getgid(); }
+static void case_lc_kernel_getegid(void) { enter(); (void)lc_kernel_getegid(); }
+static void case_lc_kernel_capget(void) { lc_cap_header h = { 0, 0 }; enter(); (void)lc_kernel_capget(&h, NULL); }
+static void case_lc_kernel_capset(void) { lc_cap_header h = { 0, 0 }; enter(); (void)lc_kernel_capset(&h, NULL); }
 static void case_lc_kernel_io_ring_setup(void) { uint8_t params[128] = {0}; enter(); (void)lc_kernel_io_ring_setup(0, params); }
 static void case_lc_kernel_io_ring_enter(void) { enter(); (void)lc_kernel_io_ring_enter(-1, 0, 0, 0); }
 static void case_lc_kernel_create_timer_fd(void) { enter(); (void)lc_kernel_create_timer_fd(LC_CLOCK_MONOTONIC, TFD_CLOEXEC); }
@@ -1220,6 +1227,8 @@ static const index_case cases[] = {
     CASE(lc_kernel_seccomp), CASE(lc_kernel_getuid), CASE(lc_kernel_setuid), CASE(lc_kernel_setgid),
     CASE(lc_kernel_setgroups), CASE(lc_kernel_io_ring_setup), CASE(lc_kernel_io_ring_enter),
     CASE(lc_kernel_setresuid), CASE(lc_kernel_setresgid),
+    CASE(lc_kernel_geteuid), CASE(lc_kernel_getgid), CASE(lc_kernel_getegid),
+    CASE(lc_kernel_capget), CASE(lc_kernel_capset),
     CASE(lc_kernel_create_timer_fd), CASE(lc_kernel_set_timer_fd), CASE(lc_kernel_send_thread_signal),
     CASE(lc_kernel_set_signal_stack), CASE(lc_kernel_create_event_fd),
     CASE(lc_kernel_sync_file), CASE(lc_kernel_renameat2),
