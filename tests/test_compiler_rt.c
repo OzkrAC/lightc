@@ -376,12 +376,28 @@ static void test_bf16_round_trip_every_pattern(void) {
     TEST_ASSERT_EQ(signalling, 126);
 }
 
+/* clang 18, CI's, compiles (__bf16)h of a _Float16 as a copy of its bits
+ * at -O0, and crashed at -O2 on this file while it held the cast; clang 21
+ * widens it to a float and narrows that, calling __extendhfsf2 and
+ * __truncsfbf2. The cast is checked with GCC and clang 21 on, and
+ * (__bf16)(float)h, which rounds once as a float holds every _Float16
+ * exactly, with every compiler. */
+#if defined(__clang__) && __clang_major__ < 21
+#  define HALF_TO_BF16_CAST_CHECKED 0
+#else
+#  define HALF_TO_BF16_CAST_CHECKED 1
+#endif
+
 static void test_half_to_bf16_every_pattern(void) {
     for (uint32_t i = 0; i < 65536; i++) {
         uint16_t h = (uint16_t)i;
         uint16_t want = reference_double_to_bf16(reference_half_to_double(h));
         EXPECT("__trunchfbf2", h, bf16_bits(__trunchfbf2(half_from(h))), want);
+        if (!half_is_signalling(h))
+            EXPECT("(__bf16)(float)h", h, bf16_bits((__bf16)(float)half_from(h)), want);
+#if HALF_TO_BF16_CAST_CHECKED
         EXPECT("(__bf16)h", h, bf16_bits((__bf16)half_from(h)), want);
+#endif
     }
     TEST_ASSERT_EQ(mismatches, 0);
 }
