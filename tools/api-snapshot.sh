@@ -3,8 +3,9 @@
 #
 # Writes the snapshot of lightc's public API that api/ holds: four files of
 # one item per line, each line meaningful alone, so that a diff of two
-# snapshots lists what changed between them, and an index of the public
-# functions with the system calls each makes.
+# snapshots lists what changed between them, an index of the public
+# functions with the system calls each makes, and the record of what each
+# release added, from api/features.txt.
 #
 #   symbols.txt         each global symbol liblightc.a defines, with its nm
 #                       type: "T lc_heap_allocate"
@@ -23,6 +24,10 @@
 #   syscalls.tsv        each public function and system call it makes, with
 #                       the arches where it does:
 #                       "lc_socket_accept<TAB>accept4<TAB>x86_64 aarch64"
+#   ADDED.md            a table of each function and type added since the
+#                       base release, by the release that added it, newest
+#                       first, and the LC_HAS_ macro of <lightc/version.h>
+#                       that covers it
 #
 # The public headers are every *.h under include/ but the syscall_nr.h
 # files, as in ci/headers.sh. The library's objects are those that the
@@ -94,6 +99,26 @@
 # makes it with or without NDEBUG there. tests/test_index.c checks both
 # claims by running the functions of the headers it covers.
 #
+# ADDED.md: api/features.txt, a source written by hand, lists the releases,
+# oldest first, the first of them the base, and the LC_HAS_ macros, each
+# with the release that added it and the functions and types it covers; its
+# comment gives the format and the rules. Before it writes anything, in
+# every mode, the tool checks that list, and fails with a line for each
+# fault, naming the function or macro: when a function or type that the
+# public headers declare and the base does not is on no line, or on two;
+# when a name on a line was not added in that line's release, as the
+# snapshots api/vNAME/ of that release and the one before show; and when
+# <lightc/version.h> alone does not define each macro as the number of its
+# release, or a public header defines an LC_HAS_ macro that the list lacks,
+# or one that version.h does not, as -E -dM shows on each arch, with and
+# without NDEBUG. It reads the
+# names of a snapshot's decls.txt from the text of its lines, and fails when
+# that reading gives a line of this tree another name than PARSE does, so a
+# new form of declaration cannot make a snapshot read wrong unseen. ADDED.md
+# has a row for each name of the list, by release, newest first, then by
+# macro: with the purpose of a function, as in index.md, and the declaration
+# of a type.
+#
 # The compiler gives the layout's numbers, which the psABI fixes, and the
 # symbol types. The text of decls.txt and of the field types is that of
 # lightc's headers, but after the preprocessor, so a macro of the compiler's
@@ -126,7 +151,8 @@
 #                                        so renaming a parameter or adding
 #                                        an attribute changes it too.
 # Run it after an intended change to the API and commit api/ with the
-# change. At a release, write the release's snapshot to api/vX.Y.Z with -o.
+# change. At a release, write the release's snapshot to api/vX.Y.Z with -o,
+# and give the release its date in api/features.txt.
 # It exits 1 when a check fails or when it cannot generate the snapshot.
 
 set -eu
@@ -140,7 +166,9 @@ CDPATH= cd -- "$(dirname -- "$0")/.."
 LC_ALL=C
 export LC_ALL
 
-FILES="symbols.txt decls.txt layout-x86_64.txt layout-aarch64.txt index.md syscalls.tsv"
+FILES="symbols.txt decls.txt layout-x86_64.txt layout-aarch64.txt index.md syscalls.tsv ADDED.md"
+# The files of api/ that the tool reads and does not write.
+SOURCES="features.txt"
 
 usage() {
     echo "usage: sh tools/api-snapshot.sh [-o DIR | -c DIR | -a DIR [BASELINE]]" >&2
@@ -1671,6 +1699,408 @@ END {
 }
 '
 
+# Reads the output of -E -dM and prints each LC_HAS_ macro as
+# "VARIANT\tSCOPE\tNAME\tVALUE".
+HAS_MACROS='
+$1 == "#define" && $2 ~ /^LC_HAS_/ {
+    value = $0
+    sub(/^#define[ \t]+[^ \t]+[ \t]*/, "", value)
+    print variant "\t" scope "\t" $2 "\t" value
+}
+'
+
+# Checks api/features.txt, and prints ADDED.md: what the comment at the top
+# says.
+FEATURES='
+# Reads, in this order: the decl lines of PARSE of every variant; the lines
+# of PURPOSE; the lines of HAS_MACROS of the variants named in "variants",
+# where SCOPE is "all" for every public header and "version" for
+# <lightc/version.h> alone; then api/features.txt. Reads the decls.txt of
+# the snapshot of each release that api/features.txt names. Prints ADDED.md,
+# or each fault on stderr, after "api-snapshot: ", and exits 1.
+
+function fault(key, msg) {
+    if (key in faulted) return
+    faulted[key] = 1
+    print "api-snapshot: " msg | "cat 1>&2"
+    nfault++
+}
+
+function is_ident(t) {
+    return t ~ /^[A-Za-z_][A-Za-z_0-9]*$/
+}
+
+# Text for a table cell: a | would end it.
+function cell(s) {
+    gsub(/\|/, "\\|", s)
+    return s
+}
+
+# "x86_64 with NDEBUG" for x86_64-with.
+function label(v,    p) {
+    split(v, p, "-")
+    return p[1] " " p[2] " NDEBUG"
+}
+
+# The number of release r, as <lightc/version.h> defines its macros: the
+# version as lc_version() gives it, times 100, plus the rc, or 99 for the
+# release itself. -1 when r is not X.Y.Z or X.Y.Z-rcN, with minor and patch
+# below 100 and N from 1 to 98.
+function release_number(r,    a, n) {
+    if (r !~ /^[0-9]+[.][0-9]+[.][0-9]+(-rc[0-9]+)?$/) return -1
+    n = split(r, a, /[.]|-rc/)
+    if (a[2] + 0 > 99 || a[3] + 0 > 99) return -1
+    if (n == 4 && (a[4] + 0 < 1 || a[4] + 0 > 98)) return -1
+    return (a[1] * 10000 + a[2] * 100 + a[3]) * 100 + (n == 4 ? a[4] + 0 : 99)
+}
+
+# What a declaration of PARSE declares, by its text: a function, an
+# enumerator or a type.
+function kind_of(t) {
+    if (t ~ /^(typedef )?enum( [A-Za-z_][A-Za-z_0-9]*)? [{]/) return "enumerator"
+    if (t ~ /[(]/ && t !~ /^typedef /) return "function"
+    return "type"
+}
+
+# The name that the text of a line of decls.txt, after "HEADER: ", declares,
+# as PARSE named it: the enumerator of an enum line, the tag of a struct, the
+# name before the first ( of a declarator or in (*name), else the last name.
+function decl_name(t,    s, i, d, c, n, best, p, q, w, k, nw) {
+    sub(/ # only .*$/, "", t)
+    # [[...]] attributes, and any string in them
+    while ((s = index(t, "[[")) > 0) {
+        d = 0
+        for (i = s; i <= length(t); i++) {
+            c = substr(t, i, 1)
+            if (c == "\"") {
+                for (i++; i <= length(t) && substr(t, i, 1) != "\""; i++)
+                    if (substr(t, i, 1) == "\\") i++
+                continue
+            }
+            if (c == "[") d++
+            else if (c == "]" && --d == 0) break
+        }
+        t = substr(t, 1, s - 1) substr(t, i + 1)
+    }
+    while ((s = index(t, "__attribute__((")) > 0) {
+        d = 0
+        for (i = s + 13; i <= length(t); i++) {
+            c = substr(t, i, 1)
+            if (c == "(") d++
+            else if (c == ")" && --d == 0) break
+        }
+        t = substr(t, 1, s - 1) substr(t, i + 1)
+    }
+    if (match(t, /^(typedef )?enum ([A-Za-z_][A-Za-z_0-9]* )?[{] [A-Za-z_][A-Za-z_0-9]*/)) {
+        n = substr(t, RSTART, RLENGTH)
+        sub(/^.*[{] /, "", n)
+        return n
+    }
+    if (t ~ /^(struct|union) [A-Za-z_][A-Za-z_0-9]*( [{] [.][.][.] [}])?;$/) {
+        split(t, w, " ")
+        sub(/;$/, "", w[2])
+        return w[2]
+    }
+    best = 0
+    p = t
+    q = 0
+    while (match(p, /[A-Za-z_][A-Za-z_0-9]*[(]/)) {
+        n = substr(p, RSTART, RLENGTH - 1)
+        if (!(n in not_declarator)) {
+            best = q + RSTART
+            break
+        }
+        q += RSTART + RLENGTH - 1
+        p = substr(p, RSTART + RLENGTH)
+    }
+    s = index(t, "(*")
+    if (s && (!best || s < best)) {
+        p = substr(t, s + 1)
+        sub(/^[* ]*((const|volatile|restrict) [* ]*)*/, "", p)
+        if (match(p, /^[A-Za-z_][A-Za-z_0-9]*/)) return substr(p, 1, RLENGTH)
+        return ""
+    }
+    if (best) {
+        p = substr(t, best)
+        match(p, /^[A-Za-z_][A-Za-z_0-9]*/)
+        return substr(p, 1, RLENGTH)
+    }
+    p = t
+    sub(/;$/, "", p)
+    # the bounds of an array, [N], at the end, without a bracket in a
+    # regular expression, which awks read differently
+    while (substr(p, length(p)) == "]") {
+        for (i = length(p); i > 0 && substr(p, i, 1) != "["; i--) {}
+        if (i == 0) break
+        p = substr(p, 1, i - 1)
+        sub(/ $/, "", p)
+    }
+    nw = split(p, w, /[^A-Za-z_0-9]+/)
+    for (k = nw; k >= 1; k--) if (is_ident(w[k])) return w[k]
+    return ""
+}
+
+# Reads the decls.txt of the snapshot of release k into in_snap[k, NAME],
+# and returns whether there is one.
+function read_snapshot(k,    file, line, got) {
+    file = "api/v" rel[k] "/decls.txt"
+    got = 0
+    while ((getline line < file) > 0) {
+        got = 1
+        in_snap[k, decl_name(substr(line, index(line, ": ") + 2))] = 1
+    }
+    close(file)
+    return got
+}
+
+# The macro a name alone would have: LC_HAS_SOCKET_OPEN for lc_socket_open.
+function macro_for(x) {
+    sub(/^lc_kernel_/, "", x)
+    sub(/^lc_/, "", x)
+    return "LC_HAS_" toupper(x)
+}
+
+BEGIN {
+    FS = "\t"
+    nfault = 0
+    split("__attribute__ _Atomic _Alignas alignas typeof __typeof__ typeof_unqual sizeof _Alignof alignof _Static_assert static_assert", list, " ")
+    for (i in list) not_declarator[list[i]] = 1
+    nv = split(variants, vlist, " ")
+    rank["function"] = 1
+    rank["type"] = 2
+    rank["enumerator"] = 3
+}
+
+FILENAME == ARGV[1] {
+    if ($1 != "decl") next
+    name = $3
+    if (!(name in decl_header)) {
+        order[++ndecl] = name
+        decl_header[name] = $2
+        decl_text[name] = $4
+        decl_kind[name] = kind_of($4)
+    } else if (decl_text[name] !~ /[{] [.][.][.] [}]/ && $4 ~ /[{] [.][.][.] [}]/) {
+        # Show the line with the body, not a typedef of its tag.
+        decl_header[name] = $2
+        decl_text[name] = $4
+    }
+    if (decl_name($4) != name)
+        fault("read" SUBSEP $2 SUBSEP $4, $2 ": cannot read the name in \"" $4 "\" as PARSE does, " name \
+            ": teach decl_name of FEATURES this form, or it may misread the snapshots")
+    next
+}
+
+FILENAME == ARGV[2] {
+    purpose[$1] = $2
+    next
+}
+
+FILENAME == ARGV[3] {
+    nrec++
+    rec_variant[nrec] = $1
+    rec_scope[nrec] = $2
+    rec_name[nrec] = $3
+    defined[$1, $2, $3] = $4
+    next
+}
+
+FILENAME == ARGV[4] {
+    line = $0
+    sub(/^[ \t]+/, "", line)
+    sub(/[ \t]+$/, "", line)
+    if (line == "" || line ~ /^#/) next
+    nf = split(line, f, /[ \t]+/)
+    where = "api/features.txt:" FNR
+    if (f[1] == "release") {
+        if (nf != 3) {
+            fault(where, where ": a release is a line release NAME DATE")
+        } else if (release_number(f[2]) < 0) {
+            fault(where, where ": " f[2] ": a release is X.Y.Z or X.Y.Z-rcN, with minor and patch below 100 and N from 1 to 98")
+        } else if (f[3] != "-" && f[3] !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) {
+            fault(where, where ": the date of " f[2] " is YYYY-MM-DD, or - for the next release")
+        } else if (f[2] in rel_index) {
+            fault(where, where ": release " f[2] " is on " rel_where[rel_index[f[2]]] " too")
+        } else {
+            rel[++nrel] = f[2]
+            rel_index[f[2]] = nrel
+            rel_date[nrel] = f[3]
+            rel_where[nrel] = where
+        }
+        next
+    }
+    if (f[1] !~ /^LC_HAS_[A-Z0-9_]+$/) {
+        fault(where, where ": " f[1] ": a line is a release or a macro, LC_HAS_ and then capitals, digits and _")
+        next
+    }
+    if (nf < 3) {
+        fault(where, where ": " f[1] " needs its release and the names it covers")
+        next
+    }
+    if (f[1] in mac_index) {
+        fault(where, where ": " f[1] " is on " mac_where[mac_index[f[1]]] " too")
+        next
+    }
+    mac[++nmac] = f[1]
+    mac_index[f[1]] = nmac
+    mac_rel[nmac] = f[2]
+    mac_where[nmac] = where
+    mac_n[nmac] = 0
+    for (i = 3; i <= nf; i++) {
+        if (f[i] in listed) {
+            fault(where SUBSEP f[i], where ": " f[i] " is on " mac_where[listed[f[i]]] " too")
+            continue
+        }
+        listed[f[i]] = nmac
+        mac_name[nmac, ++mac_n[nmac]] = f[i]
+    }
+    next
+}
+
+END {
+    # The releases, and the names of their snapshots.
+    if (nrel < 2)
+        fault("releases", "api/features.txt: list the base release and those after it, oldest first, each on a line release NAME DATE")
+    for (k = 1; k <= nrel; k++) {
+        number[k] = release_number(rel[k])
+        if (k > 1 && number[k] <= number[k - 1])
+            fault(rel_where[k], rel_where[k] ": " rel[k] " does not come after " rel[k - 1] ": list the releases oldest first")
+        snap[k] = read_snapshot(k)
+        if (rel_date[k] == "-" && (k == 1 || k < nrel))
+            fault(rel_where[k], rel_where[k] ": " rel[k] " has no date, which only the last release, the next one, may lack")
+        else if (!snap[k] && (k == 1 || rel_date[k] != "-"))
+            fault(rel_where[k], rel_where[k] ": api/v" rel[k] "/decls.txt is missing: write the snapshot of " rel[k] " with sh tools/api-snapshot.sh -o api/v" rel[k])
+    }
+
+    # Each macro: its release, the value that gives, and when each name came.
+    for (m = 1; m <= nmac; m++) {
+        r = mac_rel[m]
+        where = mac_where[m]
+        if (!(r in rel_index)) {
+            fault(where, where ": " mac[m] ": " r " is not a release of api/features.txt")
+            continue
+        }
+        k = rel_index[r]
+        if (k == 1) {
+            fault(where, where ": " mac[m] ": " r " is the base, whose names need no macro")
+            continue
+        }
+        value[mac[m]] = number[k]
+        for (j = 1; j <= mac_n[m]; j++) {
+            x = mac_name[m, j]
+            if (!(x in decl_header))
+                fault(where SUBSEP x, where ": " mac[m] " names " x ", which no public header declares")
+            else if ((k - 1, x) in in_snap)
+                fault(where SUBSEP x, where ": " x " was not added in " r ": api/v" rel[k - 1] "/decls.txt has it")
+            else if (snap[k] && !((k, x) in in_snap))
+                fault(where SUBSEP x, where ": " x " was not added in " r ": api/v" r "/decls.txt does not have it")
+        }
+    }
+
+    # Each function and type that the base lacks is on a line.
+    for (i = 1; i <= ndecl; i++) {
+        x = order[i]
+        if (decl_kind[x] == "enumerator" || ((1, x) in in_snap) || (x in listed)) continue
+        for (k = 2; k <= nrel && !((k, x) in in_snap); k++) {}
+        if (k <= nrel || rel_date[nrel] == "-") {
+            if (k > nrel) k = nrel
+            hint = "put it on the line of its family for " rel[k] " in api/features.txt, or on a line of its own, as \"" \
+                macro_for(x) " " rel[k] " " x "\", with #define " macro_for(x) " " number[k] \
+                " in <lightc/version.h> and X(" macro_for(x) ") in LIGHTC_OWN of tests/abi_check.c"
+        } else {
+            hint = "add the next release to api/features.txt, as \"release X.Y.Z-rcN -\", and put it on a line for it"
+        }
+        fault("unlisted" SUBSEP x, decl_header[x] ": " x ", a " decl_kind[x] " added since " rel[1] ", is under no LC_HAS_ macro: " hint)
+    }
+
+    # <lightc/version.h> alone defines each macro, as its number, and the
+    # public headers define no other.
+    for (m = 1; m <= nmac; m++) {
+        if (!(mac[m] in value)) continue
+        for (i = 1; i <= nv; i++) {
+            v = vlist[i]
+            if (!((v, "version", mac[m]) in defined))
+                fault("undefined" SUBSEP mac[m], "<lightc/version.h> does not define " mac[m] ", of " mac_where[m] ", " \
+                    label(v) ": add #define " mac[m] " " value[mac[m]])
+            else if (defined[v, "version", mac[m]] != value[mac[m]] "")
+                fault("value" SUBSEP mac[m], "<lightc/version.h> defines " mac[m] " as " defined[v, "version", mac[m]] ", " \
+                    label(v) ", where " mac_where[m] " gives " mac_rel[m] ", " value[mac[m]])
+        }
+    }
+    for (i = 1; i <= nrec; i++) {
+        x = rec_name[i]
+        if ((rec_variant[i], "version", x) in defined) {
+            if (!(x in mac_index))
+                fault("unknown" SUBSEP x, "<lightc/version.h> defines " x ", which api/features.txt does not list")
+        } else {
+            fault("elsewhere" SUBSEP x, "a public header other than <lightc/version.h> defines " x \
+                (x in mac_index ? "" : ", which api/features.txt does not list") \
+                ": only <lightc/version.h>, which every header includes, defines the LC_HAS_ macros")
+        }
+    }
+
+    if (nfault) exit 1
+
+    # ADDED.md
+    for (m = 1; m <= nmac; m++) {
+        k = rel_index[mac_rel[m]]
+        nmacros[k]++
+        for (j = 1; j <= mac_n[m]; j++) {
+            x = mac_name[m, j]
+            count[k, decl_kind[x]]++
+            nrow[k]++
+            row_key[k, nrow[k]] = mac[m] "\t" rank[decl_kind[x]] "\t" decl_header[x] "\t" x
+            if (decl_kind[x] == "function")
+                what = cell(purpose[x])
+            else
+                what = (decl_kind[x] == "type" ? "Type: `" : "Enumerator: `") cell(decl_text[x]) "`"
+            row[k, nrow[k]] = "| `" mac[m] "` | `" x "` | `" decl_header[x] "` | " what " |"
+        }
+    }
+    print "# What each release added"
+    print ""
+    print "Every public function and type added to lightc since " rel[1] ", by the release that added it, newest first, with the `LC_HAS_` macro of `<lightc/version.h>` that covers it. `sh tools/api-snapshot.sh` writes this file from `api/features.txt`, the list of those macros, and from the public headers, and `ninja api-check` fails when it differs from the tree, so do not edit it by hand: change `api/features.txt` or the header, and regenerate it. The comment at the top of `api/features.txt` says how a function or a type gets its macro."
+    print ""
+    print "- **Macro:** defined when the headers have every function and type of its rows, as the number of its release: the version as `lc_version()` gives it, times 100, plus the release candidate, or 99 for the release itself, so 0.2.0-rc2 is 20002. Once its release is out, a macro keeps its value and its rows and is never removed, so `#ifdef LC_HAS_PIDFD` means the same in every later lightc. Test it with `#ifdef` or `defined()`: `#if` works too, but `-Wundef` warns of it in a lightc too old to define it."
+    print "- **Purpose:** of a function, the first sentence of the comment above its declaration, as in `index.md`; of a type, its declaration, as in `decls.txt`."
+    print ""
+    print "| Release | Date | Number | Macros | Functions | Types |"
+    print "| --- | --- | --- | --- | --- | --- |"
+    for (k = nrel; k >= 2; k--) {
+        print "| " rel[k] " | " (rel_date[k] == "-" ? "not out yet" : rel_date[k]) " | " number[k] " | " \
+            (nmacros[k] + 0) " | " (count[k, "function"] + 0) " | " (count[k, "type"] + 0) " |"
+        all_m += nmacros[k]
+        all_f += count[k, "function"]
+        all_t += count[k, "type"]
+    }
+    print "| All | | | " (all_m + 0) " | " (all_f + 0) " | " (all_t + 0) " |"
+    for (k = nrel; k >= 2; k--) {
+        print ""
+        if (rel_date[k] == "-")
+            print "## " rel[k] ", not out yet"
+        else
+            print "## " rel[k] ", " rel_date[k]
+        print ""
+        if (rel_date[k] == "-")
+            print "What the tree has added since " rel[k - 1] ". Until " rel[k] " is out, its macros may still change."
+        else
+            print "What " rel[k] " added to " rel[k - 1] "."
+        if (!nrow[k]) continue
+        print ""
+        print "| Macro | Name | Header | Purpose |"
+        print "| --- | --- | --- | --- |"
+        # Sorted by key: insertion sort.
+        n = nrow[k]
+        for (i = 1; i <= n; i++) idx[i] = i
+        for (i = 2; i <= n; i++) {
+            j = idx[i]
+            for (p = i - 1; p >= 1 && row_key[k, idx[p]] > row_key[k, j]; p--) idx[p + 1] = idx[p]
+            idx[p + 1] = j
+        }
+        for (i = 1; i <= n; i++) print row[k, idx[i]]
+    }
+}
+'
+
 # --- Generate ---
 
 headers=$(find include -name '*.h' ! -path 'include/lightc/arch/*/syscall_nr.h' | LC_ALL=C sort)
@@ -1681,6 +2111,10 @@ fi
 for header in $headers; do
     printf '#include <%s>\n' "${header#include/}"
 done > "$work/headers.c"
+# The LC_HAS_ macros of api/features.txt: those of <lightc/version.h> alone,
+# and those of every public header, in each variant.
+printf '#include <lightc/version.h>\n' > "$work/version.c"
+: > "$work/macros"
 
 tab=$(printf '\t')
 variants="x86_64/with x86_64/without aarch64/with aarch64/without"
@@ -1708,6 +2142,12 @@ for arch in x86_64 aarch64; do
         $cc $flags -E "$work/headers.c" -o "$work/$v.i"
         awk "$PARSE" "$work/$v.i" > "$work/$v.parsed"
         awk -F "$tab" '$1 == "decl" { print $2 " " $3 "\t" $2 ": " $4 }' "$work/$v.parsed" > "$work/decls.$v"
+
+        # The LC_HAS_ macros, for ADDED.md
+        $cc $flags -E -dM "$work/headers.c" -o "$work/$v.dM"
+        $cc $flags -E -dM "$work/version.c" -o "$work/$v.version.dM"
+        awk -v variant="$v" -v scope=all "$HAS_MACROS" "$work/$v.dM" >> "$work/macros"
+        awk -v variant="$v" -v scope=version "$HAS_MACROS" "$work/$v.version.dM" >> "$work/macros"
 
         # layout-ARCH.txt
         {
@@ -1811,6 +2251,17 @@ EOF
     awk -F "$tab" '$1 == "T"' "$work/index.lines" | sort | cut -f 3-
 } > "$work/out/syscalls.tsv"
 
+# ADDED.md, once api/features.txt holds for this tree.
+if [ ! -f api/features.txt ]; then
+    echo "api-snapshot: api/features.txt, the list of the LC_HAS_ macros, is missing" >&2
+    exit 1
+fi
+if ! awk -v variants="x86_64-with x86_64-without aarch64-with aarch64-without" "$FEATURES" \
+        "$work/all.parsed" "$work/purpose" "$work/macros" api/features.txt > "$work/out/ADDED.md"; then
+    echo "api-snapshot: api/features.txt does not hold for this tree; the comment at its top says what each line takes" >&2
+    exit 1
+fi
+
 for f in $FILES; do
     if [ ! -s "$work/out/$f" ]; then
         echo "api-snapshot: $f came out empty" >&2
@@ -1843,7 +2294,7 @@ case "$mode" in
         done
         for f in api/*.txt api/*.md api/*.tsv; do
             [ -f "$f" ] || continue
-            case " $FILES " in
+            case " $FILES $SOURCES " in
                 *" ${f#api/} "*) ;;
                 *) echo "$f is not a file of the snapshot"; differ=1 ;;
             esac

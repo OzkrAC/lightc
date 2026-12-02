@@ -940,6 +940,13 @@ build regress-pending: run_regress_pending${REGRESS_PENDING} | tests/run.sh test
 # the API on purpose, is out, and until then CI does not run it. Neither
 # uses what ninja builds: the tool compiles what it reads for both arches,
 # with GCC for each, the same in every mode.
+#
+# Both first check api/features.txt, the list of the LC_HAS_ macros of
+# <lightc/version.h>, which is written by hand: each function and type
+# added since 0.1.1 is on one line, dated by the release snapshots, and
+# version.h defines each macro as its release number. So ninja api-check
+# fails, naming the function, when one is added under no macro; and
+# api/ADDED.md, what each release added, is one of the files it compares.
 rule api_snapshot
   command = sh tools/api-snapshot.sh \$how \$builddir/api
   pool = console

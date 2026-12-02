@@ -10,6 +10,8 @@ A program on lightc loads nothing at run time: no NSS or gconv modules, which ma
 
 `api/index.md` lists every public function, one row each: its header, signature and purpose, how it reports an error, its layer, the system calls it can make and whether the child of a raw clone can call it. `api/syscalls.tsv` lists the same system calls, one line per function and call, so `grep accept4 api/syscalls.tsv` finds every function that makes accept4. Both are generated, so they are always current, and `test_index` runs the functions of the main headers under a seccomp filter of just those calls, to check them.
 
+`api/features.txt` lists the `LC_HAS_` macros of `<lightc/version.h>`, one line each: the macro, the release that added it and the functions and types it covers, for every one added since 0.1.1. A program that must build against an older lightc keeps its own copy of a call under `#ifndef LC_HAS_PIDFD` and deletes it once its lightc defines the macro.
+
 When lightc lacks something general, add it to lightc rather than to the program that needs it.
 
 ## Conventions
@@ -66,4 +68,5 @@ The other checks CI runs: `sh ci/headers.sh` compiles each public header alone, 
 ## How a change lands
 
 - **Generated files.** Commit `api/` and the files `tools/gensyscalls.sh` writes with the change that needs them.
+- **Feature macros.** A new public function or type goes on a line of `api/features.txt`: on its family's line when that line's release is the next one, else on a line of its own for the next release, whose macro `<lightc/version.h>` then defines as that release's number and `LIGHTC_OWN` in `tests/abi_check.c` lists. Until it is, `sh tools/api-snapshot.sh` fails, naming the function and the lines to add; then it writes ADDED.md, the record of what each release added, into `api/` with the rest.
 - **CHANGELOG.** A change that users can see gets an entry in the Unreleased section of `CHANGELOG.md`.

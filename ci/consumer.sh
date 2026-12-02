@@ -20,6 +20,12 @@
 #     with the installed headers must load and run;
 #   - a call to a deprecated function, lc_socket_create, must warn, with the
 #     message that names its replacement, and still build;
+#   - a program that tests #if LC_HAS_SOCKET_OPEN and keeps its own copy
+#     of the call otherwise, as lightbox does, must see the macro through
+#     <lightc/socket.h> alone, as 20001, the number of 0.2.0-rc1 that it
+#     keeps for good, and build with -Wundef -Werror, take the branch that
+#     calls lc_socket_open, and run; one that includes <lightc/version.h>
+#     alone must see it too;
 #   - the Cflags must give -fno-math-errno, and tests/test_math_builtins.c,
 #     which calls each math builtin that GCC may turn into a call to a
 #     standard name such as floorf, must link and pass at -O0 and -O2, with
@@ -305,6 +311,53 @@ grep -q "lc_socket_create.*deprecated.*lc_socket_open" "$work/deprecated.log" ||
 }
 "$work/deprecated" || fail "the program that calls lc_socket_create did not run"
 echo "ok: a call to lc_socket_create warns that it is deprecated, and builds"
+
+# --- A feature macro: LC_HAS_SOCKET_OPEN picks lightc's call over a copy ---
+
+# The copy stands for lightbox's own: the branch is taken by the macro, so
+# a lightc without lc_socket_open would build the copy instead.
+cat > "$work/feature.c" << 'EOF'
+#include <lightc/socket.h>
+
+#if LC_HAS_SOCKET_OPEN
+static lc_result open_socket(int32_t family, int32_t type) {
+    return lc_socket_open(family, type, 0);
+}
+static const int used_lightc = 1;
+#else
+#include <lightc/syscall.h>
+static lc_result open_socket(int32_t family, int32_t type) {
+    /* 02000000: SOCK_CLOEXEC */
+    return lc_result_from_sysret(lc_syscall3(SYS_socket, family, type | 02000000, 0));
+}
+static const int used_lightc = 0;
+#endif
+
+_Static_assert(LC_HAS_SOCKET_OPEN == 20001, "LC_HAS_SOCKET_OPEN is not 20001, 0.2.0-rc1");
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv; (void)envp;
+    if (!used_lightc) return 2;
+    lc_result r = open_socket(LC_AF_UNIX, LC_SOCK_STREAM);
+    if (r.error) return 1;
+    lc_socket_close((int32_t)r.value);
+    return 0;
+}
+EOF
+$CC $cstd $cflags -Wundef -Werror "$work/feature.c" $libs -o "$work/feature" 2> "$work/feature.log" ||
+    { cat "$work/feature.log"; fail "a program that tests #if LC_HAS_SOCKET_OPEN did not build with the installed headers"; }
+status=0
+"$work/feature" || status=$?
+[ "$status" -eq 0 ] || fail "the program that tests #if LC_HAS_SOCKET_OPEN exited with status $status"
+cat > "$work/feature_version.c" << 'EOF'
+#include <lightc/version.h>
+#ifndef LC_HAS_SOCKET_OPEN
+#error "<lightc/version.h> alone does not define LC_HAS_SOCKET_OPEN"
+#endif
+EOF
+$CC $cstd $cflags -c "$work/feature_version.c" -o "$work/feature_version.o" ||
+    fail "the installed <lightc/version.h> alone does not define LC_HAS_SOCKET_OPEN"
+echo "ok: #if LC_HAS_SOCKET_OPEN, 20001, takes lc_socket_open over a copy with the installed headers, and runs"
 
 # --- Math: -fno-math-errno, and each builtin GCC may call links ---
 

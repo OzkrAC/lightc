@@ -536,6 +536,44 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
     X(LC_ABI_TAG)                                                           \
+    /* <lightc/version.h>: the feature macros, one for each line of         \
+     * api/features.txt, each the number of the release that added what     \
+     * it covers */                                                         \
+    X(LC_HAS_ASYNC_FLUSH_EX) X(LC_HAS_ASYNC_WAIT_EX)                        \
+    X(LC_HAS_ASYNC_SUBMIT_SEND) X(LC_HAS_ASYNC_SUBMIT_RECEIVE)              \
+    X(LC_HAS_FORMAT_LENGTH) X(LC_HAS_SOCKET_OPEN)                           \
+    X(LC_HAS_SOCKET_ACCEPT_FLAGS) X(LC_HAS_SOCKET_GET_OPTION)               \
+    X(LC_HAS_SOCKET_SET_OPTION) X(LC_HAS_SOCKET_SEND_TO_SOCKADDR)           \
+    X(LC_HAS_SOCKET_RECEIVE_FROM_SOCKADDR) X(LC_HAS_GETSOCKNAME)            \
+    X(LC_HAS_CLOCK_SLEEP) X(LC_HAS_TIME_NOW_NS) X(LC_HAS_TIME_SLEEP_UNTIL)  \
+    X(LC_HAS_LIO_LOOP_ERROR) X(LC_HAS_ASSERT) X(LC_HAS_ASYNC_RING_FD)       \
+    X(LC_HAS_CPU_FEATURES) X(LC_HAS_EVENT_FD) X(LC_HAS_POLL)                \
+    X(LC_HAS_FORMAT_ARGS) X(LC_HAS_FILE_STAT)                               \
+    X(LC_HAS_FILE_WRITE_ALL_FLAGS) X(LC_HAS_FILE_WRITE_ALL_AT)              \
+    X(LC_HAS_FILE_SYNC_PARENT) X(LC_HAS_FILE_EXISTS)                        \
+    X(LC_HAS_FILE_IS_DIRECTORY) X(LC_HAS_DIRECTORY_IS_EMPTY)                \
+    X(LC_HAS_DIRECTORY_CREATE_ALL) X(LC_HAS_FILE_REMOVE_DURABLE)            \
+    X(LC_HAS_OPENAT_IN) X(LC_HAS_DIRECTORY_WALK) X(LC_HAS_FILE_MAP)         \
+    X(LC_HAS_ATFORK) X(LC_HAS_EXIT_BY_SIGNAL)                               \
+    X(LC_HAS_LIFECYCLE_ENABLE_SHUTDOWN_SIGNALS_EX)                          \
+    X(LC_HAS_LIFECYCLE_SHUTDOWN_FD) X(LC_HAS_MATH) X(LC_HAS_STARTUP_DATA)   \
+    X(LC_HAS_NETLINK) X(LC_HAS_PARSE) X(LC_HAS_PATH) X(LC_HAS_PROBE)        \
+    X(LC_HAS_PIDFD) X(LC_HAS_PROCESS_WAIT) X(LC_HAS_PROCESS_SPAWN)          \
+    X(LC_HAS_CLOSE_RANGE) X(LC_HAS_PROC_PATH) X(LC_HAS_PROCESS_START_TIME)  \
+    X(LC_HAS_RANDOM) X(LC_HAS_SIGNAL_ACTION) X(LC_HAS_SIGNAL_SET)           \
+    X(LC_HAS_SIGNAL_FD) X(LC_HAS_ON_CRASH_INFO) X(LC_HAS_STRING_COPY)       \
+    X(LC_HAS_STRING_HAS_CONTROL) X(LC_HAS_SEND_THREAD_SIGNAL)               \
+    X(LC_HAS_SET_SIGNAL_STACK) X(LC_HAS_WAIT_FOR_SIGNAL) X(LC_HAS_FCHMOD)   \
+    X(LC_HAS_FCHDIR) X(LC_HAS_CHROOT) X(LC_HAS_LINKAT) X(LC_HAS_UTIMENSAT)  \
+    X(LC_HAS_UMASK) X(LC_HAS_FLOCK) X(LC_HAS_STATFS) X(LC_HAS_MEMFD_CREATE) \
+    X(LC_HAS_EXECVEAT) X(LC_HAS_FCNTL) X(LC_HAS_SYNC_FILE)                  \
+    X(LC_HAS_RENAMEAT2) X(LC_HAS_OPENAT2) X(LC_HAS_MOUNT_API)               \
+    X(LC_HAS_SETRESUID) X(LC_HAS_SETRESGID) X(LC_HAS_THREAD_JOIN_RESULT)    \
+    X(LC_HAS_THREAD_MIN_STACK_SIZE)                                         \
+    X(LC_HAS_TLS_KEY_CREATE_WITH_DESTRUCTOR) X(LC_HAS_TIMER_FD)             \
+    X(LC_HAS_TIME_MONOTONIC_MS) X(LC_HAS_TIME_BOOTTIME_MS) X(LC_HAS_USERNS) \
+    X(LC_HAS_LIO_LOOP_CREATE_EX) X(LC_HAS_CAPABILITIES) X(LC_HAS_GETEUID)   \
+    X(LC_HAS_GETGID) X(LC_HAS_GETEGID) X(LC_HAS_FXATTR)                     \
     /* <lightc/heap.h> and <lightc/memory.h> */                             \
     X(LC_STATS)                                                             \
     /* <lightc/memory.h> */                                                 \
