@@ -4,6 +4,7 @@ lc_arena_create	mmap	x86_64 aarch64
 lc_arena_destroy	munmap	x86_64 aarch64
 lc_array_destroy	arch_prctl	x86_64
 lc_array_destroy	exit_group	x86_64 aarch64
+lc_array_destroy	futex	x86_64 aarch64
 lc_array_destroy	gettid	x86_64 aarch64
 lc_array_destroy	madvise	x86_64 aarch64
 lc_array_destroy	mmap	x86_64 aarch64
@@ -11,6 +12,7 @@ lc_array_destroy	munmap	x86_64 aarch64
 lc_array_destroy	write	x86_64 aarch64
 lc_array_insert	arch_prctl	x86_64
 lc_array_insert	exit_group	x86_64 aarch64
+lc_array_insert	futex	x86_64 aarch64
 lc_array_insert	gettid	x86_64 aarch64
 lc_array_insert	madvise	x86_64 aarch64
 lc_array_insert	mmap	x86_64 aarch64
@@ -18,6 +20,7 @@ lc_array_insert	munmap	x86_64 aarch64
 lc_array_insert	write	x86_64 aarch64
 lc_array_push	arch_prctl	x86_64
 lc_array_push	exit_group	x86_64 aarch64
+lc_array_push	futex	x86_64 aarch64
 lc_array_push	gettid	x86_64 aarch64
 lc_array_push	madvise	x86_64 aarch64
 lc_array_push	mmap	x86_64 aarch64
@@ -25,6 +28,7 @@ lc_array_push	munmap	x86_64 aarch64
 lc_array_push	write	x86_64 aarch64
 lc_array_reserve	arch_prctl	x86_64
 lc_array_reserve	exit_group	x86_64 aarch64
+lc_array_reserve	futex	x86_64 aarch64
 lc_array_reserve	gettid	x86_64 aarch64
 lc_array_reserve	madvise	x86_64 aarch64
 lc_array_reserve	mmap	x86_64 aarch64
@@ -36,6 +40,7 @@ lc_async_peek	io_uring_enter	x86_64 aarch64
 lc_async_ring_create	arch_prctl	x86_64
 lc_async_ring_create	close	x86_64 aarch64
 lc_async_ring_create	exit_group	x86_64 aarch64
+lc_async_ring_create	futex	x86_64 aarch64
 lc_async_ring_create	getpid	x86_64 aarch64
 lc_async_ring_create	gettid	x86_64 aarch64
 lc_async_ring_create	io_uring_setup	x86_64 aarch64
@@ -46,6 +51,7 @@ lc_async_ring_create	write	x86_64 aarch64
 lc_async_ring_destroy	arch_prctl	x86_64
 lc_async_ring_destroy	close	x86_64 aarch64
 lc_async_ring_destroy	exit_group	x86_64 aarch64
+lc_async_ring_destroy	futex	x86_64 aarch64
 lc_async_ring_destroy	getpid	x86_64 aarch64
 lc_async_ring_destroy	gettid	x86_64 aarch64
 lc_async_ring_destroy	madvise	x86_64 aarch64
@@ -82,6 +88,7 @@ lc_condvar_signal	futex	x86_64 aarch64
 lc_condvar_wait	futex	x86_64 aarch64
 lc_coroutine_create	arch_prctl	x86_64
 lc_coroutine_create	exit_group	x86_64 aarch64
+lc_coroutine_create	futex	x86_64 aarch64
 lc_coroutine_create	gettid	x86_64 aarch64
 lc_coroutine_create	mmap	x86_64 aarch64
 lc_coroutine_create	mprotect	x86_64 aarch64
@@ -89,6 +96,7 @@ lc_coroutine_create	munmap	x86_64 aarch64
 lc_coroutine_create	write	x86_64 aarch64
 lc_coroutine_yield	arch_prctl	x86_64
 lc_coroutine_yield	exit_group	x86_64 aarch64
+lc_coroutine_yield	futex	x86_64 aarch64
 lc_coroutine_yield	gettid	x86_64 aarch64
 lc_coroutine_yield	mmap	x86_64 aarch64
 lc_coroutine_yield	write	x86_64 aarch64
@@ -106,6 +114,7 @@ lc_directory_open	openat	x86_64 aarch64
 lc_directory_walk	arch_prctl	x86_64
 lc_directory_walk	close	x86_64 aarch64
 lc_directory_walk	exit_group	x86_64 aarch64
+lc_directory_walk	futex	x86_64 aarch64
 lc_directory_walk	getdents64	x86_64 aarch64
 lc_directory_walk	gettid	x86_64 aarch64
 lc_directory_walk	madvise	x86_64 aarch64
@@ -143,6 +152,7 @@ lc_file_map	statx	x86_64 aarch64
 lc_file_read_all	arch_prctl	x86_64
 lc_file_read_all	close	x86_64 aarch64
 lc_file_read_all	exit_group	x86_64 aarch64
+lc_file_read_all	futex	x86_64 aarch64
 lc_file_read_all	gettid	x86_64 aarch64
 lc_file_read_all	lseek	x86_64 aarch64
 lc_file_read_all	madvise	x86_64 aarch64
@@ -187,6 +197,7 @@ lc_format_print_line	write	x86_64 aarch64
 lc_free_pages	munmap	x86_64 aarch64
 lc_hashmap_destroy	arch_prctl	x86_64
 lc_hashmap_destroy	exit_group	x86_64 aarch64
+lc_hashmap_destroy	futex	x86_64 aarch64
 lc_hashmap_destroy	gettid	x86_64 aarch64
 lc_hashmap_destroy	madvise	x86_64 aarch64
 lc_hashmap_destroy	mmap	x86_64 aarch64
@@ -194,6 +205,7 @@ lc_hashmap_destroy	munmap	x86_64 aarch64
 lc_hashmap_destroy	write	x86_64 aarch64
 lc_hashmap_remove	arch_prctl	x86_64
 lc_hashmap_remove	exit_group	x86_64 aarch64
+lc_hashmap_remove	futex	x86_64 aarch64
 lc_hashmap_remove	gettid	x86_64 aarch64
 lc_hashmap_remove	madvise	x86_64 aarch64
 lc_hashmap_remove	mmap	x86_64 aarch64
@@ -201,6 +213,7 @@ lc_hashmap_remove	munmap	x86_64 aarch64
 lc_hashmap_remove	write	x86_64 aarch64
 lc_hashmap_set	arch_prctl	x86_64
 lc_hashmap_set	exit_group	x86_64 aarch64
+lc_hashmap_set	futex	x86_64 aarch64
 lc_hashmap_set	gettid	x86_64 aarch64
 lc_hashmap_set	madvise	x86_64 aarch64
 lc_hashmap_set	mmap	x86_64 aarch64
@@ -208,6 +221,7 @@ lc_hashmap_set	munmap	x86_64 aarch64
 lc_hashmap_set	write	x86_64 aarch64
 lc_heap_allocate	arch_prctl	x86_64
 lc_heap_allocate	exit_group	x86_64 aarch64
+lc_heap_allocate	futex	x86_64 aarch64
 lc_heap_allocate	gettid	x86_64 aarch64
 lc_heap_allocate	madvise	x86_64 aarch64
 lc_heap_allocate	mmap	x86_64 aarch64
@@ -215,6 +229,7 @@ lc_heap_allocate	munmap	x86_64 aarch64
 lc_heap_allocate	write	x86_64 aarch64
 lc_heap_allocate_zeroed	arch_prctl	x86_64
 lc_heap_allocate_zeroed	exit_group	x86_64 aarch64
+lc_heap_allocate_zeroed	futex	x86_64 aarch64
 lc_heap_allocate_zeroed	gettid	x86_64 aarch64
 lc_heap_allocate_zeroed	madvise	x86_64 aarch64
 lc_heap_allocate_zeroed	mmap	x86_64 aarch64
@@ -222,13 +237,16 @@ lc_heap_allocate_zeroed	munmap	x86_64 aarch64
 lc_heap_allocate_zeroed	write	x86_64 aarch64
 lc_heap_free	arch_prctl	x86_64
 lc_heap_free	exit_group	x86_64 aarch64
+lc_heap_free	futex	x86_64 aarch64
 lc_heap_free	gettid	x86_64 aarch64
 lc_heap_free	madvise	x86_64 aarch64
 lc_heap_free	mmap	x86_64 aarch64
 lc_heap_free	munmap	x86_64 aarch64
 lc_heap_free	write	x86_64 aarch64
+lc_heap_get_stats	futex	x86_64 aarch64
 lc_heap_reallocate	arch_prctl	x86_64
 lc_heap_reallocate	exit_group	x86_64 aarch64
+lc_heap_reallocate	futex	x86_64 aarch64
 lc_heap_reallocate	gettid	x86_64 aarch64
 lc_heap_reallocate	madvise	x86_64 aarch64
 lc_heap_reallocate	mmap	x86_64 aarch64
@@ -236,6 +254,7 @@ lc_heap_reallocate	munmap	x86_64 aarch64
 lc_heap_reallocate	write	x86_64 aarch64
 lc_heap_tls_slots	arch_prctl	x86_64
 lc_heap_tls_slots	exit_group	x86_64 aarch64
+lc_heap_tls_slots	futex	x86_64 aarch64
 lc_heap_tls_slots	gettid	x86_64 aarch64
 lc_heap_tls_slots	mmap	x86_64 aarch64
 lc_heap_tls_slots	write	x86_64 aarch64
@@ -247,6 +266,7 @@ lc_kernel_chroot	chroot	x86_64 aarch64
 lc_kernel_clock_sleep	clock_nanosleep	x86_64 aarch64
 lc_kernel_clone	clone	x86_64 aarch64
 lc_kernel_clone	exit_group	x86_64 aarch64
+lc_kernel_clone	futex	x86_64 aarch64
 lc_kernel_clone	gettid	x86_64 aarch64
 lc_kernel_clone	madvise	x86_64 aarch64
 lc_kernel_clone	munmap	x86_64 aarch64
@@ -278,6 +298,7 @@ lc_kernel_flistxattr	flistxattr	x86_64 aarch64
 lc_kernel_flock	flock	x86_64 aarch64
 lc_kernel_fork	clone	x86_64 aarch64
 lc_kernel_fork	exit_group	x86_64 aarch64
+lc_kernel_fork	futex	x86_64 aarch64
 lc_kernel_fork	gettid	x86_64 aarch64
 lc_kernel_fork	madvise	x86_64 aarch64
 lc_kernel_fork	munmap	x86_64 aarch64
@@ -359,6 +380,7 @@ lc_kernel_write_all	write	x86_64 aarch64
 lc_kernel_write_bytes	write	x86_64 aarch64
 lc_library_close	arch_prctl	x86_64
 lc_library_close	exit_group	x86_64 aarch64
+lc_library_close	futex	x86_64 aarch64
 lc_library_close	gettid	x86_64 aarch64
 lc_library_close	madvise	x86_64 aarch64
 lc_library_close	mmap	x86_64 aarch64
@@ -367,6 +389,7 @@ lc_library_close	write	x86_64 aarch64
 lc_library_open	arch_prctl	x86_64
 lc_library_open	close	x86_64 aarch64
 lc_library_open	exit_group	x86_64 aarch64
+lc_library_open	futex	x86_64 aarch64
 lc_library_open	gettid	x86_64 aarch64
 lc_library_open	lseek	x86_64 aarch64
 lc_library_open	madvise	x86_64 aarch64
@@ -527,6 +550,7 @@ lc_random_bytes	getrandom	x86_64 aarch64
 lc_random_hex	getrandom	x86_64 aarch64
 lc_reader_create	arch_prctl	x86_64
 lc_reader_create	exit_group	x86_64 aarch64
+lc_reader_create	futex	x86_64 aarch64
 lc_reader_create	gettid	x86_64 aarch64
 lc_reader_create	madvise	x86_64 aarch64
 lc_reader_create	mmap	x86_64 aarch64
@@ -534,6 +558,7 @@ lc_reader_create	munmap	x86_64 aarch64
 lc_reader_create	write	x86_64 aarch64
 lc_reader_destroy	arch_prctl	x86_64
 lc_reader_destroy	exit_group	x86_64 aarch64
+lc_reader_destroy	futex	x86_64 aarch64
 lc_reader_destroy	gettid	x86_64 aarch64
 lc_reader_destroy	madvise	x86_64 aarch64
 lc_reader_destroy	mmap	x86_64 aarch64
@@ -544,6 +569,7 @@ lc_reader_read_bytes	read	x86_64 aarch64
 lc_reader_read_line	read	x86_64 aarch64
 lc_ringbuf_create	arch_prctl	x86_64
 lc_ringbuf_create	exit_group	x86_64 aarch64
+lc_ringbuf_create	futex	x86_64 aarch64
 lc_ringbuf_create	gettid	x86_64 aarch64
 lc_ringbuf_create	madvise	x86_64 aarch64
 lc_ringbuf_create	mmap	x86_64 aarch64
@@ -551,6 +577,7 @@ lc_ringbuf_create	munmap	x86_64 aarch64
 lc_ringbuf_create	write	x86_64 aarch64
 lc_ringbuf_destroy	arch_prctl	x86_64
 lc_ringbuf_destroy	exit_group	x86_64 aarch64
+lc_ringbuf_destroy	futex	x86_64 aarch64
 lc_ringbuf_destroy	gettid	x86_64 aarch64
 lc_ringbuf_destroy	madvise	x86_64 aarch64
 lc_ringbuf_destroy	mmap	x86_64 aarch64
@@ -562,6 +589,7 @@ lc_rwlock_write_lock	futex	x86_64 aarch64
 lc_rwlock_write_unlock	futex	x86_64 aarch64
 lc_scheduler_create	arch_prctl	x86_64
 lc_scheduler_create	exit_group	x86_64 aarch64
+lc_scheduler_create	futex	x86_64 aarch64
 lc_scheduler_create	gettid	x86_64 aarch64
 lc_scheduler_create	madvise	x86_64 aarch64
 lc_scheduler_create	mmap	x86_64 aarch64
@@ -569,6 +597,7 @@ lc_scheduler_create	munmap	x86_64 aarch64
 lc_scheduler_create	write	x86_64 aarch64
 lc_scheduler_create_with_capacity	arch_prctl	x86_64
 lc_scheduler_create_with_capacity	exit_group	x86_64 aarch64
+lc_scheduler_create_with_capacity	futex	x86_64 aarch64
 lc_scheduler_create_with_capacity	gettid	x86_64 aarch64
 lc_scheduler_create_with_capacity	madvise	x86_64 aarch64
 lc_scheduler_create_with_capacity	mmap	x86_64 aarch64
@@ -576,6 +605,7 @@ lc_scheduler_create_with_capacity	munmap	x86_64 aarch64
 lc_scheduler_create_with_capacity	write	x86_64 aarch64
 lc_scheduler_destroy	arch_prctl	x86_64
 lc_scheduler_destroy	exit_group	x86_64 aarch64
+lc_scheduler_destroy	futex	x86_64 aarch64
 lc_scheduler_destroy	gettid	x86_64 aarch64
 lc_scheduler_destroy	madvise	x86_64 aarch64
 lc_scheduler_destroy	mmap	x86_64 aarch64
@@ -583,6 +613,7 @@ lc_scheduler_destroy	munmap	x86_64 aarch64
 lc_scheduler_destroy	write	x86_64 aarch64
 lc_scheduler_run	arch_prctl	x86_64
 lc_scheduler_run	exit_group	x86_64 aarch64
+lc_scheduler_run	futex	x86_64 aarch64
 lc_scheduler_run	gettid	x86_64 aarch64
 lc_scheduler_run	mmap	x86_64 aarch64
 lc_scheduler_run	write	x86_64 aarch64
@@ -626,10 +657,13 @@ lc_socket_set_reuse_address	setsockopt	x86_64 aarch64
 lc_socket_shutdown	shutdown	x86_64 aarch64
 lc_socket_tcp6	socket	x86_64 aarch64
 lc_socket_udp6	socket	x86_64 aarch64
+lc_spinlock_acquire	futex	x86_64 aarch64
+lc_spinlock_release	futex	x86_64 aarch64
 lc_thread_create	arch_prctl	x86_64
 lc_thread_create	clone	x86_64 aarch64
 lc_thread_create	exit	x86_64 aarch64
 lc_thread_create	exit_group	x86_64 aarch64
+lc_thread_create	futex	x86_64 aarch64
 lc_thread_create	gettid	x86_64 aarch64
 lc_thread_create	madvise	x86_64 aarch64
 lc_thread_create	mmap	x86_64 aarch64
@@ -642,6 +676,7 @@ lc_thread_create_with_stack	arch_prctl	x86_64
 lc_thread_create_with_stack	clone	x86_64 aarch64
 lc_thread_create_with_stack	exit	x86_64 aarch64
 lc_thread_create_with_stack	exit_group	x86_64 aarch64
+lc_thread_create_with_stack	futex	x86_64 aarch64
 lc_thread_create_with_stack	gettid	x86_64 aarch64
 lc_thread_create_with_stack	madvise	x86_64 aarch64
 lc_thread_create_with_stack	mmap	x86_64 aarch64
@@ -674,11 +709,13 @@ lc_timer_fd_read	read	x86_64 aarch64
 lc_timer_fd_set	timerfd_settime	x86_64 aarch64
 lc_tls_get	arch_prctl	x86_64
 lc_tls_get	exit_group	x86_64 aarch64
+lc_tls_get	futex	x86_64 aarch64
 lc_tls_get	gettid	x86_64 aarch64
 lc_tls_get	mmap	x86_64 aarch64
 lc_tls_get	write	x86_64 aarch64
 lc_tls_set	arch_prctl	x86_64
 lc_tls_set	exit_group	x86_64 aarch64
+lc_tls_set	futex	x86_64 aarch64
 lc_tls_set	gettid	x86_64 aarch64
 lc_tls_set	mmap	x86_64 aarch64
 lc_tls_set	write	x86_64 aarch64
@@ -689,6 +726,7 @@ lc_wait_fd	clock_gettime	x86_64 aarch64
 lc_wait_fd	ppoll	x86_64 aarch64
 lc_writer_create	arch_prctl	x86_64
 lc_writer_create	exit_group	x86_64 aarch64
+lc_writer_create	futex	x86_64 aarch64
 lc_writer_create	gettid	x86_64 aarch64
 lc_writer_create	madvise	x86_64 aarch64
 lc_writer_create	mmap	x86_64 aarch64
@@ -696,6 +734,7 @@ lc_writer_create	munmap	x86_64 aarch64
 lc_writer_create	write	x86_64 aarch64
 lc_writer_destroy	arch_prctl	x86_64
 lc_writer_destroy	exit_group	x86_64 aarch64
+lc_writer_destroy	futex	x86_64 aarch64
 lc_writer_destroy	gettid	x86_64 aarch64
 lc_writer_destroy	madvise	x86_64 aarch64
 lc_writer_destroy	mmap	x86_64 aarch64
@@ -715,6 +754,7 @@ lio_loop_create	arch_prctl	x86_64
 lio_loop_create	close	x86_64 aarch64
 lio_loop_create	eventfd2	x86_64 aarch64
 lio_loop_create	exit_group	x86_64 aarch64
+lio_loop_create	futex	x86_64 aarch64
 lio_loop_create	getpid	x86_64 aarch64
 lio_loop_create	gettid	x86_64 aarch64
 lio_loop_create	io_uring_setup	x86_64 aarch64
@@ -726,6 +766,7 @@ lio_loop_create_ex	arch_prctl	x86_64
 lio_loop_create_ex	close	x86_64 aarch64
 lio_loop_create_ex	eventfd2	x86_64 aarch64
 lio_loop_create_ex	exit_group	x86_64 aarch64
+lio_loop_create_ex	futex	x86_64 aarch64
 lio_loop_create_ex	getpid	x86_64 aarch64
 lio_loop_create_ex	gettid	x86_64 aarch64
 lio_loop_create_ex	io_uring_setup	x86_64 aarch64
@@ -737,6 +778,7 @@ lio_loop_destroy	arch_prctl	x86_64
 lio_loop_destroy	clock_gettime	x86_64 aarch64
 lio_loop_destroy	close	x86_64 aarch64
 lio_loop_destroy	exit_group	x86_64 aarch64
+lio_loop_destroy	futex	x86_64 aarch64
 lio_loop_destroy	getpid	x86_64 aarch64
 lio_loop_destroy	gettid	x86_64 aarch64
 lio_loop_destroy	io_uring_enter	x86_64 aarch64
@@ -748,6 +790,7 @@ lio_loop_destroy	write	x86_64 aarch64
 lio_loop_run	arch_prctl	x86_64
 lio_loop_run	close	x86_64 aarch64
 lio_loop_run	exit_group	x86_64 aarch64
+lio_loop_run	futex	x86_64 aarch64
 lio_loop_run	gettid	x86_64 aarch64
 lio_loop_run	io_uring_enter	x86_64 aarch64
 lio_loop_run	mmap	x86_64 aarch64

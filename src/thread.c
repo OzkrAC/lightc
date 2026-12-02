@@ -291,43 +291,14 @@ lc_result lc_thread_join_result(lc_thread *thread) {
     return thread_join(thread);
 }
 
-/* --- Spinlock --- */
-
-void lc_spinlock_acquire(lc_spinlock *lock) {
-    while (atomic_exchange_explicit(&lock->state, 1, memory_order_acquire) != 0) {
-        /* spin */
-    }
-#ifdef LC_FAULTINJECT
-    /* A chaos point with the lock held: a yield or spin here keeps every
-     * thread that wants the lock waiting, so the heap's critical sections
-     * last longer, and a fork or a signal comes in one more often. */
-    lc_chaos_point();
-#endif
-}
-
-void lc_spinlock_release(lc_spinlock *lock) {
-    atomic_store_explicit(&lock->state, 0, memory_order_release);
-}
-
-bool lc_spinlock_try_acquire(lc_spinlock *lock) {
-    bool taken = atomic_exchange_explicit(&lock->state, 1, memory_order_acquire) == 0;
-#ifdef LC_FAULTINJECT
-    /* As in lc_spinlock_acquire, once the lock is taken: the heap's free
-     * into an abandoned page takes it so, and other frees then find it
-     * taken more often. */
-    if (taken) lc_chaos_point();
-#endif
-    return taken;
-}
-
 /*
- * The mutex, condition variable, read-write lock, barrier and once below are
- * process-private: they wait and wake with FUTEX_PRIVATE_FLAG, which spares
- * the kernel the page lookup of a shared futex. A private futex wakes no
- * waiter of another process, so none of them works between processes that
- * share it in MAP_SHARED memory. lc_thread_join keeps the shared
- * lc_kernel_futex_wait: the kernel's CLONE_CHILD_CLEARTID wake is a shared
- * one, which a private wait never sees.
+ * Every lock and wait below is process-private: they wait and wake with
+ * FUTEX_PRIVATE_FLAG, which spares the kernel the page lookup of a shared
+ * futex. A private futex wakes no waiter of another process, so none of
+ * them works between processes that share it in MAP_SHARED memory.
+ * lc_thread_join keeps the shared lc_kernel_futex_wait: the kernel's
+ * CLONE_CHILD_CLEARTID wake is a shared one, which a private wait never
+ * sees.
  */
 static inline lc_sysret futex_wait_private(int32_t *addr, int32_t expected) {
     return lc_syscall6(SYS_futex, (int64_t)addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
@@ -337,6 +308,139 @@ static inline lc_sysret futex_wait_private(int32_t *addr, int32_t expected) {
 static inline lc_sysret futex_wake_private(int32_t *addr, int32_t count) {
     return lc_syscall6(SYS_futex, (int64_t)addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
                        count, 0, 0, 0);
+}
+
+/* --- Spinlock (spins, then sleeps on a private futex) --- */
+
+/*
+ * The word: SPINLOCK_FREE, SPINLOCK_HELD, or SPINLOCK_CONTENDED, held with
+ * a thread that may be asleep on it. Only a waiter stores CONTENDED, just
+ * before it sleeps, and only a release that finds it there makes a system
+ * call, a futex wake of one waiter.
+ *
+ * Taking it. lc_spinlock_acquire and lc_spinlock_try_acquire take a free
+ * lock with one compare-and-swap of FREE to HELD, with acquire order when
+ * it succeeds, so that the holder's accesses stay after it and it sees all
+ * that the last holder wrote before its release; a failed swap takes
+ * nothing, and is relaxed. When the swap fails, spinlock_wait spins: it
+ * reads the word with a relaxed load, which orders nothing as it takes
+ * nothing, and tries the swap again only when it reads FREE, so that the
+ * waiters read their own copy of the line rather than write it under the
+ * holder (test and test-and-set). Between reads it runs PAUSE on x86_64,
+ * YIELD on aarch64, which tell the core that it spins. After SPINLOCK_SPINS
+ * reads it sleeps: it exchanges the word for CONTENDED, acquire, which takes
+ * the lock if it was free, and otherwise waits on the futex while the word
+ * is CONTENDED. A thread that wakes exchanges again, and so takes the lock
+ * as CONTENDED, as other waiters may still sleep on it: its release wakes
+ * the next. The kernel compares the word with CONTENDED as it queues the
+ * waiter, so a release between the exchange and the sleep makes the wait
+ * return at once.
+ *
+ * Releasing it. lc_spinlock_release exchanges the word for FREE, release, so
+ * that the holder's accesses are done before any thread can see the lock
+ * free, and wakes one waiter when the word was CONTENDED. It must be an
+ * exchange, a read and a write in one: a release that read the word and
+ * then stored FREE could miss a CONTENDED stored between the two, and the
+ * waiter that stored it would sleep with nobody to wake it. That is the
+ * one cost over a lock that never sleeps, whose release is a plain store:
+ * on x86_64 a second locked instruction in each acquire and release.
+ *
+ * SPINLOCK_SPINS is about as long as a sleep and a wake would cost, a few
+ * microseconds, so that a waiter behind a short critical section never
+ * makes a system call, and one behind a long one spins at most about as
+ * long as its sleep costs before it sleeps. PAUSE takes about 140 cycles on
+ * Intel cores since Skylake: about 50 ns on a laptop core of 2017, where a
+ * futex call that wakes nobody costs 0.7 us, so 100 reads take 5 us there;
+ * less on older or AMD cores, whose PAUSE is shorter. Many arm64 cores take YIELD as a
+ * NOP, so a read there takes a few cycles, and 1000 take about 1 us.
+ *
+ * The futex calls order themselves: the kernel compares the word under the
+ * lock of the futex's queue as it queues a waiter, and a wake takes a full
+ * barrier before it looks at the queue, so either the release's exchange
+ * comes first and the wait returns at once, or the waiter is queued first
+ * and the wake finds it.
+ */
+enum {
+    SPINLOCK_FREE      = 0,
+    SPINLOCK_HELD      = 1,
+    SPINLOCK_CONTENDED = 2,
+};
+
+#if defined(__x86_64__)
+#define SPINLOCK_SPINS 100
+#elif defined(__aarch64__)
+#define SPINLOCK_SPINS 1000
+#endif
+
+static inline void spin_pause(void) {
+#if defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+static inline bool spinlock_take(lc_spinlock *lock) {
+    uint32_t expected = SPINLOCK_FREE;
+    return atomic_compare_exchange_strong_explicit(&lock->state, &expected, SPINLOCK_HELD,
+                                                   memory_order_acquire, memory_order_relaxed);
+}
+
+/* Free the lock; true when a waiter may sleep on it, which is owed a wake. */
+static inline bool spinlock_free(lc_spinlock *lock) {
+    return atomic_exchange_explicit(&lock->state, SPINLOCK_FREE, memory_order_release) ==
+           SPINLOCK_CONTENDED;
+}
+
+/* The slow path of lc_spinlock_acquire, out of line so that its fast path
+ * stays one compare-and-swap and a return. */
+[[gnu::noinline, gnu::cold]]
+static void spinlock_wait(lc_spinlock *lock) {
+    for (uint32_t spins = 0; spins < SPINLOCK_SPINS; spins++) {
+        spin_pause();
+        if (atomic_load_explicit(&lock->state, memory_order_relaxed) == SPINLOCK_FREE &&
+            spinlock_take(lock))
+            return;
+    }
+    while (atomic_exchange_explicit(&lock->state, SPINLOCK_CONTENDED, memory_order_acquire) !=
+           SPINLOCK_FREE) {
+        /* Returns at once when the word is no longer CONTENDED, and on a
+         * signal; either way the exchange tries again. */
+        (void)futex_wait_private((int32_t *)&lock->state, SPINLOCK_CONTENDED);
+    }
+}
+
+void lc_spinlock_acquire(lc_spinlock *lock) {
+    if (!spinlock_take(lock)) spinlock_wait(lock);
+#ifdef LC_FAULTINJECT
+    /* A chaos point with the lock held: a yield or spin here keeps every
+     * thread that wants the lock waiting, so the heap's critical sections
+     * last longer, and a fork or a signal comes in one more often. */
+    lc_chaos_point();
+#endif
+}
+
+void lc_spinlock_release(lc_spinlock *lock) {
+    if (spinlock_free(lock)) (void)futex_wake_private((int32_t *)&lock->state, 1);
+}
+
+bool lc_spinlock_try_acquire(lc_spinlock *lock) {
+    bool taken = spinlock_take(lock);
+#ifdef LC_FAULTINJECT
+    /* As in lc_spinlock_acquire, once the lock is taken: the heap's free
+     * into an abandoned page takes it so, and other frees then find it
+     * taken more often. */
+    if (taken) lc_chaos_point();
+#endif
+    return taken;
+}
+
+bool lc_spinlock_release_quiet(lc_spinlock *lock) {
+    return spinlock_free(lock);
+}
+
+void lc_spinlock_wake(lc_spinlock *lock) {
+    (void)futex_wake_private((int32_t *)&lock->state, 1);
 }
 
 /* --- Mutex (futex-based, 3-state) --- */

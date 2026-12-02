@@ -7,6 +7,8 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
+#include <lightc/format.h>            /* the spinlock's tests: a /proc path */
+#include "../src/thread_internal.h"   /* lc_spinlock_release_quiet, lc_spinlock_wake */
 
 /* ===== Mutex: basic lock/unlock ===== */
 
@@ -388,6 +390,258 @@ static void test_tls_isolation(void) {
     TEST_ASSERT_EQ((intptr_t)lc_tls_get(tls_key), (intptr_t)0xAAAA);
 }
 
+/* ===== Spinlock: spins, then sleeps on a private futex =====
+ *
+ * lc_spinlock's word is 0 when free, 1 when held, and 2 when held with a
+ * waiter that may be asleep on it as a private futex: only a waiter stores
+ * 2, as it goes to sleep, after it has spun for a few microseconds, and
+ * only a release that finds 2 makes a system call, a futex wake of one
+ * waiter. These tests check the states, that waiters behind a long hold
+ * sleep instead of spinning, that no wake is lost under contention, and
+ * the two halves of the release that src/thread_internal.h gives the
+ * heap's fork hooks.
+ */
+
+#define CLOCK_THREAD_CPUTIME_ID 3   /* <linux/time.h>: the calling thread's CPU time */
+
+/* The state letter of thread tid of this process, from field 3 of
+ * /proc/self/task/<tid>/stat, as 'R' or 'S', or 0 when it cannot be read. */
+static char spinlock_thread_state(int32_t tid) {
+    char path[64];
+    lc_format f = lc_format_start(path, sizeof path);
+    lc_format_add_text(&f, "/proc/self/task/");
+    lc_format_add_signed(&f, tid);
+    lc_format_add_text(&f, "/stat");
+    lc_format_finish(&f);
+    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    char text[512];
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, text, sizeof text);
+    lc_kernel_close_file((int32_t)fd);
+    /* "tid (comm) S ...": the name may hold ") ", so the last ')' ends it. */
+    lc_sysret close = -1;
+    for (lc_sysret i = 0; i < n; i++)
+        if (text[i] == ')') close = i;
+    if (close < 0 || close + 2 >= n) return 0;
+    return text[close + 2];
+}
+
+/* The states, and try_acquire: one compare-and-swap of 0 to 1. */
+static void test_spinlock_states_and_try_acquire(void) {
+    lc_spinlock lock = LC_SPINLOCK_INIT;
+    TEST_ASSERT_EQ(sizeof(lc_spinlock), sizeof(uint32_t));
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 0u);
+
+    lc_spinlock_acquire(&lock);
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 1u);    /* taken with no waiter */
+    TEST_ASSERT(!lc_spinlock_try_acquire(&lock));
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 1u);    /* a failed try writes nothing */
+    lc_spinlock_release(&lock);
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 0u);
+
+    TEST_ASSERT(lc_spinlock_try_acquire(&lock));
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 1u);
+    lc_spinlock_release(&lock);
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 0u);
+
+    /* Held with a waiter asleep: a try fails and leaves the 2, and the
+     * release frees the lock, with a wake that here finds nobody. */
+    atomic_store(&lock.state, 2u);
+    TEST_ASSERT(!lc_spinlock_try_acquire(&lock));
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 2u);
+    lc_spinlock_release(&lock);
+    TEST_ASSERT_EQ(atomic_load(&lock.state), 0u);
+    TEST_ASSERT(lc_spinlock_try_acquire(&lock));
+    lc_spinlock_release(&lock);
+}
+
+/*
+ * 8 waiters behind a holder that sleeps 50 ms: each spins for a few
+ * microseconds and then sleeps, so all 8 together take under 5 ms of CPU,
+ * where a lock that only spun took 50 ms or more each, as many CPUs as
+ * they had. Each waiter reads its own CPU time from the kernel's accounting
+ * of its thread, CLOCK_THREAD_CPUTIME_ID, just before it calls acquire and
+ * just after its release, and adds the difference to the total: so the
+ * total holds the spin, the sleep and wake, the take and the release, the
+ * futex calls among them, and no thread's start or exit, nor any of the
+ * holder, which is the test's own thread and reads no clock of its own.
+ * Under qemu-user the clock is the host thread's, which counts the
+ * emulator's own work too.
+ */
+#define SLEEPY_WAITERS      8
+#define SLEEPY_HOLD_MS      50
+#define SLEEPY_CPU_BOUND_NS 5000000
+
+static lc_spinlock      sleepy_lock = LC_SPINLOCK_INIT;
+static _Atomic(int32_t) sleepy_started;    /* waiters about to call acquire */
+static _Atomic(int32_t) sleepy_released;   /* the holder is about to release */
+static _Atomic(int32_t) sleepy_early;      /* waiters that took the lock before that */
+static _Atomic(int32_t) sleepy_no_clock;   /* waiters whose clock read 0 */
+static _Atomic(int64_t) sleepy_cpu_ns;
+static int32_t          sleepy_inside;     /* under sleepy_lock */
+
+static int32_t sleepy_waiter(void *arg) {
+    (void)arg;
+    int64_t before = lc_time_now_ns(CLOCK_THREAD_CPUTIME_ID);
+    atomic_fetch_add(&sleepy_started, 1);
+    lc_spinlock_acquire(&sleepy_lock);
+    if (atomic_load(&sleepy_released) == 0) atomic_fetch_add(&sleepy_early, 1);
+    sleepy_inside++;
+    lc_spinlock_release(&sleepy_lock);
+    int64_t after = lc_time_now_ns(CLOCK_THREAD_CPUTIME_ID);
+    if (before <= 0 || after <= 0) atomic_fetch_add(&sleepy_no_clock, 1);
+    atomic_fetch_add(&sleepy_cpu_ns, after - before);
+    return 0;
+}
+
+static void test_spinlock_waiters_sleep_behind_a_long_hold(void) {
+    lc_spinlock_acquire(&sleepy_lock);
+    lc_thread threads[SLEEPY_WAITERS];
+    int32_t created = 0;
+    while (created < SLEEPY_WAITERS &&
+           lc_thread_create(&threads[created], sleepy_waiter, NULL).error == 0)
+        created++;
+    TEST_ASSERT_EQ(created, SLEEPY_WAITERS);
+
+    /* The hold starts once every waiter is about to call acquire. */
+    int64_t start = lc_time_start_timer();
+    while (atomic_load(&sleepy_started) < created && lc_time_elapsed_milliseconds(start) < 5000)
+        lc_time_sleep_milliseconds(1);
+    TEST_ASSERT_EQ(atomic_load(&sleepy_started), created);
+    lc_time_sleep_milliseconds(SLEEPY_HOLD_MS);
+    atomic_store(&sleepy_released, 1);
+    lc_spinlock_release(&sleepy_lock);
+    for (int32_t i = 0; i < created; i++) lc_thread_join(&threads[i]);
+
+    int64_t cpu = atomic_load(&sleepy_cpu_ns);
+    _test_print_text("  ");
+    lc_print_signed(TEST_FD, created);
+    _test_print_text(" waiters behind a 50 ms hold: ");
+    lc_print_signed(TEST_FD, cpu / 1000);
+    _test_print_text(" us of CPU in all; bound 5000 us\n");
+    TEST_ASSERT_EQ(sleepy_inside, created);
+    TEST_ASSERT_EQ(atomic_load(&sleepy_early), 0);
+    TEST_ASSERT_EQ(atomic_load(&sleepy_no_clock), 0);
+    TEST_ASSERT(cpu > 0);
+    TEST_ASSERT(cpu < SLEEPY_CPU_BOUND_NS);
+}
+
+/*
+ * No lost wake-up: STRESS_THREADS threads, twice the 4 CPUs of CI's
+ * runners, each take and release the lock STRESS_ROUNDS times around a
+ * counter that only the lock guards, read and written back in two steps.
+ * Every STRESS_YIELD_EVERY-th hold of each yields the CPU with the lock
+ * held, so that others spin out and sleep, and the word reaches 2; the
+ * holder notes when it sees 2 there. The test waits for every thread to
+ * finish, and a thread asleep with nobody to wake it never does: it fails
+ * then, naming how many are left, before the joins that would wait for
+ * ever. It takes 30 ms on 4 CPUs and 50 ms on 2. In the faultinject build
+ * with LC_CHAOS set, the chaos point in each acquire yields or spins with
+ * the lock held, which serializes about 25 us an acquire: 20000 rounds took
+ * 3.9 s there, on 4 CPUs as on 2, so that build runs a quarter of them.
+ */
+#define STRESS_THREADS     8
+#ifdef LC_FAULTINJECT
+#define STRESS_ROUNDS      5000
+#else
+#define STRESS_ROUNDS      20000
+#endif
+#define STRESS_YIELD_EVERY 64
+#define STRESS_WAIT_MS     8000
+
+static lc_spinlock      stress_lock = LC_SPINLOCK_INIT;
+static int64_t          stress_counter;          /* under stress_lock */
+static _Atomic(int32_t) stress_saw_contended;
+static _Atomic(int32_t) stress_finished;
+
+static int32_t stress_worker(void *arg) {
+    (void)arg;
+    for (int32_t round = 0; round < STRESS_ROUNDS; round++) {
+        lc_spinlock_acquire(&stress_lock);
+        int64_t counter = stress_counter;
+        if (round % STRESS_YIELD_EVERY == 0) (void)lc_syscall0(SYS_sched_yield);
+        stress_counter = counter + 1;
+        if (atomic_load_explicit(&stress_lock.state, memory_order_relaxed) == 2u)
+            atomic_store_explicit(&stress_saw_contended, 1, memory_order_relaxed);
+        lc_spinlock_release(&stress_lock);
+    }
+    atomic_fetch_add(&stress_finished, 1);
+    return 0;
+}
+
+static void test_spinlock_stress_loses_no_wake(void) {
+    lc_thread threads[STRESS_THREADS];
+    int32_t created = 0;
+    while (created < STRESS_THREADS &&
+           lc_thread_create(&threads[created], stress_worker, NULL).error == 0)
+        created++;
+    TEST_ASSERT_EQ(created, STRESS_THREADS);
+
+    int64_t start = lc_time_start_timer();
+    while (atomic_load(&stress_finished) < created &&
+           lc_time_elapsed_milliseconds(start) < STRESS_WAIT_MS)
+        lc_time_sleep_milliseconds(1);
+    int32_t left = created - atomic_load(&stress_finished);
+    if (left != 0) {
+        _test_print_text("  threads that never finished: ");
+        lc_print_signed(TEST_FD, left);
+        lc_print_newline(TEST_FD);
+    }
+    TEST_REQUIRE(left == 0);
+    for (int32_t i = 0; i < created; i++) lc_thread_join(&threads[i]);
+
+    TEST_ASSERT_EQ(stress_counter, (int64_t)created * STRESS_ROUNDS);
+    TEST_ASSERT_EQ(atomic_load(&stress_lock.state), 0u);
+    TEST_ASSERT_EQ(atomic_load(&stress_saw_contended), 1);   /* the futex path ran */
+}
+
+/*
+ * The release in two halves: lc_spinlock_release_quiet frees the lock and
+ * says that a waiter sleeps on it, without waking it; the sleeper sleeps
+ * on, while the lock can be taken and released with no wake; and
+ * lc_spinlock_wake then wakes it, and it takes the lock.
+ */
+static lc_spinlock      quiet_lock = LC_SPINLOCK_INIT;
+static _Atomic(int32_t) quiet_taken;
+
+static int32_t quiet_waiter(void *arg) {
+    (void)arg;
+    lc_spinlock_acquire(&quiet_lock);
+    atomic_store(&quiet_taken, 1);
+    lc_spinlock_release(&quiet_lock);
+    return 0;
+}
+
+static void test_spinlock_quiet_release_leaves_the_wake_to_the_caller(void) {
+    lc_spinlock_acquire(&quiet_lock);
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, quiet_waiter, NULL));
+
+    /* Until the waiter has stored 2 and sleeps in the kernel. */
+    bool asleep = false;
+    for (int64_t start = lc_time_start_timer(); lc_time_elapsed_milliseconds(start) < 5000;) {
+        if (atomic_load(&quiet_lock.state) == 2u && spinlock_thread_state(t.tid) == 'S') {
+            asleep = true;
+            break;
+        }
+        lc_time_sleep_milliseconds(1);
+    }
+    TEST_ASSERT(asleep);
+
+    TEST_ASSERT(lc_spinlock_release_quiet(&quiet_lock));     /* a wake is owed */
+    TEST_ASSERT_EQ(atomic_load(&quiet_lock.state), 0u);
+    TEST_ASSERT(lc_spinlock_try_acquire(&quiet_lock));       /* free meanwhile */
+    TEST_ASSERT(!lc_spinlock_release_quiet(&quiet_lock));    /* held as 1: none owed */
+    lc_time_sleep_milliseconds(20);
+    TEST_ASSERT_EQ(atomic_load(&quiet_taken), 0);            /* still asleep */
+    TEST_ASSERT_EQ(spinlock_thread_state(t.tid), 'S');
+
+    lc_spinlock_wake(&quiet_lock);
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(atomic_load(&quiet_taken), 1);
+    TEST_ASSERT_EQ(atomic_load(&quiet_lock.state), 0u);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -416,6 +670,12 @@ int main(int argc, char **argv, char **envp) {
 
     /* TLS */
     TEST_RUN(test_tls_isolation);
+
+    /* Spinlock */
+    TEST_RUN(test_spinlock_states_and_try_acquire);
+    TEST_RUN(test_spinlock_waiters_sleep_behind_a_long_hold);
+    TEST_RUN(test_spinlock_stress_loses_no_wake);
+    TEST_RUN(test_spinlock_quiet_release_leaves_the_wake_to_the_caller);
 
     return test_main();
 }

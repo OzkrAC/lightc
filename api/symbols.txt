@@ -336,7 +336,9 @@ T lc_socket_udp6
 T lc_sort
 T lc_spinlock_acquire
 T lc_spinlock_release
+T lc_spinlock_release_quiet
 T lc_spinlock_try_acquire
+T lc_spinlock_wake
 T lc_string_compare
 T lc_string_contains
 T lc_string_copy

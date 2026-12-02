@@ -22,11 +22,11 @@ Preemptive OS threads over `clone`, and futex-based synchronization primitives. 
 
 ## Detailed description {#detail}
 
-Threads are real kernel threads created with `clone`; there is no pthread library underneath. Each gets its own `mmap`'d stack with a one-page `PROT_NONE` guard at the low end, sized from the kernel's [real page size](guide.html#lc_runtime_page_size) so a stack overflow faults instead of corrupting a neighbour, and an alternate signal stack below that guard, with a guard of its own, on which the [crash handler](guide.html#crashes) runs, so that an overflow runs it too. The synchronization primitives are built on the kernel's `futex`: each is initialized by a value macro (no constructor call), and blocks in the kernel only under contention — the uncontended path is a single atomic operation. The mutex, condition variable, read-write lock, barrier and once synchronize the threads of one process only: they wait on private futexes, so in `MAP_SHARED` memory that two processes share, a waiter in one process is never woken by the other and can block for ever.
+Threads are real kernel threads created with `clone`; there is no pthread library underneath. Each gets its own `mmap`'d stack with a one-page `PROT_NONE` guard at the low end, sized from the kernel's [real page size](guide.html#lc_runtime_page_size) so a stack overflow faults instead of corrupting a neighbour, and an alternate signal stack below that guard, with a guard of its own, on which the [crash handler](guide.html#crashes) runs, so that an overflow runs it too. The synchronization primitives are built on the kernel's `futex`: each is initialized by a value macro (no constructor call), and blocks in the kernel only under contention — the uncontended path is a single atomic operation. All six, the spinlock, mutex, condition variable, read-write lock, barrier and once, synchronize the threads of one process only: they wait on private futexes, so in `MAP_SHARED` memory that two processes share, a waiter in one process is never woken by the other and can block for ever.
 
 | Primitive | Init | Use for |
 |---|---|---|
-| `lc_spinlock` | `LC_SPINLOCK_INIT` | very short critical sections (busy-wait) |
+| `lc_spinlock` | `LC_SPINLOCK_INIT` | short critical sections (spins a few microseconds, then sleeps) |
 | `lc_mutex` | `LC_MUTEX_INIT` | general mutual exclusion (sleeps when contended) |
 | `lc_condvar` | `LC_CONDVAR_INIT` | waiting for a condition, with a mutex |
 | `lc_rwlock` | `LC_RWLOCK_INIT` | many readers, occasional writer |
@@ -102,7 +102,7 @@ void lc_spinlock_acquire(lc_spinlock *lock);
 void lc_spinlock_release(lc_spinlock *lock);
 bool lc_spinlock_try_acquire(lc_spinlock *lock);   // true if acquired
 ```
-A one-word busy-wait lock; cheapest when the critical section is a few instructions and contention is rare. Initialize with `LC_SPINLOCK_INIT`. `lc_spinlock_try_acquire` returns without blocking.
+A one-word lock for short critical sections. A waiter spins on a plain read of the word, with `PAUSE` on x86_64 and `YIELD` on aarch64 between reads, and takes the lock with a compare-and-swap as soon as it reads it free; after a few microseconds of that it sleeps on the word as a private futex, having marked it *locked-with-waiters*, and the release that finds that mark wakes one sleeper. So a waiter behind a short hold makes no system call, and one behind a long hold, or a holder that was preempted, costs no more CPU than its spin. Each acquire and release is one atomic read-modify-write; the release must be one, not a store, so that it cannot miss a waiter that marks the word as it releases it. Initialize with `LC_SPINLOCK_INIT`. `lc_spinlock_try_acquire` returns without blocking: one compare-and-swap of *unlocked* to *locked*. Process-private, as the others.
 :::
 
 ## Mutex {#mutex}

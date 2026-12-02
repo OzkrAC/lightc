@@ -10,10 +10,13 @@
  * Each thread gets its own mmap'd stack.
  * Join uses futex (kernel wakes us when the thread exits).
  *
- * The sync objects are for the threads of one process. The mutex, condition
- * variable, read-write lock, barrier and once wait on private futexes: in
- * MAP_SHARED memory that two processes share, a waiter in one process is
- * never woken by the other and can block for ever.
+ * Every sync object here is process-private: lc_spinlock, lc_mutex,
+ * lc_condvar, lc_rwlock, lc_barrier and lc_once are for the threads of one
+ * process. Each waits on a private futex when it sleeps, which only a
+ * thread of the same process can wake: in MAP_SHARED memory that two
+ * processes share, a waiter in one process is never woken by the other and
+ * can block for ever. Between processes, use a futex of your own with the
+ * shared flag (lc_kernel_futex_wait and lc_kernel_futex_wake).
  */
 
 #define LC_DEFAULT_STACK_SIZE (1024 * 1024) /* 1 MiB */
@@ -91,20 +94,27 @@ void lc_thread_join(lc_thread *thread);
 [[nodiscard]] lc_result lc_thread_join_result(lc_thread *thread);
 
 /*
- * Spinlock — simple test-and-set, no futex.
- * Good for short critical sections.
+ * Spinlock — spins, then sleeps on a private futex.
+ * Good for short critical sections: a waiter spins for a few microseconds,
+ * reading the word with PAUSE (x86_64) or YIELD (aarch64) between reads, and
+ * takes the lock as soon as it is free; behind a holder that keeps it longer
+ * it sleeps in the kernel instead, and the release that frees the lock wakes
+ * one sleeper. So only contention makes a system call: a futex wait for the
+ * waiter that sleeps, and a futex wake for the release it waits on.
+ * Process-private, as every sync object here (see the top of this file).
  */
 
 typedef struct {
-    _Atomic(uint32_t) state; /* 0 = unlocked, 1 = locked */
+    _Atomic(uint32_t) state; /* 0 = unlocked, 1 = locked, 2 = locked + a waiter may sleep */
 } lc_spinlock;
 
 #define LC_SPINLOCK_INIT { 0 }
 
-/* Wait until the lock is acquired. */
+/* Wait until the lock is acquired: spin for a few microseconds, then sleep
+ * on the lock's futex until a release wakes this thread. */
 void lc_spinlock_acquire(lc_spinlock *lock);
 
-/* Release the lock. */
+/* Release the lock, and wake one thread asleep on it if there is one. */
 void lc_spinlock_release(lc_spinlock *lock);
 
 /* Try to acquire without blocking. Returns true if acquired. */
@@ -114,9 +124,7 @@ bool lc_spinlock_try_acquire(lc_spinlock *lock);
  * Mutex — futex-based, sleeps on contention.
  * Good for all critical section lengths. Prefer over spinlock unless
  * the critical section is known to be very short (<100ns).
- * Process-private: between two processes that share it in MAP_SHARED
- * memory, a waiter is never woken by the other process's unlock and can
- * block for ever.
+ * Process-private, as every sync object here (see the top of this file).
  */
 
 typedef struct {

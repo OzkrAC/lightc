@@ -1,7 +1,8 @@
 /*
  * thread_internal.h — what src/thread.c gives the library's other sources
  * and its tests, and no program may use: the count of live threads of
- * lc_thread_create, and the hook that sets it right in a fork's child.
+ * lc_thread_create, and the hook that sets it right in a fork's child;
+ * and the release of a spinlock in two halves, its wake apart.
  *
  * No lightc header declares these, so they are no public function, and
  * api/index.md has no row for them; liblightc.a defines them, as it does
@@ -12,6 +13,7 @@
 #define LIGHTC_SRC_THREAD_INTERNAL_H
 
 #include <stdint.h>
+#include <lightc/thread.h>   /* lc_spinlock */
 
 /*
  * The number of threads of lc_thread_create in this process that have not
@@ -50,5 +52,25 @@
  * no lc_thread, runs none.
  */
 void lc_thread_fork_child(void);
+
+/*
+ * The release of an lc_spinlock in two halves, for a caller that holds
+ * another lock as it releases this one and makes no system call under a
+ * lock, as the heap's fork hooks are to: lc_spinlock_release is the two in
+ * one.
+ *
+ * lc_spinlock_release_quiet releases `lock` as lc_spinlock_release does,
+ * but makes no system call: it returns true when a thread may be asleep on
+ * the lock, as the word was CONTENDED. The caller then owes that thread a
+ * wake, and makes it with lc_spinlock_wake once it holds no other lock.
+ * Until then the sleeper sleeps on, and any other thread may take the
+ * lock, which is free: one that takes it and releases it before the wake
+ * finds no CONTENDED and wakes nobody, and the thread the wake wakes stores
+ * CONTENDED again if it finds the lock taken. In the child of a fork no
+ * thread is asleep on the lock, as the parent's waiters are not copied, so
+ * the child drops the wake.
+ */
+[[nodiscard]] bool lc_spinlock_release_quiet(lc_spinlock *lock);
+void lc_spinlock_wake(lc_spinlock *lock);
 
 #endif /* LIGHTC_SRC_THREAD_INTERNAL_H */

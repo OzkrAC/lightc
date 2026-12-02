@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include "kernel.h"          /* ARCH_SET_FS */
 #include "internal.h"        /* LC_SLOT_END */
+#include "thread_internal.h" /* lc_spinlock_release_quiet, lc_spinlock_wake */
 
 /*
  * Block header — sits right before the pointer we return.
@@ -438,8 +439,11 @@ typedef struct lc_free_node {
  * lc_heap_fork_prepare waits until it is 0 before it keeps the locks, so
  * that the child of a fork has no segment that only a thread it does not
  * have knew of. The fork hooks release heap_global_lock after the others,
- * so that what heap_global_unlock does after it holds no lock. A large
- * block is mapped with no lock held, a mapping that a free will not put in
+ * so that what heap_global_unlock does after it holds no lock. A release
+ * that finds a thread asleep on its lock wakes it with a futex call, so
+ * the hooks release the others quietly (heap_lock_release_quiet) and wake
+ * their sleepers once heap_global_unlock has returned. A large block is
+ * mapped with no lock held, a mapping that a free will not put in
  * the large-block cache is unmapped with none taken (heap_free_large), and
  * one that a free evicts from the cache is unmapped once large_cache_lock
  * is released (large_cache_put_evicting). An evicted mapping is the
@@ -965,6 +969,21 @@ static inline void heap_lock_release(lc_heap_lock *lock) {
     atomic_store_explicit(&lock->holder, NULL, memory_order_relaxed);
 #endif
     lc_spinlock_release(&lock->lock);
+}
+
+/* Release `lock` as heap_lock_release does, but make no system call: true
+ * when a thread may sleep on it, which the caller then wakes with
+ * heap_lock_wake once it holds no heap lock. For the fork hooks, which
+ * release one lock while they hold another. */
+[[nodiscard]] static inline bool heap_lock_release_quiet(lc_heap_lock *lock) {
+#if LC_HEAP_DEBUG
+    atomic_store_explicit(&lock->holder, NULL, memory_order_relaxed);
+#endif
+    return lc_spinlock_release_quiet(&lock->lock);
+}
+
+static inline void heap_lock_wake(lc_heap_lock *lock) {
+    lc_spinlock_wake(&lock->lock);
 }
 
 /* One turn of a wait on another thread's few steps: a hint to the CPU, and
@@ -2070,16 +2089,22 @@ void lc_heap_fork_prepare(void) {
         heap_lock_acquire(&heap_global_lock);
         /* Only a holder of heap_global_lock puts a segment in flight. */
         if (atomic_load_explicit(&heap_segments_in_flight, memory_order_relaxed) == 0) break;
-        heap_lock_release(&heap_local_table_lock);
+        bool table_owed = heap_lock_release_quiet(&heap_local_table_lock);
         heap_global_unlock();
+        if (table_owed) heap_lock_wake(&heap_local_table_lock);
     }
     heap_lock_acquire(&large_cache_lock);
 }
 
+/* The wakes of the threads that slept on large_cache_lock or
+ * heap_local_table_lock while the fork held them come once no lock is
+ * held, after heap_global_unlock. */
 void lc_heap_fork_parent(void) {
-    heap_lock_release(&large_cache_lock);
-    heap_lock_release(&heap_local_table_lock);
+    bool cache_owed = heap_lock_release_quiet(&large_cache_lock);
+    bool table_owed = heap_lock_release_quiet(&heap_local_table_lock);
     heap_global_unlock();
+    if (cache_owed) heap_lock_wake(&large_cache_lock);
+    if (table_owed) heap_lock_wake(&heap_local_table_lock);
 }
 
 /*
@@ -2250,9 +2275,11 @@ void lc_heap_fork_child(void) {
     if (own != NULL) fork_child_requeue(own);
     lc_heap_local *others = fork_child_locals(own, tid);
 
-    /* Held in the copy, as the parent held them at the clone. */
-    heap_lock_release(&large_cache_lock);
-    heap_lock_release(&heap_local_table_lock);
+    /* Held in the copy, as the parent held them at the clone. A thread of
+     * the parent's that slept on one then is not in the child, so the
+     * child owes no wake, and drops it. */
+    (void)heap_lock_release_quiet(&large_cache_lock);
+    (void)heap_lock_release_quiet(&heap_local_table_lock);
     heap_global_unlock();   /* and applies the frees parked on orphan_frees */
 
     while (others != NULL) {

@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (1026 tests in 50 suites)
+ninja test           # build and run the test suites (1030 tests in 50 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork and spawn stress tests (tests/stress_fork.c, tests/stress_spawn.c)
@@ -106,7 +106,7 @@ The compilers' intrinsics headers work on lightc, `<immintrin.h>`, `<x86intrin.h
 | `format.h` | Type-safe format builder (no format strings, no varargs), and the one-call formatter: `LC_FORMAT(buf, size, "pid ", pid, " exited with ", code)` formats text, integers of every width, `bool`, `char`, pointers and `double`, each by its type through `_Generic`, into a buffer it never overruns, and says when it cut the text (`LC_ERR_NAMETOOLONG`); `LC_PRINT_LINE(fd, ...)` writes the same as one line in one write, cut and marked past 1023 bytes, and `LC_FORMAT_ADD` adds to an `lc_format` in progress. A type the table does not name, or more than 32 arguments, does not compile |
 | `print.h` | Direct-to-fd printing (char, string, integer, hex) |
 | `io.h` | Buffered reader/writer, file utilities, safe file writes (`lc_file_write_all_flags`: a mode of the caller's, no symlink followed, only a file that is there, or an atomic replace, fsynced with its directory; and `lc_file_sync_parent`), file status from statx (`lc_file_stat` and its kin), directory listing, and file helpers: `lc_file_exists`, `lc_file_is_directory` and `lc_directory_is_empty`, which tell "no" from "could not tell", `lc_directory_create_all` (mkdir -p) and `lc_file_remove_durable` (unlink, then fsync the directory); opening in a root with openat2 (`lc_openat_in`, where neither `..` nor a symlink leads out, and which fails closed without openat2) and writes in one (`lc_file_write_all_at`); `lc_directory_walk`, a tree walk by fds that never follows a symlink; and `lc_file_map`, which maps a whole file into memory, read-only, sized by `statx` of the fd it opened, a zero-length file as an empty map |
-| `thread.h` | Threads via `clone` syscall, spinlocks |
+| `thread.h` | Threads via `clone` syscall; a spinlock that spins a few microseconds, then sleeps on a futex; a mutex, condition variable, read-write lock, barrier and once on futexes; all six private to one process |
 | `coroutine.h` | Stackful coroutines with cooperative scheduling (~5ns context switch) |
 | `async.h` | Async I/O via `io_uring` |
 | `socket.h` | TCP/UDP sockets, IPv4 and IPv6, and sockets of any family through `lc_socket_open`; all close-on-exec, and sends never raise SIGPIPE |
