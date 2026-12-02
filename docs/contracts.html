@@ -89,6 +89,7 @@ A signal handler may call a clone-safe function when the objects it passes are n
 | `lc_reader` | its refill reads again: a signal is not the end of the stream | `test_io`: `test_io_reader_eintr` |
 | `lc_writer` | its flush goes on | `test_io`: `test_writer_flush_retries_eintr` |
 | `lc_log` | writes the rest of the line | `test_log`: `test_log_short_write_finishes_line` |
+| `lc_log_reopen` | returns `LC_ERR_INTR`, and the log goes on as it was: only an open that waits, as one of a FIFO that no reader has opened does, can be cut short | `test_log`: `test_log_reopen_interrupted_open` |
 | `lc_time_sleep_milliseconds`, `lc_time_sleep_microseconds`, and `lc_time_sleep_until`, which they sleep with | sleep on to the same deadline, so signals cannot keep them from ending | `regress/TIME-sleep-eintr` |
 | `lc_async_wait` | waits again | `test_async`: `test_async_wait_retries_a_signal` |
 | `lc_async_wait_ex` | returns with error 0, so a loop can look at what its handler set | `test_async`: `test_async_wait_ex_returns_on_a_signal` |
@@ -289,6 +290,9 @@ A write into the file in place shows in a live map, and a read of a page that a 
 |---|---|
 | A text line goes out in one `writev` and a JSON line in one `write`, so in an `O_APPEND` file, and in a pipe when the line is at most 4096 bytes, lines from other threads and processes never mix into it. | `regress/LOG-interleave` |
 | No lock is held: threads behind a blocked write sleep in the kernel instead of spinning, and a child can log after fork. | `regress/LOG-spin-across-write`, `regress/LOG-fork-deadlock` |
+| A message is one line. In text mode each control byte of it, below 0x20 or 0x7f, goes out as `\xNN` and a backslash as `\\`, so a newline cannot start a forged line, nor an ESC a terminal's escape sequence; bytes from 0x80 up go out as they are. A line with an escape is built in 1024 bytes on the stack, and one longer is cut after a whole escape and a whole UTF-8 sequence and ends in `...`. | `test_log`: `test_log_text_newline_stays_one_line`, `test_log_text_escapes_controls_and_backslash`, `test_log_text_escaped_line_is_cut_to_1024_bytes` |
+| `lc_log_reopen` opens the new file with `O_APPEND` and dup3s it over the log fd, which keeps its number and close-on-exec flag and is never closed: threads that log meanwhile never write to a closed or reused fd, and each line goes whole to the old file or the new one. Two reopens at once both succeed, and a signal handler can reopen. | `test_log`: `test_log_reopen_while_four_threads_log`, `test_log_reopen_from_two_threads_at_once`, `test_log_reopen_in_a_signal_handler` |
+| A reopen that fails changes nothing: the log goes on in its file, and no fd is left open. With the default output, fd 2, stderr itself becomes the file, still inherited across exec. | `test_log`: `test_log_reopen_failure_keeps_the_log`, `test_log_reopen_of_stderr_replaces_stderr`, `test_log_reopen_moves_the_log_to_a_new_file` |
 
 ## Processes and threads {#processes}
 

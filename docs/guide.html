@@ -432,6 +432,42 @@ if (r.error) return r;   /* LC_ERR_NAMETOOLONG: name holds the first 15 bytes */
 {.source}
 Headers: `include/lightc/format.h`, `string.h`. Source: `src/format.c`, `src/string.c`.
 
+## Logging {#log}
+
+`log.h` writes leveled lines, `[INFO  tid:1234] message` in text mode or `{"ts":…,"level":"INFO","msg":"message","tid":1234}` in JSON, to fd 2 or to the fd that `lc_log_set_output` gives. Each line goes out in one system call with no lock, so lines of several threads and processes never mix in an `O_APPEND` file, a child can log after fork, and a signal handler can log at any time.
+
+A message is always one line. In text mode each control byte of it, below 0x20 or 0x7f, goes out as `\xNN`, with two lowercase hex digits, and a backslash as `\\`:
+
+| Message, as a C string | Text line |
+|---|---|
+| `"user bob\n[ERROR tid:1] forged"` | `[INFO  tid:1234] user bob\x0a[ERROR tid:1] forged` |
+| `"\x1b[2J"`, which clears a terminal | `[INFO  tid:1234] \x1b[2J` |
+| `"C:\\temp"` | `[INFO  tid:1234] C:\\temp` |
+
+So a newline in a message cannot start a forged line, nor an ESC a terminal's escape sequence, and as `\\` and `\xNN` are the only escapes, the text reads back to the message's bytes. Bytes from 0x80 up, UTF-8's, go out as they are; the C1 controls, U+0080 to U+009F, are not looked for, as `lc_string_has_control` does not look for them. A message with no byte to escape is written from where it is, whatever its length. A line with one is built in a buffer of 1024 bytes on the stack, its prefix and newline among them, and one that does not fit is cut after a whole escape and a whole UTF-8 sequence and ends in `...`, as `LC_PRINT_LINE`'s does. A JSON line escapes as JSON does, `\n`, `\\` and `\u001b`, and is cut to 1024 bytes too, still valid JSON.
+
+`lc_log_reopen(path)` reopens the log once a rotation has renamed it, as logrotate's `postrotate` asks a daemon to with a SIGHUP:
+
+```c
+static void reopen_log(int signo) {
+    (void)signo;
+    (void)lc_log_reopen("/var/log/app.log");   /* on failure the log goes on in the old file */
+}
+
+int32_t fd = (int32_t)lc_kernel_open_file("/var/log/app.log",
+                                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+if (fd < 0) return 1;
+lc_log_set_output(fd);                         /* stderr stays where it was */
+if (lc_signal_handle(LC_SIGHUP, reopen_log).error) return 1;
+```
+
+It opens path with `O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY`, and a file it makes gets mode 0600 less the umask, since a log can hold what not every user of the machine may read; a file that is there, as the one logrotate's `create` makes, keeps its mode. It then dup3s the new fd over the log fd and closes the new one. The log fd keeps its number and its close-on-exec flag and is never closed, so a thread that logs meanwhile never writes to a closed fd, or to one that another open took, and each line goes whole to one file: a `writev` that began before the swap holds the old file until it returns. Only the tail that follows a short write, which a regular file gives only on an error or a signal, can go to the new file. With the default output, fd 2, stderr itself becomes the file, for every write to fd 2 and for the children the program starts. Two threads that reopen at once both succeed, and the log goes on in the file of the swap that ran last.
+
+It returns 0 in `.value`, or in `.error` the errno of the open, such as `LC_ERR_NOENT` or `LC_ERR_ACCES`, `LC_ERR_INTR` when a signal cuts short an open that waits, as one of a FIFO that no reader has opened does, or `LC_ERR_BADF` when the log fd is not open; the log then goes on as it was, and no fd is left open. It takes no lock, allocates nothing and writes no state of the library, so a signal handler and the child of a raw clone can call it.
+
+{.source}
+Header: `include/lightc/log.h`. Source: `src/log.c`. `tests/test_log.c` logs from 4 threads across 100 rotations and finds each line once, whole, in one of the 101 files.
+
 ## Math {#math}
 
 `<math.h>` is libc's, so lightc has `math.h`, which declares only `lc_` names. `<float.h>` is the compiler's, and still gives `FLT_MAX`, `FLT_EPSILON` and the rest. lightc has no libm, and nothing in `math.h` needs one.

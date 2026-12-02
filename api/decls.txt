@@ -165,6 +165,7 @@ lightc/log.h: void lc_log_begin(lc_log_entry *entry, lc_log_level level);
 lightc/log.h: void lc_log_commit(lc_log_entry *entry);
 lightc/log.h: typedef struct { ... } lc_log_entry;
 lightc/log.h: bool lc_log_is_enabled(lc_log_level level);
+lightc/log.h: [[nodiscard]] lc_result lc_log_reopen(const char *path);
 lightc/log.h: void lc_log_set_format(lc_log_format format);
 lightc/log.h: void lc_log_set_level(lc_log_level min_level);
 lightc/log.h: void lc_log_set_output(int32_t fd);

@@ -591,6 +591,7 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_LIO_LOOP_CREATE_EX) X(LC_HAS_CAPABILITIES) X(LC_HAS_GETEUID)   \
     X(LC_HAS_GETGID) X(LC_HAS_GETEGID) X(LC_HAS_FXATTR) X(LC_HAS_TERMIOS)   \
     X(LC_HAS_CPU_AFFINITY) X(LC_HAS_GETCPU) X(LC_HAS_SORT)                  \
+    X(LC_HAS_LOG_REOPEN)                                                    \
     /* <lightc/heap.h> and <lightc/memory.h> */                             \
     X(LC_STATS)                                                             \
     /* <lightc/memory.h> */                                                 \

@@ -7,10 +7,10 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
-| 0.2.0-rc3 | not out yet | 20003 | 9 | 14 | 5 |
+| 0.2.0-rc3 | not out yet | 20003 | 10 | 15 | 5 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 94 | 220 | 45 |
+| All | | | 95 | 221 | 45 |
 
 ## 0.2.0-rc3, not out yet
 
@@ -33,6 +33,7 @@ What the tree has added since 0.2.0-rc2. Until 0.2.0-rc3 is out, its macros may 
 | `LC_HAS_GETEGID` | `lc_kernel_getegid` | `lightc/syscall.h` | The effective group id of the caller, the one the kernel checks access by. |
 | `LC_HAS_GETEUID` | `lc_kernel_geteuid` | `lightc/syscall.h` | The effective user id of the caller, the one the kernel checks access by. |
 | `LC_HAS_GETGID` | `lc_kernel_getgid` | `lightc/syscall.h` | The real group id of the caller. |
+| `LC_HAS_LOG_REOPEN` | `lc_log_reopen` | `lightc/log.h` | Reopen the log at path: open the file and put it in place of the one the log fd refers to, as a daemon does once logrotate has renamed its log. |
 | `LC_HAS_SORT` | `lc_sort` | `lightc/sort.h` | Sort the count elements of size bytes at base in place, into the order that compare gives. |
 | `LC_HAS_SORT` | `lc_sort_compare` | `lightc/sort.h` | Type: `typedef int32_t (*lc_sort_compare)(const void *a, const void *b, void *context);` |
 | `LC_HAS_TERMIOS` | `lc_termios` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_termios;` |

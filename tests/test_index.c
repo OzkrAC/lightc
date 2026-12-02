@@ -950,6 +950,9 @@ static void case_lc_log_string(void) { quiet(); enter(); lc_log_string(LC_LOG_IN
 static void case_lc_log_begin(void) { lc_log_entry e; quiet(); enter(); lc_log_begin(&e, LC_LOG_INFO); }
 static void case_lc_log_commit(void) { lc_log_entry e; quiet(); lc_log_begin(&e, LC_LOG_INFO); enter(); lc_log_commit(&e); }
 static void case_lc_log_is_enabled(void) { enter(); (void)lc_log_is_enabled(LC_LOG_INFO); }
+/* A reopen of /dev/null over the /dev/null of quiet(): every call it can
+ * make, and nothing changes. */
+static void case_lc_log_reopen(void) { quiet(); enter(); (void)lc_log_reopen("/dev/null"); }
 
 /* lightc/probe.h: the child has no answer kept yet, as the suite never
  * probes, so each probe makes its calls. */
@@ -1337,6 +1340,7 @@ static const index_case cases[] = {
 
     CASE(lc_log_set_level), CASE(lc_log_set_output), CASE(lc_log_set_format), CASE(lc_log),
     CASE(lc_log_string), CASE(lc_log_begin), CASE(lc_log_commit), CASE(lc_log_is_enabled),
+    CASE(lc_log_reopen),
 
     CASE(lc_probe_kernel),
 

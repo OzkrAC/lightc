@@ -190,6 +190,7 @@ T lc_log2f
 T lc_log_begin
 T lc_log_commit
 T lc_log_is_enabled
+T lc_log_reopen
 T lc_log_set_format
 T lc_log_set_level
 T lc_log_set_output

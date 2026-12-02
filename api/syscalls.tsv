@@ -424,6 +424,10 @@ lc_log_commit	clock_gettime	x86_64 aarch64
 lc_log_commit	gettid	x86_64 aarch64
 lc_log_commit	write	x86_64 aarch64
 lc_log_commit	writev	x86_64 aarch64
+lc_log_reopen	close	x86_64 aarch64
+lc_log_reopen	dup3	x86_64 aarch64
+lc_log_reopen	fcntl	x86_64 aarch64
+lc_log_reopen	openat	x86_64 aarch64
 lc_log_string	clock_gettime	x86_64 aarch64
 lc_log_string	gettid	x86_64 aarch64
 lc_log_string	write	x86_64 aarch64
