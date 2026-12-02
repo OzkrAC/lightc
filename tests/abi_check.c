@@ -18,8 +18,14 @@
  *     which tools/gensyscalls.sh also generates the SYS_* and LC_ERR_*
  *     definitions, so every number and errno value in syscalls.def is
  *     checked.
+ *   - Every number of <lightc/syscall_table.h>, generated from syscalls.def
+ *     too: this arch's LC_SYS_<ARCH>_*, against __NR_*, and its (-1)s, each
+ *     of a syscall this arch has no __NR_* for; and its AUDIT_ARCH_*,
+ *     against <linux/audit.h>'s. The compile for the other arch checks the
+ *     other arch's numbers.
  *   - Every macro of the public headers (include/, but for the generated
- *     syscall_nr.h files, whose SYS_* names the syscall lists check) and of
+ *     syscall_nr.h files and syscall_table.h, whose SYS_* and LC_SYS_*
+ *     names the syscall lists check) and of
  *     src/kernel.h, the kernel ABI that only the library's sources use. Each
  *     is in one of the lists below: compared with the UAPI value
  *     (UAPI_CONSTANTS, UAPI_CONSTANTS_X86_64, UAPI_RENAMED, UAPI_FUNCTIONS),
@@ -55,6 +61,7 @@
 #include <asm/statfs.h>      /* struct statfs */
 #include <asm/termios.h>     /* struct termios, struct winsize, TC*, TIOC*, the modes' bits */
 #include <asm/unistd.h>      /* __NR_* */
+#include <linux/audit.h>     /* AUDIT_ARCH_*, which <lightc/syscall_table.h> defines too */
 #include <linux/auxvec.h>    /* AT_NULL, AT_PAGESZ */
 #include <linux/capability.h>  /* CAP_*, _LINUX_CAPABILITY_*, struct __user_cap_* */
 #include <linux/close_range.h>  /* CLOSE_RANGE_* */
@@ -1328,7 +1335,8 @@ AARCH64_HWCAPS(CHECK_HWCAP)
 /*
  * The syscalls of syscalls.def: SYSCALLS lists those both arches have, and
  * SYSCALLS_<ARCH>_ONLY those only one has. For a syscall syscalls.def gives
- * no number on an arch, an #error checks that the arch has no __NR_ for it.
+ * no number on an arch, an #error of the abi-syscall-table region below
+ * checks that the arch has no __NR_ for it.
  */
 /* BEGIN GENERATED abi-syscalls: from syscalls.def by tools/gensyscalls.sh */
 #define SYSCALLS(X)                                                         \
@@ -1357,12 +1365,6 @@ AARCH64_HWCAPS(CHECK_HWCAP)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)
-#if defined(__aarch64__) && defined(__NR_open)
-#error "syscalls.def gives open no aarch64 number, but aarch64 has __NR_open"
-#endif
-#if defined(__aarch64__) && defined(__NR_arch_prctl)
-#error "syscalls.def gives arch_prctl no aarch64 number, but aarch64 has __NR_arch_prctl"
-#endif
 /* END GENERATED abi-syscalls */
 
 #define CHECK_NR(name) \
@@ -1374,6 +1376,345 @@ SYSCALLS_X86_64_ONLY(CHECK_NR)
 #elif defined(__aarch64__)
 SYSCALLS_AARCH64_ONLY(CHECK_NR)
 #endif
+
+/* --- Both arches' syscall numbers: <lightc/syscall_table.h> --- */
+
+/*
+ * <lightc/syscall_table.h> gives each syscall of syscalls.def, of its
+ * syscall lines and of its number lines, as LC_SYS_X86_64_<name> and
+ * LC_SYS_AARCH64_<name>, (-1) where that arch has none. TABLE_<ARCH> lists
+ * the syscalls an arch numbers, and the compile for that arch compares each
+ * of its numbers with __NR_<name>; TABLE_<ARCH>_NONE lists those it does
+ * not, each of which must be (-1), and for each an #error checks that the
+ * arch has no __NR_<name>. Where both lines name a syscall, its SYS_<name>
+ * is its number in the table too.
+ *
+ * The header spells AUDIT_ARCH_X86_64 and AUDIT_ARCH_AARCH64, and the
+ * EM_X86_64, EM_AARCH64, __AUDIT_ARCH_64BIT and __AUDIT_ARCH_LE they are
+ * made of, as the kernel's headers do, so that a program may include it and
+ * <linux/audit.h> in either order. <linux/audit.h> is included above and
+ * its macros are not #undef'd, so the header's are second definitions, which
+ * GCC and clang accept with -Werror only when they have the same tokens:
+ * this compile fails if one is spelled otherwise. EM_X86_64 and EM_AARCH64
+ * are src/kernel.h's here, which UAPI_CONSTANTS checks.
+ */
+#include <lightc/syscall_table.h>
+
+/* BEGIN GENERATED abi-syscall-table: from syscalls.def by tools/gensyscalls.sh */
+#define TABLE_X86_64(X)                                                     \
+    X(read) X(write) X(open) X(close) X(lseek) X(mmap) X(mprotect)          \
+    X(munmap) X(brk) X(ioctl) X(writev) X(openat) X(getpid) X(madvise)      \
+    X(clone) X(arch_prctl) X(exit) X(gettid) X(futex) X(exit_group)         \
+    X(getdents64) X(socket) X(connect) X(sendto) X(recvfrom) X(shutdown)    \
+    X(bind) X(listen) X(getsockname) X(setsockopt) X(getsockopt) X(accept4) \
+    X(clock_gettime) X(nanosleep) X(clock_nanosleep) X(setitimer) X(execve) \
+    X(wait4) X(pipe2) X(dup3) X(fcntl) X(setsid) X(prlimit64)               \
+    X(rt_sigaction) X(rt_sigprocmask) X(kill) X(signalfd4) X(eventfd2)      \
+    X(timerfd_create) X(timerfd_settime) X(tgkill) X(sigaltstack)           \
+    X(rt_sigtimedwait) X(mount) X(umount2) X(pivot_root) X(chdir) X(fstat)  \
+    X(statx) X(mknodat) X(mkdirat) X(symlinkat) X(unlinkat) X(readlinkat)   \
+    X(fchownat) X(fchmodat) X(fchmodat2) X(faccessat2) X(fsync)             \
+    X(renameat2) X(fchmod) X(fchdir) X(chroot) X(linkat) X(utimensat)       \
+    X(umask) X(flock) X(statfs) X(fstatfs) X(memfd_create) X(execveat)      \
+    X(fsetxattr) X(fgetxattr) X(flistxattr) X(fremovexattr) X(unshare)      \
+    X(setns) X(sethostname) X(prctl) X(seccomp) X(getuid) X(setuid)         \
+    X(setgid) X(setgroups) X(setresuid) X(setresgid) X(geteuid) X(getgid)   \
+    X(getegid) X(capget) X(capset) X(io_uring_setup) X(io_uring_enter)      \
+    X(io_uring_register) X(open_tree) X(move_mount) X(fsopen) X(fsconfig)   \
+    X(fsmount) X(fspick) X(pidfd_open) X(clone3) X(close_range) X(openat2)  \
+    X(mount_setattr) X(pidfd_send_signal) X(waitid) X(ppoll) X(getrandom)   \
+    X(sched_setaffinity) X(sched_getaffinity) X(getcpu) X(sched_yield)      \
+    X(accept) X(acct) X(add_key) X(adjtimex) X(bpf) X(cachestat)            \
+    X(clock_adjtime) X(clock_getres) X(clock_settime) X(copy_file_range)    \
+    X(delete_module) X(dup) X(epoll_create1) X(epoll_ctl) X(epoll_pwait)    \
+    X(epoll_pwait2) X(faccessat) X(fadvise64) X(fallocate) X(fanotify_mark) \
+    X(fchown) X(fdatasync) X(finit_module) X(ftruncate) X(futex_requeue)    \
+    X(futex_wait) X(futex_waitv) X(futex_wake) X(get_mempolicy)             \
+    X(get_robust_list) X(getcwd) X(getgroups) X(getitimer) X(getpeername)   \
+    X(getpgid) X(getppid) X(getpriority) X(getresgid) X(getresuid)          \
+    X(getrlimit) X(getrusage) X(getsid) X(gettimeofday) X(getxattr)         \
+    X(init_module) X(inotify_add_watch) X(inotify_init1)                    \
+    X(inotify_rm_watch) X(io_cancel) X(io_destroy) X(io_getevents)          \
+    X(io_pgetevents) X(io_setup) X(io_submit) X(ioprio_get) X(ioprio_set)   \
+    X(kcmp) X(kexec_file_load) X(kexec_load) X(keyctl) X(landlock_add_rule) \
+    X(landlock_create_ruleset) X(landlock_restrict_self) X(lgetxattr)       \
+    X(listmount) X(listxattr) X(llistxattr) X(lookup_dcookie)               \
+    X(lremovexattr) X(lsetxattr) X(map_shadow_stack) X(mbind) X(membarrier) \
+    X(memfd_secret) X(migrate_pages) X(mincore) X(mlock) X(mlock2)          \
+    X(mlockall) X(move_pages) X(mq_getsetattr) X(mq_notify) X(mq_open)      \
+    X(mq_timedreceive) X(mq_timedsend) X(mq_unlink) X(mremap) X(msgctl)     \
+    X(msgget) X(msgrcv) X(msgsnd) X(msync) X(munlock) X(munlockall)         \
+    X(name_to_handle_at) X(newfstatat) X(nfsservctl) X(open_by_handle_at)   \
+    X(perf_event_open) X(personality) X(pidfd_getfd) X(pkey_alloc)          \
+    X(pkey_free) X(pkey_mprotect) X(pread64) X(preadv) X(preadv2)           \
+    X(process_madvise) X(process_mrelease) X(process_vm_readv)              \
+    X(process_vm_writev) X(pselect6) X(ptrace) X(pwrite64) X(pwritev)       \
+    X(pwritev2) X(quotactl) X(readahead) X(readv) X(reboot) X(recvmmsg)     \
+    X(recvmsg) X(remap_file_pages) X(removexattr) X(renameat)               \
+    X(request_key) X(restart_syscall) X(rseq) X(rt_sigpending)              \
+    X(rt_sigqueueinfo) X(rt_sigreturn) X(rt_sigsuspend)                     \
+    X(rt_tgsigqueueinfo) X(sched_get_priority_max)                          \
+    X(sched_get_priority_min) X(sched_getattr) X(sched_getparam)            \
+    X(sched_getscheduler) X(sched_rr_get_interval) X(sched_setattr)         \
+    X(sched_setparam) X(sched_setscheduler) X(semctl) X(semget) X(semop)    \
+    X(semtimedop) X(sendfile) X(sendmmsg) X(sendmsg) X(set_mempolicy)       \
+    X(set_mempolicy_home_node) X(set_robust_list) X(set_tid_address)        \
+    X(setfsgid) X(setfsuid) X(setpgid) X(setpriority) X(setregid)           \
+    X(setreuid) X(setrlimit) X(settimeofday) X(setxattr) X(shmat) X(shmctl) \
+    X(shmdt) X(shmget) X(socketpair) X(splice) X(statmount) X(swapoff)      \
+    X(swapon) X(sync) X(sync_file_range) X(syncfs) X(sysinfo) X(tee)        \
+    X(timer_create) X(timer_delete) X(timer_getoverrun) X(timer_gettime)    \
+    X(timer_settime) X(timerfd_gettime) X(times) X(tkill) X(truncate)       \
+    X(uname) X(userfaultfd) X(vmsplice) X(_sysctl) X(access) X(alarm)       \
+    X(chmod) X(chown) X(creat) X(create_module) X(dup2) X(epoll_create)     \
+    X(epoll_wait) X(eventfd) X(fork) X(futimesat) X(get_kernel_syms)        \
+    X(get_thread_area) X(getdents) X(getpgrp) X(inotify_init) X(ioperm)     \
+    X(iopl) X(lchown) X(link) X(lstat) X(mkdir) X(mknod) X(pause) X(pipe)   \
+    X(poll) X(query_module) X(readlink) X(rename) X(rmdir) X(select)        \
+    X(set_thread_area) X(signalfd) X(stat) X(symlink) X(sysfs) X(time)      \
+    X(unlink) X(uselib) X(ustat) X(utime) X(utimes) X(vfork)
+#define TABLE_AARCH64(X)                                                    \
+    X(read) X(write) X(close) X(lseek) X(mmap) X(mprotect) X(munmap) X(brk) \
+    X(ioctl) X(writev) X(openat) X(getpid) X(madvise) X(clone) X(exit)      \
+    X(gettid) X(futex) X(exit_group) X(getdents64) X(socket) X(connect)     \
+    X(sendto) X(recvfrom) X(shutdown) X(bind) X(listen) X(getsockname)      \
+    X(setsockopt) X(getsockopt) X(accept4) X(clock_gettime) X(nanosleep)    \
+    X(clock_nanosleep) X(setitimer) X(execve) X(wait4) X(pipe2) X(dup3)     \
+    X(fcntl) X(setsid) X(prlimit64) X(rt_sigaction) X(rt_sigprocmask)       \
+    X(kill) X(signalfd4) X(eventfd2) X(timerfd_create) X(timerfd_settime)   \
+    X(tgkill) X(sigaltstack) X(rt_sigtimedwait) X(mount) X(umount2)         \
+    X(pivot_root) X(chdir) X(fstat) X(statx) X(mknodat) X(mkdirat)          \
+    X(symlinkat) X(unlinkat) X(readlinkat) X(fchownat) X(fchmodat)          \
+    X(fchmodat2) X(faccessat2) X(fsync) X(renameat2) X(fchmod) X(fchdir)    \
+    X(chroot) X(linkat) X(utimensat) X(umask) X(flock) X(statfs) X(fstatfs) \
+    X(memfd_create) X(execveat) X(fsetxattr) X(fgetxattr) X(flistxattr)     \
+    X(fremovexattr) X(unshare) X(setns) X(sethostname) X(prctl) X(seccomp)  \
+    X(getuid) X(setuid) X(setgid) X(setgroups) X(setresuid) X(setresgid)    \
+    X(geteuid) X(getgid) X(getegid) X(capget) X(capset) X(io_uring_setup)   \
+    X(io_uring_enter) X(io_uring_register) X(open_tree) X(move_mount)       \
+    X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open) X(clone3)      \
+    X(close_range) X(openat2) X(mount_setattr) X(pidfd_send_signal)         \
+    X(waitid) X(ppoll) X(getrandom) X(sched_setaffinity)                    \
+    X(sched_getaffinity) X(getcpu) X(sched_yield) X(accept) X(acct)         \
+    X(add_key) X(adjtimex) X(bpf) X(cachestat) X(clock_adjtime)             \
+    X(clock_getres) X(clock_settime) X(copy_file_range) X(delete_module)    \
+    X(dup) X(epoll_create1) X(epoll_ctl) X(epoll_pwait) X(epoll_pwait2)     \
+    X(faccessat) X(fadvise64) X(fallocate) X(fanotify_mark) X(fchown)       \
+    X(fdatasync) X(finit_module) X(ftruncate) X(futex_requeue)              \
+    X(futex_wait) X(futex_waitv) X(futex_wake) X(get_mempolicy)             \
+    X(get_robust_list) X(getcwd) X(getgroups) X(getitimer) X(getpeername)   \
+    X(getpgid) X(getppid) X(getpriority) X(getresgid) X(getresuid)          \
+    X(getrlimit) X(getrusage) X(getsid) X(gettimeofday) X(getxattr)         \
+    X(init_module) X(inotify_add_watch) X(inotify_init1)                    \
+    X(inotify_rm_watch) X(io_cancel) X(io_destroy) X(io_getevents)          \
+    X(io_pgetevents) X(io_setup) X(io_submit) X(ioprio_get) X(ioprio_set)   \
+    X(kcmp) X(kexec_file_load) X(kexec_load) X(keyctl) X(landlock_add_rule) \
+    X(landlock_create_ruleset) X(landlock_restrict_self) X(lgetxattr)       \
+    X(listmount) X(listxattr) X(llistxattr) X(lookup_dcookie)               \
+    X(lremovexattr) X(lsetxattr) X(map_shadow_stack) X(mbind) X(membarrier) \
+    X(memfd_secret) X(migrate_pages) X(mincore) X(mlock) X(mlock2)          \
+    X(mlockall) X(move_pages) X(mq_getsetattr) X(mq_notify) X(mq_open)      \
+    X(mq_timedreceive) X(mq_timedsend) X(mq_unlink) X(mremap) X(msgctl)     \
+    X(msgget) X(msgrcv) X(msgsnd) X(msync) X(munlock) X(munlockall)         \
+    X(name_to_handle_at) X(newfstatat) X(nfsservctl) X(open_by_handle_at)   \
+    X(perf_event_open) X(personality) X(pidfd_getfd) X(pkey_alloc)          \
+    X(pkey_free) X(pkey_mprotect) X(pread64) X(preadv) X(preadv2)           \
+    X(process_madvise) X(process_mrelease) X(process_vm_readv)              \
+    X(process_vm_writev) X(pselect6) X(ptrace) X(pwrite64) X(pwritev)       \
+    X(pwritev2) X(quotactl) X(readahead) X(readv) X(reboot) X(recvmmsg)     \
+    X(recvmsg) X(remap_file_pages) X(removexattr) X(renameat)               \
+    X(request_key) X(restart_syscall) X(rseq) X(rt_sigpending)              \
+    X(rt_sigqueueinfo) X(rt_sigreturn) X(rt_sigsuspend)                     \
+    X(rt_tgsigqueueinfo) X(sched_get_priority_max)                          \
+    X(sched_get_priority_min) X(sched_getattr) X(sched_getparam)            \
+    X(sched_getscheduler) X(sched_rr_get_interval) X(sched_setattr)         \
+    X(sched_setparam) X(sched_setscheduler) X(semctl) X(semget) X(semop)    \
+    X(semtimedop) X(sendfile) X(sendmmsg) X(sendmsg) X(set_mempolicy)       \
+    X(set_mempolicy_home_node) X(set_robust_list) X(set_tid_address)        \
+    X(setfsgid) X(setfsuid) X(setpgid) X(setpriority) X(setregid)           \
+    X(setreuid) X(setrlimit) X(settimeofday) X(setxattr) X(shmat) X(shmctl) \
+    X(shmdt) X(shmget) X(socketpair) X(splice) X(statmount) X(swapoff)      \
+    X(swapon) X(sync) X(sync_file_range) X(syncfs) X(sysinfo) X(tee)        \
+    X(timer_create) X(timer_delete) X(timer_getoverrun) X(timer_gettime)    \
+    X(timer_settime) X(timerfd_gettime) X(times) X(tkill) X(truncate)       \
+    X(uname) X(userfaultfd) X(vmsplice)
+#define TABLE_X86_64_NONE(X)
+#define TABLE_AARCH64_NONE(X)                                               \
+    X(open) X(arch_prctl) X(_sysctl) X(access) X(alarm) X(chmod) X(chown)   \
+    X(creat) X(create_module) X(dup2) X(epoll_create) X(epoll_wait)         \
+    X(eventfd) X(fork) X(futimesat) X(get_kernel_syms) X(get_thread_area)   \
+    X(getdents) X(getpgrp) X(inotify_init) X(ioperm) X(iopl) X(lchown)      \
+    X(link) X(lstat) X(mkdir) X(mknod) X(pause) X(pipe) X(poll)             \
+    X(query_module) X(readlink) X(rename) X(rmdir) X(select)                \
+    X(set_thread_area) X(signalfd) X(stat) X(symlink) X(sysfs) X(time)      \
+    X(unlink) X(uselib) X(ustat) X(utime) X(utimes) X(vfork)
+#if defined(__aarch64__) && defined(__NR_open)
+#error "syscalls.def gives open no aarch64 number, but aarch64 has __NR_open"
+#endif
+#if defined(__aarch64__) && defined(__NR_arch_prctl)
+#error "syscalls.def gives arch_prctl no aarch64 number, but aarch64 has __NR_arch_prctl"
+#endif
+#if defined(__aarch64__) && defined(__NR__sysctl)
+#error "syscalls.def gives _sysctl no aarch64 number, but aarch64 has __NR__sysctl"
+#endif
+#if defined(__aarch64__) && defined(__NR_access)
+#error "syscalls.def gives access no aarch64 number, but aarch64 has __NR_access"
+#endif
+#if defined(__aarch64__) && defined(__NR_alarm)
+#error "syscalls.def gives alarm no aarch64 number, but aarch64 has __NR_alarm"
+#endif
+#if defined(__aarch64__) && defined(__NR_chmod)
+#error "syscalls.def gives chmod no aarch64 number, but aarch64 has __NR_chmod"
+#endif
+#if defined(__aarch64__) && defined(__NR_chown)
+#error "syscalls.def gives chown no aarch64 number, but aarch64 has __NR_chown"
+#endif
+#if defined(__aarch64__) && defined(__NR_creat)
+#error "syscalls.def gives creat no aarch64 number, but aarch64 has __NR_creat"
+#endif
+#if defined(__aarch64__) && defined(__NR_create_module)
+#error "syscalls.def gives create_module no aarch64 number, but aarch64 has __NR_create_module"
+#endif
+#if defined(__aarch64__) && defined(__NR_dup2)
+#error "syscalls.def gives dup2 no aarch64 number, but aarch64 has __NR_dup2"
+#endif
+#if defined(__aarch64__) && defined(__NR_epoll_create)
+#error "syscalls.def gives epoll_create no aarch64 number, but aarch64 has __NR_epoll_create"
+#endif
+#if defined(__aarch64__) && defined(__NR_epoll_wait)
+#error "syscalls.def gives epoll_wait no aarch64 number, but aarch64 has __NR_epoll_wait"
+#endif
+#if defined(__aarch64__) && defined(__NR_eventfd)
+#error "syscalls.def gives eventfd no aarch64 number, but aarch64 has __NR_eventfd"
+#endif
+#if defined(__aarch64__) && defined(__NR_fork)
+#error "syscalls.def gives fork no aarch64 number, but aarch64 has __NR_fork"
+#endif
+#if defined(__aarch64__) && defined(__NR_futimesat)
+#error "syscalls.def gives futimesat no aarch64 number, but aarch64 has __NR_futimesat"
+#endif
+#if defined(__aarch64__) && defined(__NR_get_kernel_syms)
+#error "syscalls.def gives get_kernel_syms no aarch64 number, but aarch64 has __NR_get_kernel_syms"
+#endif
+#if defined(__aarch64__) && defined(__NR_get_thread_area)
+#error "syscalls.def gives get_thread_area no aarch64 number, but aarch64 has __NR_get_thread_area"
+#endif
+#if defined(__aarch64__) && defined(__NR_getdents)
+#error "syscalls.def gives getdents no aarch64 number, but aarch64 has __NR_getdents"
+#endif
+#if defined(__aarch64__) && defined(__NR_getpgrp)
+#error "syscalls.def gives getpgrp no aarch64 number, but aarch64 has __NR_getpgrp"
+#endif
+#if defined(__aarch64__) && defined(__NR_inotify_init)
+#error "syscalls.def gives inotify_init no aarch64 number, but aarch64 has __NR_inotify_init"
+#endif
+#if defined(__aarch64__) && defined(__NR_ioperm)
+#error "syscalls.def gives ioperm no aarch64 number, but aarch64 has __NR_ioperm"
+#endif
+#if defined(__aarch64__) && defined(__NR_iopl)
+#error "syscalls.def gives iopl no aarch64 number, but aarch64 has __NR_iopl"
+#endif
+#if defined(__aarch64__) && defined(__NR_lchown)
+#error "syscalls.def gives lchown no aarch64 number, but aarch64 has __NR_lchown"
+#endif
+#if defined(__aarch64__) && defined(__NR_link)
+#error "syscalls.def gives link no aarch64 number, but aarch64 has __NR_link"
+#endif
+#if defined(__aarch64__) && defined(__NR_lstat)
+#error "syscalls.def gives lstat no aarch64 number, but aarch64 has __NR_lstat"
+#endif
+#if defined(__aarch64__) && defined(__NR_mkdir)
+#error "syscalls.def gives mkdir no aarch64 number, but aarch64 has __NR_mkdir"
+#endif
+#if defined(__aarch64__) && defined(__NR_mknod)
+#error "syscalls.def gives mknod no aarch64 number, but aarch64 has __NR_mknod"
+#endif
+#if defined(__aarch64__) && defined(__NR_pause)
+#error "syscalls.def gives pause no aarch64 number, but aarch64 has __NR_pause"
+#endif
+#if defined(__aarch64__) && defined(__NR_pipe)
+#error "syscalls.def gives pipe no aarch64 number, but aarch64 has __NR_pipe"
+#endif
+#if defined(__aarch64__) && defined(__NR_poll)
+#error "syscalls.def gives poll no aarch64 number, but aarch64 has __NR_poll"
+#endif
+#if defined(__aarch64__) && defined(__NR_query_module)
+#error "syscalls.def gives query_module no aarch64 number, but aarch64 has __NR_query_module"
+#endif
+#if defined(__aarch64__) && defined(__NR_readlink)
+#error "syscalls.def gives readlink no aarch64 number, but aarch64 has __NR_readlink"
+#endif
+#if defined(__aarch64__) && defined(__NR_rename)
+#error "syscalls.def gives rename no aarch64 number, but aarch64 has __NR_rename"
+#endif
+#if defined(__aarch64__) && defined(__NR_rmdir)
+#error "syscalls.def gives rmdir no aarch64 number, but aarch64 has __NR_rmdir"
+#endif
+#if defined(__aarch64__) && defined(__NR_select)
+#error "syscalls.def gives select no aarch64 number, but aarch64 has __NR_select"
+#endif
+#if defined(__aarch64__) && defined(__NR_set_thread_area)
+#error "syscalls.def gives set_thread_area no aarch64 number, but aarch64 has __NR_set_thread_area"
+#endif
+#if defined(__aarch64__) && defined(__NR_signalfd)
+#error "syscalls.def gives signalfd no aarch64 number, but aarch64 has __NR_signalfd"
+#endif
+#if defined(__aarch64__) && defined(__NR_stat)
+#error "syscalls.def gives stat no aarch64 number, but aarch64 has __NR_stat"
+#endif
+#if defined(__aarch64__) && defined(__NR_symlink)
+#error "syscalls.def gives symlink no aarch64 number, but aarch64 has __NR_symlink"
+#endif
+#if defined(__aarch64__) && defined(__NR_sysfs)
+#error "syscalls.def gives sysfs no aarch64 number, but aarch64 has __NR_sysfs"
+#endif
+#if defined(__aarch64__) && defined(__NR_time)
+#error "syscalls.def gives time no aarch64 number, but aarch64 has __NR_time"
+#endif
+#if defined(__aarch64__) && defined(__NR_unlink)
+#error "syscalls.def gives unlink no aarch64 number, but aarch64 has __NR_unlink"
+#endif
+#if defined(__aarch64__) && defined(__NR_uselib)
+#error "syscalls.def gives uselib no aarch64 number, but aarch64 has __NR_uselib"
+#endif
+#if defined(__aarch64__) && defined(__NR_ustat)
+#error "syscalls.def gives ustat no aarch64 number, but aarch64 has __NR_ustat"
+#endif
+#if defined(__aarch64__) && defined(__NR_utime)
+#error "syscalls.def gives utime no aarch64 number, but aarch64 has __NR_utime"
+#endif
+#if defined(__aarch64__) && defined(__NR_utimes)
+#error "syscalls.def gives utimes no aarch64 number, but aarch64 has __NR_utimes"
+#endif
+#if defined(__aarch64__) && defined(__NR_vfork)
+#error "syscalls.def gives vfork no aarch64 number, but aarch64 has __NR_vfork"
+#endif
+/* END GENERATED abi-syscall-table */
+
+#if defined(__x86_64__)
+#define CHECK_TABLE_NR(name) \
+    _Static_assert(LC_SYS_X86_64_##name == __NR_##name, "LC_SYS_X86_64_" #name " differs from __NR_" #name);
+#define CHECK_TABLE_NONE(name) \
+    _Static_assert(LC_SYS_X86_64_##name == -1, "LC_SYS_X86_64_" #name " is not -1");
+#define CHECK_TABLE_SYS(name) \
+    _Static_assert(SYS_##name == LC_SYS_X86_64_##name, "SYS_" #name " differs from LC_SYS_X86_64_" #name);
+TABLE_X86_64(CHECK_TABLE_NR)
+TABLE_X86_64_NONE(CHECK_TABLE_NONE)
+SYSCALLS_X86_64_ONLY(CHECK_TABLE_SYS)
+_Static_assert(AUDIT_ARCH_X86_64 == 0xc000003eU, "AUDIT_ARCH_X86_64 differs from the kernel's");
+#elif defined(__aarch64__)
+#define CHECK_TABLE_NR(name) \
+    _Static_assert(LC_SYS_AARCH64_##name == __NR_##name, "LC_SYS_AARCH64_" #name " differs from __NR_" #name);
+#define CHECK_TABLE_NONE(name) \
+    _Static_assert(LC_SYS_AARCH64_##name == -1, "LC_SYS_AARCH64_" #name " is not -1");
+#define CHECK_TABLE_SYS(name) \
+    _Static_assert(SYS_##name == LC_SYS_AARCH64_##name, "SYS_" #name " differs from LC_SYS_AARCH64_" #name);
+TABLE_AARCH64(CHECK_TABLE_NR)
+TABLE_AARCH64_NONE(CHECK_TABLE_NONE)
+SYSCALLS_AARCH64_ONLY(CHECK_TABLE_SYS)
+_Static_assert(AUDIT_ARCH_AARCH64 == 0xc00000b7U, "AUDIT_ARCH_AARCH64 differs from the kernel's");
+#endif
+SYSCALLS(CHECK_TABLE_SYS)
 
 /* --- Errno values --- */
 

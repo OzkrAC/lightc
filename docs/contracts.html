@@ -377,6 +377,8 @@ lightc 0.2.0 needs Linux 5.10 or later, on x86_64 or aarch64. 5.10 is the oldest
 
 Two system calls lightc can make are newer than 5.10: `fchmodat2`, from 6.6, and `mount_setattr`, from 5.12. And a call the kernel has can still be taken away: a seccomp filter can answer it with `ENOSYS`, as container runtimes do for `clone3`, or with `EPERM`, and the sysctl `kernel.io_uring_disabled`, from 6.6, can forbid io_uring.
 
+A seccomp filter that names calls by the numbers of `<lightc/syscall_table.h>` names the kernel's: each `LC_SYS_X86_64_<name>` and `LC_SYS_AARCH64_<name>` is that arch's `__NR_<name>`, and each -1 a call that arch does not have, so a filter written for either arch on the other names the calls it means. `tests/abi_check.c`, which CI compiles against each arch's UAPI headers, fails otherwise. Which calls a function of lightc makes, and so which a filter must leave it, `api/syscalls.tsv` says.
+
 ### Feature probes {#probes}
 
 `lc_probe_kernel(LC_KFEAT_*)`, in `<lightc/probe.h>`, tells whether this process can use a feature. Its error is 0 when it can, `LC_ERR_NOSYS` when a call of the feature answers `ENOSYS`, and `LC_ERR_PERM` when one answers `EPERM` where the kernel itself would not, or when `kernel.io_uring_disabled` forbids this process io_uring. A feature that is present can still fail for want of a resource, as a ring does without memory.

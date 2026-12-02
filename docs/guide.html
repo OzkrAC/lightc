@@ -16,7 +16,7 @@ docs.css
 # Core & conventions {#top}
 
 {.brief}
-The error model, startup, exit and crashes, and the raw syscall layer shared by every module. `result.h`, `lifecycle.h`, `assert.h`, `syscall.h`, `types.h`.
+The error model, startup, exit and crashes, and the raw syscall layer shared by every module. `result.h`, `lifecycle.h`, `assert.h`, `syscall.h`, `syscall_table.h`, `types.h`.
 
 ::toc
 
@@ -272,6 +272,32 @@ The extended attributes of the file `fd` is open on, by the fd forms of the call
 **Constants.** `syscall.h` also defines the flags and file descriptors the wrappers take: `STDIN` (0), `STDOUT` (1), `STDERR` (2); open flags `O_RDONLY`, `O_WRONLY`, `O_CREAT`, `O_TRUNC`; protection `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`; mapping `MAP_PRIVATE`, `MAP_SHARED`, `MAP_ANONYMOUS`, `MAP_FIXED`.
 
 The constants of the file calls keep the kernel's names, with no `LC_` prefix: the whole `O_*` set, among them `O_PATH` and `O_TMPFILE`, the `S_IF*` file types and `S_I*` permission bits, the `AT_*` flags, the `F_*` commands of `fcntl`, `FD_CLOEXEC`, `F_RDLCK`, `F_WRLCK`, `F_UNLCK` and the `F_SEAL_*` seals, `LOCK_*`, `MFD_*`, `UTIME_NOW` and `UTIME_OMIT`, `ST_*`, and `MS_NOATIME`, `MS_NODIRATIME`, `MS_RELATIME` and `MS_STRICTATIME` beside the other `MS_*`. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE`, and so `O_TMPFILE`, have other values on aarch64 than on x86_64, and the header gives each arch's. `tests/abi_check.c` checks each against the kernel's headers for both arches, or says why none can.
+
+**Both arches' numbers, for seccomp filters.** `<lightc/syscall_table.h>` gives the number of each syscall of `syscalls.def` on both arches, whichever arch it is built for: `LC_SYS_X86_64_<name>` and `LC_SYS_AARCH64_<name>`, `(-1)` where that arch has no such call. Those are the calls lightc makes, whose `SYS_` names are the numbers of the arch it is built for, and the calls that lightbox's filters name, which have no `SYS_` name. A filter for the other arch, or a test that checks the program of each arch, takes its numbers there, where the kernel's headers give only the host's. `<name>` is the kernel's, as in `__NR_<name>`: `fstatat` is `newfstatat` on both arches, and the calls that aarch64 has only in a newer form, such as `open`, `stat`, `poll` and `fork`, are -1 on aarch64; `syscalls.def` names the call that does the work of each there. No call of the 32-bit ABIs, such as `clock_gettime64`, is on either arch. `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64` are the arch a filter reads in `seccomp_data.arch`, spelled as `<linux/audit.h>` spells them, as are the `EM_` and `__AUDIT_ARCH_` macros they are made of, so that header and this one may be included in either order. The header includes nothing and refers to nothing in the library, so a filter generator built with a C library can include it alone; so it is the one lightc header that does not define the `LC_HAS_` macros. `tests/abi_check.c` checks each number against that arch's UAPI headers, and each -1 against the absence of the call there. A table of rows picks the numbers of the arch it is built for, after the filter has checked `seccomp_data.arch` against `TARGET_ARCH`:
+
+```c
+#include <stdint.h>
+#include <lightc/result.h>          /* LC_ERR_* */
+#include <lightc/syscall_table.h>
+
+#if defined(TARGET_AARCH64)
+#define TARGET_ARCH AUDIT_ARCH_AARCH64
+#define NR(name) LC_SYS_AARCH64_##name
+#else
+#define TARGET_ARCH AUDIT_ARCH_X86_64
+#define NR(name) LC_SYS_X86_64_##name
+#endif
+
+#define DENY(X) X(ptrace, LC_ERR_PERM) X(bpf, LC_ERR_PERM) X(clone3, LC_ERR_NOSYS)
+#define ROW(name, err) { NR(name), err },
+static const struct { int32_t nr; uint16_t err; } deny[] = { DENY(ROW) };
+
+/* A row of a call the target lacks would hold -1, which matches no call. */
+#define ON_TARGET(name, err) _Static_assert(NR(name) >= 0, #name " is not a call of the target");
+DENY(ON_TARGET)
+```
+
+The calls that each function of lightc makes, which a filter must allow for it, are in `api/syscalls.tsv`.
 
 :::member{#lc_runtime_page_size}
 ```c

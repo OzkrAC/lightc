@@ -4,6 +4,9 @@
 #
 #   include/lightc/arch/x86_64/syscall_nr.h   SYS_* for x86_64
 #   include/lightc/arch/aarch64/syscall_nr.h  SYS_* for aarch64
+#   include/lightc/syscall_table.h            LC_SYS_X86_64_* and
+#                                             LC_SYS_AARCH64_*, both arches'
+#                                             numbers on either arch
 #   include/lightc/result.h                   the LC_ERR_* errno values and
 #                                             their lc_error_name cases
 #   tests/abi_check.c                         its lists of the syscalls and
@@ -32,6 +35,15 @@
 #     nothing checks ARGS against the kernel: check it by hand. It goes in a
 #     comment in syscall_nr.h, and ci/abilint.sh fails on each call
 #     lc_syscallN(SYS_NAME, ...) whose N is not ARGS.
+#
+#   number NAME X86_64 AARCH64
+#     A syscall that lightc makes no call of, numbered only for seccomp
+#     filters: <lightc/syscall_table.h> gives its numbers as it gives a
+#     syscall line's, but it has no SYS_NAME and no ARGS. When lightc comes
+#     to call it, its number line becomes a syscall line, with its ARGS.
+#
+#   A NAME is on one line only, of either kind, and no two lines give one
+#   arch the same number.
 #
 #   errno NAME VALUE DESCRIPTION
 #     An errno of asm-generic/errno-base.h or asm-generic/errno.h, in their
@@ -232,6 +244,257 @@ syscall getcpu             309     168      3
 
 # fault injection: the chaos points of the faultinject build (src/fault.c)
 syscall sched_yield        24      124      0
+
+# --- Syscall numbers only ---
+#
+# The syscalls that lightc makes no call of, numbered for seccomp filters
+# (<lightc/syscall_table.h>): each that lightbox's filters name
+# (lightbox_seccomp.h, and the numbers of its lightbox_sys.h) and that has
+# no syscall line above. By name.
+#
+#      name                     x86_64  aarch64
+
+number accept                   43      202
+number acct                     163     89
+number add_key                  248     217
+number adjtimex                 159     171
+number bpf                      321     280
+number cachestat                451     451
+number clock_adjtime            305     266
+number clock_getres             229     114
+number clock_settime            227     112
+number copy_file_range          326     285
+number delete_module            176     106
+number dup                      32      23
+number epoll_create1            291     20
+number epoll_ctl                233     21
+number epoll_pwait              281     22
+number epoll_pwait2             441     441
+number faccessat                269     48
+number fadvise64                221     223
+number fallocate                285     47
+number fanotify_mark            301     263
+number fchown                   93      55
+number fdatasync                75      83
+number finit_module             313     273
+number ftruncate                77      46
+number futex_requeue            456     456
+number futex_wait               455     455
+number futex_waitv              449     449
+number futex_wake               454     454
+number get_mempolicy            239     236
+number get_robust_list          274     100
+number getcwd                   79      17
+number getgroups                115     158
+number getitimer                36      102
+number getpeername              52      205
+number getpgid                  121     155
+number getppid                  110     173
+number getpriority              140     141
+number getresgid                120     150
+number getresuid                118     148
+number getrlimit                97      163
+number getrusage                98      165
+number getsid                   124     156
+number gettimeofday             96      169
+number getxattr                 191     8
+number init_module              175     105
+number inotify_add_watch        254     27
+number inotify_init1            294     26
+number inotify_rm_watch         255     28
+number io_cancel                210     3
+number io_destroy               207     1
+number io_getevents             208     4
+number io_pgetevents            333     292
+number io_setup                 206     0
+number io_submit                209     2
+number ioprio_get               252     31
+number ioprio_set               251     30
+number kcmp                     312     272
+number kexec_file_load          320     294
+number kexec_load               246     104
+number keyctl                   250     219
+number landlock_add_rule        445     445
+number landlock_create_ruleset  444     444
+number landlock_restrict_self   446     446
+number lgetxattr                192     9
+number listmount                458     458
+number listxattr                194     11
+number llistxattr               195     12
+number lookup_dcookie           212     18
+number lremovexattr             198     15
+number lsetxattr                189     6
+number map_shadow_stack         453     453
+number mbind                    237     235
+number membarrier               324     283
+number memfd_secret             447     447
+number migrate_pages            256     238
+number mincore                  27      232
+number mlock                    149     228
+number mlock2                   325     284
+number mlockall                 151     230
+number move_pages               279     239
+number mq_getsetattr            245     185
+number mq_notify                244     184
+number mq_open                  240     180
+number mq_timedreceive          243     183
+number mq_timedsend             242     182
+number mq_unlink                241     181
+number mremap                   25      216
+number msgctl                   71      187
+number msgget                   68      186
+number msgrcv                   70      188
+number msgsnd                   69      189
+number msync                    26      227
+number munlock                  150     229
+number munlockall               152     231
+number name_to_handle_at        303     264
+number newfstatat               262     79
+number nfsservctl               180     42
+number open_by_handle_at        304     265
+number perf_event_open          298     241
+number personality              135     92
+number pidfd_getfd              438     438
+number pkey_alloc               330     289
+number pkey_free                331     290
+number pkey_mprotect            329     288
+number pread64                  17      67
+number preadv                   295     69
+number preadv2                  327     286
+number process_madvise          440     440
+number process_mrelease         448     448
+number process_vm_readv         310     270
+number process_vm_writev        311     271
+number pselect6                 270     72
+number ptrace                   101     117
+number pwrite64                 18      68
+number pwritev                  296     70
+number pwritev2                 328     287
+number quotactl                 179     60
+number readahead                187     213
+number readv                    19      65
+number reboot                   169     142
+number recvmmsg                 299     243
+number recvmsg                  47      212
+number remap_file_pages         216     234
+number removexattr              197     14
+number renameat                 264     38
+number request_key              249     218
+number restart_syscall          219     128
+number rseq                     334     293
+number rt_sigpending            127     136
+number rt_sigqueueinfo          129     138
+number rt_sigreturn             15      139
+number rt_sigsuspend            130     133
+number rt_tgsigqueueinfo        297     240
+number sched_get_priority_max   146     125
+number sched_get_priority_min   147     126
+number sched_getattr            315     275
+number sched_getparam           143     121
+number sched_getscheduler       145     120
+number sched_rr_get_interval    148     127
+number sched_setattr            314     274
+number sched_setparam           142     118
+number sched_setscheduler       144     119
+number semctl                   66      191
+number semget                   64      190
+number semop                    65      193
+number semtimedop               220     192
+number sendfile                 40      71
+number sendmmsg                 307     269
+number sendmsg                  46      211
+number set_mempolicy            238     237
+number set_mempolicy_home_node  450     450
+number set_robust_list          273     99
+number set_tid_address          218     96
+number setfsgid                 123     152
+number setfsuid                 122     151
+number setpgid                  109     154
+number setpriority              141     140
+number setregid                 114     143
+number setreuid                 113     145
+number setrlimit                160     164
+number settimeofday             164     170
+number setxattr                 188     5
+number shmat                    30      196
+number shmctl                   31      195
+number shmdt                    67      197
+number shmget                   29      194
+number socketpair               53      199
+number splice                   275     76
+number statmount                457     457
+number swapoff                  168     225
+number swapon                   167     224
+number sync                     162     81
+number sync_file_range          277     84
+number syncfs                   306     267
+number sysinfo                  99      179
+number tee                      276     77
+number timer_create             222     107
+number timer_delete             226     111
+number timer_getoverrun         225     109
+number timer_gettime            224     108
+number timer_settime            223     110
+number timerfd_gettime          287     87
+number times                    100     153
+number tkill                    200     130
+number truncate                 76      45
+number uname                    63      160
+number userfaultfd              323     282
+number vmsplice                 278     75
+
+# The calls x86_64 has and aarch64 does not, each with the call that does
+# its work on aarch64: the old forms of calls that aarch64 has only in a
+# newer one, and x86_64's own, which have none. open and arch_prctl are
+# syscall lines, above.
+#
+#      name                     x86_64  aarch64
+
+number _sysctl                  156     -       # none: ENOSYS since Linux 5.5
+number access                   21      -       # faccessat
+number alarm                    37      -       # setitimer
+number chmod                    90      -       # fchmodat
+number chown                    92      -       # fchownat
+number creat                    85      -       # openat, with O_CREAT|O_WRONLY|O_TRUNC
+number create_module            174     -       # none: ENOSYS since Linux 2.6
+number dup2                     33      -       # dup3
+number epoll_create             213     -       # epoll_create1
+number epoll_wait               232     -       # epoll_pwait
+number eventfd                  284     -       # eventfd2
+number fork                     57      -       # clone, with SIGCHLD
+number futimesat                261     -       # utimensat
+number get_kernel_syms          177     -       # none: ENOSYS since Linux 2.6
+number get_thread_area          211     -       # none: x86's TLS segments
+number getdents                 78      -       # getdents64
+number getpgrp                  111     -       # getpgid, of 0
+number inotify_init             253     -       # inotify_init1
+number ioperm                   173     -       # none: x86's I/O ports
+number iopl                     172     -       # none: x86's I/O ports
+number lchown                   94      -       # fchownat, with AT_SYMLINK_NOFOLLOW
+number link                     86      -       # linkat
+number lstat                    6       -       # newfstatat, with AT_SYMLINK_NOFOLLOW
+number mkdir                    83      -       # mkdirat
+number mknod                    133     -       # mknodat
+number pause                    34      -       # ppoll, of no fds
+number pipe                     22      -       # pipe2
+number poll                     7       -       # ppoll
+number query_module             178     -       # none: ENOSYS since Linux 2.6
+number readlink                 89      -       # readlinkat
+number rename                   82      -       # renameat
+number rmdir                    84      -       # unlinkat, with AT_REMOVEDIR
+number select                   23      -       # pselect6
+number set_thread_area          205     -       # none: x86's TLS segments
+number signalfd                 282     -       # signalfd4
+number stat                     4       -       # newfstatat
+number symlink                  88      -       # symlinkat
+number sysfs                    139     -       # none
+number time                     201     -       # clock_gettime
+number unlink                   87      -       # unlinkat
+number uselib                   134     -       # none
+number ustat                    136     -       # statfs
+number utime                    132     -       # utimensat
+number utimes                   235     -       # utimensat
+number vfork                    58      -       # clone, with CLONE_VM|CLONE_VFORK
 
 # --- Errno values ---
 #

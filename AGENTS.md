@@ -26,7 +26,7 @@ When lightc lacks something general, add it to lightc rather than to the program
 
 ## Adding a system call
 
-1. Add a `syscall NAME X86_64 AARCH64 ARGS` line to `syscalls.def`, with the kernel's numbers for both arches, `-` for an arch without it.
+1. Add a `syscall NAME X86_64 AARCH64 ARGS` line to `syscalls.def`, with the kernel's numbers for both arches, `-` for an arch without it. A call that `<lightc/syscall_table.h>` numbers for seccomp filters already has a `number NAME X86_64 AARCH64` line there, with no `SYS_` name: make that line the `syscall` line.
 2. Run `sh tools/gensyscalls.sh` and commit what it changes. CI fails when that changes a file.
 3. Write the wrapper in `include/lightc/syscall.h` as a `static inline` function that calls `lc_syscallN(SYS_NAME, ...)`, with a comment above it. Constants and structs that only the library's sources use go in `src/kernel.h`.
 4. List each new macro and struct in `tests/abi_check.c`, and run `sh ci/abilint.sh`. To compare with the UAPI headers, compile it for both arches: `gcc -std=c2x -ffreestanding -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only tests/abi_check.c`, and the same with `aarch64-linux-gnu-gcc`.

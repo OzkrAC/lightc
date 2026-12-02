@@ -5,10 +5,12 @@
 #
 #   include/lightc/arch/x86_64/syscall_nr.h   the whole file
 #   include/lightc/arch/aarch64/syscall_nr.h  the whole file
+#   include/lightc/syscall_table.h            the whole file
 #   include/lightc/result.h                   the errno-enum and errno-names
 #                                             regions
-#   tests/abi_check.c                         the abi-syscalls and abi-errnos
-#                                             regions
+#   tests/abi_check.c                         the abi-syscalls,
+#                                             abi-syscall-table and
+#                                             abi-errnos regions
 #
 # A region is the lines between a line that starts with the comment
 # "/* BEGIN GENERATED <region>" and the next one that starts with
@@ -39,9 +41,14 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
 # The awk program reads syscalls.def first. With what=x86_64 or
-# what=aarch64 it then prints that arch's syscall_nr.h. With what=splice it
-# copies a second file and fills in its regions, which must be exactly those
-# named in "regions".
+# what=aarch64 it then prints that arch's syscall_nr.h, and with what=table
+# syscall_table.h. With what=splice it copies a second file and fills in its
+# regions, which must be exactly those named in "regions".
+#
+# A syscall line is in syscalls[] and in all[], and a number line only in
+# all[], each in the order of syscalls.def: syscall_nr.h, and the lists of
+# SYS_ names in abi_check.c, take syscalls[]; syscall_table.h and its lists
+# in abi_check.c take all[].
 GEN='
 function fail(msg) {
     print msg | "cat 1>&2"
@@ -63,11 +70,13 @@ FNR == NR {
     where = FILENAME ":" FNR
     sub(/#.*/, "")
     if (NF == 0) next
-    if ($1 == "syscall") {
-        if (NF != 5) fail(where ": expected syscall NAME X86_64 AARCH64 ARGS")
+    if ($1 == "syscall" || $1 == "number") {
+        if ($1 == "syscall" && NF != 5) fail(where ": expected syscall NAME X86_64 AARCH64 ARGS")
+        if ($1 == "number" && NF != 4) fail(where ": expected number NAME X86_64 AARCH64")
         name = $2
-        if (name !~ /^[a-z][a-z0-9_]*$/) fail(where ": " name " is not a syscall name")
-        if (name in args) fail(where ": syscall " name " is listed twice")
+        # One name starts with _: _sysctl, 156 on x86_64.
+        if (name !~ /^_?[a-z][a-z0-9_]*$/) fail(where ": " name " is not a syscall name")
+        if (name in kind) fail(where ": syscall " name " is listed twice")
         for (i = 1; i <= 2; i++) {
             arch = arches[i]
             nr = $(i + 2)
@@ -79,9 +88,13 @@ FNR == NR {
             number[arch, name] = nr
         }
         if ($3 == "-" && $4 == "-") fail(where ": " name " has a number on neither arch")
-        if ($5 !~ /^[0-6]$/) fail(where ": " name " takes " $5 " arguments, not 0 to 6")
-        args[name] = $5
-        syscalls[++nsyscalls] = name
+        kind[name] = $1
+        all[++nall] = name
+        if ($1 == "syscall") {
+            if ($5 !~ /^[0-6]$/) fail(where ": " name " takes " $5 " arguments, not 0 to 6")
+            args[name] = $5
+            syscalls[++nsyscalls] = name
+        }
     } else if ($1 == "errno") {
         if (NF < 3) fail(where ": expected errno NAME VALUE DESCRIPTION or errno NAME OTHER")
         name = $2
@@ -111,7 +124,7 @@ FNR == NR {
         errnos[++nerrnos] = name
         if (length(lc_name(name)) > width) width = length(lc_name(name))
     } else {
-        fail(where ": a line starts with syscall or errno, not " $1)
+        fail(where ": a line starts with syscall, number or errno, not " $1)
     }
     next
 }
@@ -161,6 +174,33 @@ function emit_syscall_nr(arch,    guard, i, s, nr, w, max, at, missing, nmissing
     print "#endif /* " guard " */"
 }
 
+# The number of syscall s on arch, as syscall_table.h gives it.
+function table_number(arch, s) {
+    return number[arch, s] == "-" ? "(-1)" : number[arch, s]
+}
+
+# The numbers of every syscall, of both kinds of line, by name: its x86_64
+# number, then its aarch64 number. The shell writes the text around them.
+function emit_syscall_table(    i, j, s, n, sorted, w, fmt) {
+    # An insertion sort, as POSIX awk has none. LC_ALL=C makes the order
+    # that of the bytes.
+    n = 0
+    w = 0
+    for (i = 1; i <= nall; i++) {
+        s = all[i]
+        for (j = n; j >= 1 && sorted[j] > s; j--) sorted[j + 1] = sorted[j]
+        sorted[j + 1] = s
+        n++
+        if (length(s) > w) w = length(s)
+    }
+    fmt = "#define %-" (length("LC_SYS_AARCH64_") + w) "s %s\n"
+    for (i = 1; i <= n; i++) {
+        s = sorted[i]
+        printf fmt, "LC_SYS_X86_64_" s, table_number("x86_64", s)
+        printf fmt, "LC_SYS_AARCH64_" s, table_number("aarch64", s)
+    }
+}
+
 function emit_errno_enum(    i, e, fmt) {
     fmt = "    %-" width "s = %-4s /* %s: %s */\n"
     for (i = 1; i <= nerrnos; i++) {
@@ -208,10 +248,30 @@ function emit_abi_syscalls(    i, s, both, nboth, only, nonly, j, arch, lacking)
         }
         emit_list("SYSCALLS_" toupper(arch) "_ONLY", nonly, only)
     }
+}
+
+# TABLE_<ARCH> lists the syscalls, of both kinds of line, that the arch
+# numbers, and TABLE_<ARCH>_NONE those it does not, which an #error checks
+# the arch has no __NR_ for.
+function emit_abi_table(    i, j, s, arch, n, names) {
     for (j = 1; j <= 2; j++) {
         arch = arches[j]
-        for (i = 1; i <= nsyscalls; i++) {
-            s = syscalls[i]
+        n = 0
+        for (i = 1; i <= nall; i++)
+            if (number[arch, all[i]] != "-") names[++n] = all[i]
+        emit_list("TABLE_" toupper(arch), n, names)
+    }
+    for (j = 1; j <= 2; j++) {
+        arch = arches[j]
+        n = 0
+        for (i = 1; i <= nall; i++)
+            if (number[arch, all[i]] == "-") names[++n] = all[i]
+        emit_list("TABLE_" toupper(arch) "_NONE", n, names)
+    }
+    for (j = 1; j <= 2; j++) {
+        arch = arches[j]
+        for (i = 1; i <= nall; i++) {
+            s = all[i]
             if (number[arch, s] != "-") continue
             print "#if defined(__" arch "__) && defined(__NR_" s ")"
             print "#error \"syscalls.def gives " s " no " arch " number, but " arch " has __NR_" s "\""
@@ -229,6 +289,7 @@ function emit(region) {
     if (region == "errno-enum") emit_errno_enum()
     else if (region == "errno-names") emit_errno_names()
     else if (region == "abi-syscalls") emit_abi_syscalls()
+    else if (region == "abi-syscall-table") emit_abi_table()
     else if (region == "abi-errnos") emit_abi_errnos()
 }
 
@@ -246,6 +307,7 @@ function marker(kind,    s) {
 BEGIN {
     failed = 0
     nsyscalls = 0
+    nall = 0
     nerrnos = 0
     width = 0
     inside = ""
@@ -285,6 +347,10 @@ END {
         emit_syscall_nr(what)
         exit 0
     }
+    if (what == "table") {
+        emit_syscall_table()
+        exit 0
+    }
     if (inside != "") fail(FILENAME ": region " inside " does not end")
     for (i = 1; i <= nwanted; i++)
         if (!(list[i] in seen)) fail(FILENAME ": region " list[i] " is missing")
@@ -296,19 +362,110 @@ generate() {
     new="$work/$(echo "$1" | tr / _)"
     if [ "$2" = splice ]; then
         awk -v what=splice -v regions="$3" "$GEN" "$DEF" "$1" > "$new"
+    elif [ "$2" = table ]; then
+        {
+            table_head
+            awk -v what=table "$GEN" "$DEF"
+            printf '\n#endif /* LIGHTC_SYSCALL_TABLE_H */\n'
+        } > "$new"
     else
         awk -v what="$2" "$GEN" "$DEF" > "$new"
     fi
 }
 
+# The text of syscall_table.h before its numbers.
+table_head() {
+    cat <<'EOF'
+#ifndef LIGHTC_SYSCALL_TABLE_H
+#define LIGHTC_SYSCALL_TABLE_H
+
+/*
+ * The syscall numbers of x86_64 and of aarch64, for seccomp filters.
+ *
+ * LC_SYS_X86_64_<name> and LC_SYS_AARCH64_<name> are the numbers of
+ * syscall <name> on x86_64 and on aarch64, or (-1) where that arch has no
+ * such syscall, for each syscall of syscalls.def: those lightc makes, whose
+ * SYS_<name> in <lightc/syscall.h> is the number on the arch it is built
+ * for, and those it only numbers, for filters, which have no SYS_ name.
+ * Both arches' numbers are here on either arch, so a program built for one
+ * can write a filter for the other, or a test check one, where the
+ * kernel's headers give only their own arch's. tests/abi_check.c compares
+ * each number with that arch's __NR_<name>, and checks that the arch has no
+ * __NR_<name> for each (-1).
+ *
+ * <name> is the kernel's, as in __NR_<name>, which is not always the C
+ * library's: fstatat is newfstatat on both arches, and pread is pread64.
+ * The calls that aarch64 has only in a newer form, such as open (openat),
+ * stat and lstat (newfstatat), and fork and vfork (clone), and those of
+ * x86_64 alone, such as arch_prctl, are (-1) on aarch64; syscalls.def names
+ * the call that does the work of each. The calls of the 32-bit ABIs, such
+ * as fstatat64 and clock_gettime64, are on neither arch, and are not here.
+ *
+ * AUDIT_ARCH_X86_64 and AUDIT_ARCH_AARCH64 are the arch a filter reads in
+ * seccomp_data.arch. They are spelled as <linux/audit.h> spells them, and
+ * EM_X86_64, EM_AARCH64, __AUDIT_ARCH_64BIT and __AUDIT_ARCH_LE, which they
+ * are made of, as <linux/elf-em.h> and <linux/audit.h> spell those, so this
+ * header and those may be included in either order: a second definition
+ * with the same tokens is no redefinition. One of these names that a
+ * program defines itself, spelled otherwise, is a redefinition the compiler
+ * warns of.
+ *
+ * A filter checks the arch first, then the numbers of that arch, which a
+ * table of rows can pick for the arch it is built for, as lightbox's do:
+ *
+ *   #if defined(TARGET_AARCH64)
+ *   #define TARGET_ARCH AUDIT_ARCH_AARCH64
+ *   #define NR(name) LC_SYS_AARCH64_##name
+ *   #else
+ *   #define TARGET_ARCH AUDIT_ARCH_X86_64
+ *   #define NR(name) LC_SYS_X86_64_##name
+ *   #endif
+ *
+ *   #define DENY(X) X(ptrace, LC_ERR_PERM) X(clone3, LC_ERR_NOSYS)
+ *   #define ROW(name, err) { NR(name), err },
+ *   static const struct { int32_t nr; uint16_t err; } deny[] = { DENY(ROW) };
+ *
+ * A row of a call the target lacks would hold -1, which is no call's
+ * number, so a filter keeps such calls in a list of their own, as lightbox
+ * keeps those of x86_64 alone, or checks that it has none:
+ *
+ *   #define ON_TARGET(name, err) _Static_assert(NR(name) >= 0, #name);
+ *   DENY(ON_TARGET)
+ *
+ * This header includes nothing, lightc's or the kernel's, and refers to
+ * nothing in the library, so a test or a filter generator, built with a C
+ * library or without one, can include it alone. So it is the one lightc
+ * header that does not define the LC_HAS_ macros of <lightc/version.h>.
+ *
+ * Generated from syscalls.def by tools/gensyscalls.sh: edit syscalls.def,
+ * not this file, then run sh tools/gensyscalls.sh.
+ */
+
+/* The arches, as the kernel's headers define them. */
+#define EM_X86_64 62
+#define EM_AARCH64 183
+#define __AUDIT_ARCH_64BIT 0x80000000
+#define __AUDIT_ARCH_LE 0x40000000
+#define AUDIT_ARCH_X86_64 (EM_X86_64|__AUDIT_ARCH_64BIT|__AUDIT_ARCH_LE)
+#define AUDIT_ARCH_AARCH64 (EM_AARCH64|__AUDIT_ARCH_64BIT|__AUDIT_ARCH_LE)
+
+_Static_assert(AUDIT_ARCH_X86_64 == 0xc000003eU && AUDIT_ARCH_AARCH64 == 0xc00000b7U,
+               "AUDIT_ARCH_X86_64 or AUDIT_ARCH_AARCH64 is not the kernel's value");
+
+/* Each syscall, by name: its number on x86_64, then on aarch64. */
+EOF
+}
+
 generate include/lightc/arch/x86_64/syscall_nr.h x86_64
 generate include/lightc/arch/aarch64/syscall_nr.h aarch64
+generate include/lightc/syscall_table.h table
 generate include/lightc/result.h splice "errno-enum errno-names"
-generate tests/abi_check.c splice "abi-syscalls abi-errnos"
+generate tests/abi_check.c splice "abi-syscalls abi-syscall-table abi-errnos"
 
 # Every output was generated, so now replace the ones that changed.
 for out in include/lightc/arch/x86_64/syscall_nr.h \
            include/lightc/arch/aarch64/syscall_nr.h \
+           include/lightc/syscall_table.h \
            include/lightc/result.h \
            tests/abi_check.c; do
     new="$work/$(echo "$out" | tr / _)"

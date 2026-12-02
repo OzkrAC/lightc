@@ -36,9 +36,11 @@
 #           no such check. So a new constant fails here until it gets a
 #           check or a reason. Include guards, an #ifndef NAME and a
 #           #define NAME with no value on the next line, are left out, and
-#           so are the syscall_nr.h files under include/lightc/arch/:
-#           tools/gensyscalls.sh generates them from syscalls.def, and
-#           abi_check.c checks each SYS_* they define. Each name in those
+#           so are the syscall_nr.h files under include/lightc/arch/ and
+#           <lightc/syscall_table.h>: tools/gensyscalls.sh generates them
+#           from syscalls.def, and abi_check.c checks each SYS_* and
+#           LC_SYS_* they define, and the AUDIT_ARCH_* of syscall_table.h
+#           and the macros they are made of. Each name in those
 #           lists must be a macro of those headers, and each name that
 #           abi_check.c captures under its own name (UAPI_CONSTANTS,
 #           UAPI_CONSTANTS_X86_64, UAPI_FUNCTIONS) must be #undef'd there,
@@ -72,7 +74,8 @@ done
 
 # The C sources and the headers, in a stable order. No path has a space.
 sources=$(find include src tests examples bench -name '*.[ch]' 2>/dev/null | sort)
-headers=$(find include src -name '*.h' ! -path 'include/lightc/arch/*/syscall_nr.h' 2>/dev/null | sort)
+headers=$(find include src -name '*.h' ! -path 'include/lightc/arch/*/syscall_nr.h' \
+    ! -path 'include/lightc/syscall_table.h' 2>/dev/null | sort)
 
 # strip(line) returns the line without its comments and with each string or
 # character literal emptied, so that what is left is code. A comment that
