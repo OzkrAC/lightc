@@ -68,15 +68,20 @@ typedef struct {
 #define BUCKET_LARGE    0xFFFFFFFF
 #define BUCKET_NONE     0xFFFFFFFE
 
-static const size_t bucket_block_sizes[BUCKET_COUNT] = {
-                 32,  48,  48,  64,   /* was 32,40,48,56 — 40/56 not 16-aligned */
-                 64,  80,  96, 112,
-                128, 160, 192, 224,
-                256, 320, 384, 448,
-                512, 640, 768, 896,
-               1024, 1280, 1536, 1792,
-               2048, 2560, 3072, 3584, 4096
-};
+/* The block size of each class, in order, for bucket_block_sizes and
+ * bucket_reciprocals, which are made from this one list. */
+#define BUCKET_SIZES(X)                                                       \
+    X(32)   X(48)   X(48)   X(64)   /* was 32,40,48,56 — 40/56 not 16-aligned */ \
+    X(64)   X(80)   X(96)   X(112)                                            \
+    X(128)  X(160)  X(192)  X(224)                                            \
+    X(256)  X(320)  X(384)  X(448)                                            \
+    X(512)  X(640)  X(768)  X(896)                                            \
+    X(1024) X(1280) X(1536) X(1792)                                           \
+    X(2048) X(2560) X(3072) X(3584) X(4096)
+
+#define BUCKET_SIZE_ENTRY(size) size,
+static const size_t bucket_block_sizes[BUCKET_COUNT] = { BUCKET_SIZES(BUCKET_SIZE_ENTRY) };
+#undef BUCKET_SIZE_ENTRY
 
 /*
  * Large block cache — avoids mmap/munmap syscalls for repeated
@@ -135,6 +140,9 @@ typedef struct lc_free_node {
  *                   allocates from it, frees into its bitmap and drains its
  *                   remote frees, without a lock. Another thread that frees
  *                   one of its blocks pushes the block onto remote_free_list.
+ *                   The owner's free into a page that was full moves it to
+ *                   the head of its list, unlinked by a walk of the list,
+ *                   until the full state below makes that O(1).
  *   PAGE_FULL       Not used yet, but for a later change: an owned page
  *                   that the allocation walk found full, moved to the
  *                   owner's full list for its class so that the walk does
@@ -167,7 +175,9 @@ typedef struct lc_free_node {
  *                       with a free block in its own list and no abandoned
  *                       page of its class to adopt. heap_global_lock.
  *   OWNED -> FREE       the owner's free that empties a page other than the
- *                       only one of its class (maybe_reclaim_page), and the
+ *                       head of its class's list, or that moves a full page
+ *                       to the head in place of an empty one
+ *                       (maybe_reclaim_page), and the
  *                       owner's exit, for each of its pages that is empty once
  *                       its remote frees are drained. The owner unlinks the
  *                       page from its list; page_reclaim gives it back to its
@@ -406,7 +416,9 @@ static void heap_state_broken(const char *message, size_t length) {
  * that walks of a thread's page lists have visited, in every thread, so
  * that tests/heap_policy.h bounds a walk by the pages it visits, not by
  * its time, which depends on the cache. The allocation walk and
- * remove_page_from_list count; a walk that a later change adds counts too. */
+ * remove_page_from_list count, the latter for a reclaim and for the owner's
+ * free that moves a full page to the head; a walk that a later change adds
+ * counts too. */
 #if LC_HEAP_DEBUG
 _Atomic(uint64_t) lc_heap_debug_pages_visited;
 #define HEAP_COUNT_VISIT() atomic_fetch_add_explicit(&lc_heap_debug_pages_visited, 1, memory_order_relaxed)
@@ -446,6 +458,26 @@ static uint32_t find_bucket(size_t size) {
     return BUCKET_LARGE;
 }
 
+/*
+ * The index of the block at `p` in `page`, by a multiply and a shift
+ * instead of a division: r = ceil(2^32 / s) for the block size s, and the
+ * index of the block at offset o is (o * r) >> 32. That is floor(o / s)
+ * for every offset in a page, not only a block's: with r = (2^32 + e) / s,
+ * 0 <= e < s, and o = q * s + t, 0 <= t < s, o * r / 2^32 is
+ * q + (t + o * e / 2^32) / s, and o * e is below 2^16 * 2^12, so the
+ * fraction stays below 1. r is at most 2^27, so o * r fits 64 bits, and
+ * no 128-bit product is needed (which would call libgcc on aarch64).
+ */
+#define BUCKET_RECIPROCAL_ENTRY(size) (uint32_t)(((UINT64_C(1) << 32) + (size) - 1) / (size)),
+static const uint32_t bucket_reciprocals[BUCKET_COUNT] = { BUCKET_SIZES(BUCKET_RECIPROCAL_ENTRY) };
+#undef BUCKET_RECIPROCAL_ENTRY
+
+[[gnu::hot]]
+static inline uint32_t block_index(const lc_heap_page *page, const void *p) {
+    uint64_t offset = (uint64_t)((const uint8_t *)p - page->data_start);
+    return (uint32_t)((offset * bucket_reciprocals[page->bucket]) >> 32);
+}
+
 [[gnu::const]]
 static size_t bucket_usable_size(uint32_t bucket) {
     return bucket_block_sizes[bucket] - HEADER_SIZE;
@@ -472,8 +504,7 @@ static void *bitmap_allocate_block(lc_heap_page *page) {
 
 [[gnu::hot]]
 static void bitmap_free_block(lc_heap_page *page, void *block_ptr) {
-    size_t block_size = bucket_block_sizes[page->bucket];
-    uint32_t block_idx = (uint32_t)((uint8_t *)block_ptr - page->data_start) / (uint32_t)block_size;
+    uint32_t block_idx = block_index(page, block_ptr);
     uint32_t word_idx = block_idx / 64;
     uint32_t bit_idx = block_idx % 64;
     page->bitmap[word_idx] &= ~(1ULL << bit_idx);
@@ -507,10 +538,9 @@ static bool remote_free_push(lc_heap_page *page, void *block_ptr) {
 
 /* Clear the bits of the blocks of `list`, a remote-free list of `page`. */
 static void drain_list(lc_heap_page *page, lc_free_node *list) {
-    size_t block_size = bucket_block_sizes[page->bucket];
     while (list != NULL) {
         lc_free_node *next = list->next;
-        uint32_t block_idx = (uint32_t)((uint8_t *)list - page->data_start) / (uint32_t)block_size;
+        uint32_t block_idx = block_index(page, list);
         uint32_t word_idx = block_idx / 64;
         uint32_t bit_idx = block_idx % 64;
         page->bitmap[word_idx] &= ~(1ULL << bit_idx);
@@ -520,8 +550,14 @@ static void drain_list(lc_heap_page *page, lc_free_node *list) {
 }
 
 /* Drain all remote frees back into the bitmap. Called by owner only; an
- * owned page's list never holds the mark. */
+ * owned page's list never holds the mark. A relaxed load first skips the
+ * exchange, which takes the line for writing, when the list is empty, as
+ * it is for most pages an allocation walks. A push that the load misses
+ * stays on the list for a later drain: its block still counts in
+ * used_count, so nothing reclaims the page meanwhile, and an exit's
+ * exchange for the mark (page_orphan), which does not skip, frees it. */
 static void drain_remote_frees(lc_heap_page *page) {
+    if (atomic_load_explicit(&page->remote_free_list, memory_order_relaxed) == NULL) return;
     drain_list(page, atomic_exchange_explicit(&page->remote_free_list, NULL,
                                               memory_order_acquire));
 }
@@ -842,16 +878,19 @@ static void remove_page_from_list(lc_heap_page **list_head, lc_heap_page *page) 
  * owner alone reaches this path, so unlinking from its own list needs no lock;
  * page_reclaim touches shared segment state under heap_global_lock.
  *
- * One page per bucket is kept resident so a tight alloc/free loop on a single
- * page does not madvise-and-refault (or unmap/remap a whole segment) every
- * iteration.
+ * The head page of each bucket is kept, empty or not: it is where the next
+ * allocation of the bucket looks first, so a loop that allocates and frees
+ * a block while other pages of the bucket are full or in use does not
+ * madvise-and-refault (or unmap/remap a whole segment) every iteration.
+ * Keeping only a sole page did that whenever another page of the bucket
+ * was full: the allocation took a fresh page, at the head, and the free
+ * that emptied it gave it back (HEAP-reclaim-thrash's e2 case).
  */
 static void maybe_reclaim_page(lc_heap_local *local, lc_heap_page *page) {
     if (page->used_count != 0) return;
 
     uint32_t bucket = page->bucket;
-    lc_heap_page *head = local->pages[bucket];
-    if (head == page && page->next == NULL) return;  /* keep the sole page */
+    if (local->pages[bucket] == page) return;  /* keep the head page */
 
     remove_page_from_list(&local->pages[bucket], page);
     lc_spinlock_acquire(&heap_global_lock);
@@ -1259,65 +1298,72 @@ void lc_heap_fork_child(void) {
 
 /* --- Public API --- */
 
+/* The large path of lc_heap_allocate: a block of `size` bytes, whose block
+ * is over 4096 bytes, in a mapping of its own, from the large-block cache
+ * or a fresh one. Out of line and cold, so that its code, and the registers
+ * it needs, stay out of lc_heap_allocate's small path. */
+[[gnu::noinline, gnu::cold]]
+static lc_result_ptr heap_allocate_large(size_t size) {
+    /* Both size + LARGE_HEADER_SIZE and the page round-up below must not wrap. */
+    if (size > SIZE_MAX - LARGE_HEADER_SIZE - (LC_PAGE_SIZE - 1))
+        return lc_err_ptr(LC_ERR_NOMEM);
+    size_t total = size + LARGE_HEADER_SIZE;
+    size_t pages = (total + LC_PAGE_SIZE - 1) / LC_PAGE_SIZE;
+
+    /* Try the large block cache first */
+    uint8_t *block = NULL;
+    size_t block_pages = pages;  /* actual page count of the mapping we use */
+    lc_spinlock_acquire(&large_cache_lock);
+    uint32_t best = UINT32_MAX;
+    size_t best_pages = (size_t)-1;
+    for (uint32_t i = 0; i < large_cache_count; i++) {
+        if (large_cache[i].pages >= pages && large_cache[i].pages < best_pages) {
+            best = i;
+            best_pages = large_cache[i].pages;
+            if (best_pages == pages) break; /* exact match */
+        }
+    }
+    if (best != UINT32_MAX) {
+        block = large_cache[best].ptr;
+        block_pages = large_cache[best].pages;  /* the mapping's TRUE size */
+        /* Remove from cache by swapping with last */
+        large_cache[best] = large_cache[--large_cache_count];
+    }
+    lc_spinlock_release(&large_cache_lock);
+
+    if (block != NULL) {
+#if LC_STATS
+        atomic_fetch_add_explicit(&stat_large_cache_hits, 1, memory_order_relaxed);
+#endif
+    } else {
+        lc_result_ptr page_alloc = lc_allocate_pages(pages);
+        if (__builtin_expect(lc_ptr_is_err(page_alloc), 0)) return lc_err_ptr(LC_ERR_NOMEM);
+        block = page_alloc.value;
+        block_pages = pages;
+    }
+
+#if LC_STATS
+    atomic_fetch_add_explicit(&stat_large_allocs, 1, memory_order_relaxed);
+#endif
+    stat_track_alloc(size);
+
+    /* Record the mapping's TRUE page count in the prefix so free releases
+     * the whole mapping — otherwise a reused oversized block leaks its
+     * tail pages, since free would recompute a smaller count from `size`. */
+    *(size_t *)block = block_pages;
+    lc_heap_header *header = (lc_heap_header *)(block + LARGE_PREHEADER_SIZE);
+    header->size = size;
+    header->bucket = BUCKET_LARGE;
+    header->magic = HEAP_MAGIC;
+    return lc_ok_ptr((uint8_t *)header + HEADER_SIZE);
+}
+
 lc_result_ptr lc_heap_allocate(size_t size) {
     if (size == 0) size = 1;
 
     uint32_t bucket = find_bucket(size);
 
-    if (__builtin_expect(bucket == BUCKET_LARGE, 0)) {
-        /* Both size + LARGE_HEADER_SIZE and the page round-up below must not wrap. */
-        if (size > SIZE_MAX - LARGE_HEADER_SIZE - (LC_PAGE_SIZE - 1))
-            return lc_err_ptr(LC_ERR_NOMEM);
-        size_t total = size + LARGE_HEADER_SIZE;
-        size_t pages = (total + LC_PAGE_SIZE - 1) / LC_PAGE_SIZE;
-
-        /* Try the large block cache first */
-        uint8_t *block = NULL;
-        size_t block_pages = pages;  /* actual page count of the mapping we use */
-        lc_spinlock_acquire(&large_cache_lock);
-        uint32_t best = UINT32_MAX;
-        size_t best_pages = (size_t)-1;
-        for (uint32_t i = 0; i < large_cache_count; i++) {
-            if (large_cache[i].pages >= pages && large_cache[i].pages < best_pages) {
-                best = i;
-                best_pages = large_cache[i].pages;
-                if (best_pages == pages) break; /* exact match */
-            }
-        }
-        if (best != UINT32_MAX) {
-            block = large_cache[best].ptr;
-            block_pages = large_cache[best].pages;  /* the mapping's TRUE size */
-            /* Remove from cache by swapping with last */
-            large_cache[best] = large_cache[--large_cache_count];
-        }
-        lc_spinlock_release(&large_cache_lock);
-
-        if (block != NULL) {
-#if LC_STATS
-            atomic_fetch_add_explicit(&stat_large_cache_hits, 1, memory_order_relaxed);
-#endif
-        } else {
-            lc_result_ptr page_alloc = lc_allocate_pages(pages);
-            if (__builtin_expect(lc_ptr_is_err(page_alloc), 0)) return lc_err_ptr(LC_ERR_NOMEM);
-            block = page_alloc.value;
-            block_pages = pages;
-        }
-
-#if LC_STATS
-        atomic_fetch_add_explicit(&stat_large_allocs, 1, memory_order_relaxed);
-#endif
-        stat_track_alloc(size);
-
-        /* Record the mapping's TRUE page count in the prefix so free releases
-         * the whole mapping — otherwise a reused oversized block leaks its
-         * tail pages, since free would recompute a smaller count from `size`. */
-        *(size_t *)block = block_pages;
-        lc_heap_header *header = (lc_heap_header *)(block + LARGE_PREHEADER_SIZE);
-        header->size = size;
-        header->bucket = BUCKET_LARGE;
-        header->magic = HEAP_MAGIC;
-        return lc_ok_ptr((uint8_t *)header + HEADER_SIZE);
-    }
+    if (__builtin_expect(bucket == BUCKET_LARGE, 0)) return heap_allocate_large(size);
 
     lc_heap_local *local = get_local();
     if (__builtin_expect(local == NULL, 0)) return lc_err_ptr(LC_ERR_NOMEM);
@@ -1443,7 +1489,27 @@ void lc_heap_free(void *ptr) {
         /* Same thread — free directly to bitmap, no lock */
         HEAP_CHECK_STATE(page->state == PAGE_OWNED,
                          "lightc: heap block freed as its own into a page the thread does not own\n");
+        bool was_full = page->used_count == page->block_count;
         bitmap_free_block(page, header);
+        lc_heap_page **head = &local->pages[page->bucket];
+        if (was_full && *head != page && page->used_count != 0) {
+            /* The page was full and now has a block free: move it to the
+             * head of its list, where the next allocation of its bucket
+             * looks first, instead of leaving that block behind every
+             * page before it (the stopgap for HEAP-fifo-walk until 3.5's
+             * full-page list). The unlink walks the list to the page.
+             * The head it displaces is kept no longer: when it is empty,
+             * it goes back to its segment as any other emptied page does.
+             * Kept, it would stay empty in the list for good, as no free
+             * can come into it, and freeing every block of a class in the
+             * order it was allocated, or the reverse, would keep every
+             * page it had used. */
+            lc_heap_page *displaced = *head;
+            remove_page_from_list(head, page);
+            page->next = displaced;
+            *head = page;
+            maybe_reclaim_page(local, displaced);
+        }
 #if LC_HEAP_DEBUG
         header->magic = HEAP_MAGIC_FREED;
         lc_bytes_fill((uint8_t *)header + HEADER_SIZE, 0xCC, header->size);

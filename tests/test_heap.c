@@ -1074,8 +1074,10 @@ static void test_heap_fork_child_applies_frees_parked_in_its_copy(void) {
 #define FORK_OWN_BLOCKS 146
 
 /* Fills two fresh pages of its own, then forks: the child frees every
- * block of the second page, which its frees, its own ones, give back to
- * its segment, as the page is not the class's only one. Had the hook left
+ * block of the second page, the head of the class's list, then a block of
+ * the first, which was full. Its frees, its own ones, move the first page
+ * to the head, and give the second, empty, back to its segment, as it is
+ * no longer the head. Had the hook left
  * the pages keyed by the parent thread's id, each free would have gone
  * onto the page's remote list, where no thread's allocation of the class
  * drained it, and the page would have stayed. */
@@ -1095,6 +1097,7 @@ static int32_t fork_own_frees(void *arg) {
         lc_heap_stats before, after;
         lc_heap_get_stats(&before);
         for (int i = FORK_OWN_BLOCKS; i < 2 * FORK_OWN_BLOCKS; i++) lc_heap_free(blocks[i]);
+        lc_heap_free(blocks[0]);
         lc_heap_get_stats(&after);
         lc_kernel_exit(after.heap_pages_reclaimed == before.heap_pages_reclaimed + 1 ? 0 : 1);
     }
@@ -1150,6 +1153,214 @@ static void test_heap_vfork_child_runs_on_the_callers_local(void) {
     lc_result_ptr again = lc_heap_allocate(300);   /* the bit its own free cleared */
     TEST_ASSERT(again.value == s.block);
     lc_heap_free(again.value);
+}
+
+/* ===== The block index, the head page and the move to the head ===== */
+
+/*
+ * A request of each size below takes the size class whose blocks are the
+ * size beside it: each class a request can reach, one per entry of
+ * bucket_block_sizes in src/heap.c but its second 48, which none selects.
+ * A free finds its block's bit by the block's offset in its 64 KiB page,
+ * with a multiply by the class's reciprocal instead of a division, so the
+ * tests below free every block of a page of each class, and check that
+ * the next allocations get those blocks back: a free that cleared the bit
+ * of another block would hand out that one, which is still in use.
+ */
+static const size_t index_classes[][2] = {
+    {   16,   32 }, {   32,   48 }, {   40,   64 }, {   48,   64 }, {   64,   80 },
+    {   80,   96 }, {   96,  112 }, {  112,  128 }, {  144,  160 }, {  176,  192 },
+    {  208,  224 }, {  240,  256 }, {  304,  320 }, {  368,  384 }, {  432,  448 },
+    {  496,  512 }, {  624,  640 }, {  752,  768 }, {  880,  896 }, { 1008, 1024 },
+    { 1264, 1280 }, { 1520, 1536 }, { 1776, 1792 }, { 2032, 2048 }, { 2544, 2560 },
+    { 3056, 3072 }, { 3568, 3584 }, { 4080, 4096 },
+};
+#define INDEX_CLASSES (sizeof(index_classes) / sizeof(index_classes[0]))
+#define INDEX_PAGE    65536
+#define INDEX_MAX     (INDEX_PAGE / 32)
+
+static uint8_t *index_blocks[INDEX_MAX];
+
+/* Fills a fresh page of the class of `size` with `count` blocks, in order:
+ * block j is `block` bytes after block j - 1, all in one page. */
+static bool index_fill(size_t size, size_t block, uint32_t count) {
+    for (uint32_t j = 0; j < count; j++) {
+        lc_result_ptr r = lc_heap_allocate(size);
+        if (lc_ptr_is_err(r)) return false;
+        index_blocks[j] = r.value;
+        if (j > 0 && index_blocks[j] != index_blocks[j - 1] + block) return false;
+    }
+    return same_page(index_blocks[0], index_blocks[count - 1]);
+}
+
+static void index_report(uint32_t wrong, size_t block, const char *what) {
+    if (wrong == 0) return;
+    _test_print_text("  ");
+    lc_print_unsigned(TEST_FD, wrong);
+    _test_print_text(" blocks of ");
+    lc_print_unsigned(TEST_FD, block);
+    _test_print_text(what);
+}
+
+static void test_heap_free_finds_its_block_in_every_class(void) {
+    for (size_t c = 0; c < INDEX_CLASSES; c++) {
+        size_t size = index_classes[c][0], block = index_classes[c][1];
+        uint32_t count = (uint32_t)(INDEX_PAGE / block);
+        TEST_REQUIRE(index_fill(size, block, count));
+        uint32_t wrong = 0;
+        for (uint32_t j = 0; j < count; j++) {
+            lc_heap_free(index_blocks[j]);
+            lc_result_ptr r = lc_heap_allocate(size);
+            TEST_REQUIRE_PTR_OK(r);
+            if (r.value != index_blocks[j]) wrong++;
+            index_blocks[j] = r.value;
+        }
+        index_report(wrong, block, " B were not the next allocation after their free\n");
+        TEST_ASSERT_EQ(wrong, (uint32_t)0);
+        for (uint32_t j = 0; j < count; j++) lc_heap_free(index_blocks[j]);
+    }
+}
+
+/* The same for the frees of another thread, which the owner's next
+ * allocation drains: the other thread frees every other block of the page,
+ * from block `first`, and the owner's allocations must get those back,
+ * lowest first, as the bitmap hands out its lowest free block. */
+typedef struct {
+    uint32_t count;
+    uint32_t first;
+} index_remote_work;
+
+static int32_t index_remote_free(void *arg) {
+    index_remote_work *w = arg;
+    for (uint32_t j = w->first; j < w->count; j += 2) lc_heap_free(index_blocks[j]);
+    return 0;
+}
+
+static void test_heap_remote_free_finds_its_block_in_every_class(void) {
+    static const uint32_t firsts[2] = { 1, 0 };   /* the odd blocks, then the even */
+    for (size_t c = 0; c < INDEX_CLASSES; c++) {
+        size_t size = index_classes[c][0], block = index_classes[c][1];
+        uint32_t count = (uint32_t)(INDEX_PAGE / block);
+        TEST_REQUIRE(index_fill(size, block, count));
+        uint32_t wrong = 0;
+        for (int half = 0; half < 2; half++) {
+            index_remote_work w = { .count = count, .first = firsts[half] };
+            lc_thread t;
+            TEST_REQUIRE_OK(lc_thread_create(&t, index_remote_free, &w));
+            lc_thread_join(&t);
+            for (uint32_t j = w.first; j < count; j += 2) {
+                lc_result_ptr r = lc_heap_allocate(size);
+                TEST_REQUIRE_PTR_OK(r);
+                if (r.value != index_blocks[j]) wrong++;
+                index_blocks[j] = r.value;
+            }
+        }
+        index_report(wrong, block, " B were not given back to their owner as another thread freed them\n");
+        TEST_ASSERT_EQ(wrong, (uint32_t)0);
+        for (uint32_t j = 0; j < count; j++) lc_heap_free(index_blocks[j]);
+    }
+}
+
+/* 48-byte requests take 64-byte blocks, 1024 a page. */
+#define HEAD_SIZE   48
+#define HEAD_BLOCKS 1024
+#define ORDER_PAGES 20
+static void *head_blocks[ORDER_PAGES * HEAD_BLOCKS + 1];
+
+/*
+ * With a full page of a class held, an alloc/free pair of the class takes a
+ * fresh page and empties it again. That page is the head of the class's
+ * list, which the heap keeps: so the pairs reuse it, and no page goes back
+ * to its segment, to be madvised and faulted in again at the next pair, as
+ * when the heap kept only the sole page of a class (HEAP-reclaim-thrash's
+ * e2 case). Only builds with LC_STATS count the pages.
+ */
+static void test_heap_pairs_beside_a_full_page_keep_their_page(void) {
+    for (uint32_t i = 0; i < HEAD_BLOCKS; i++) {
+        lc_result_ptr r = lc_heap_allocate(HEAD_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        head_blocks[i] = r.value;
+    }
+    TEST_REQUIRE(same_page(head_blocks[0], head_blocks[HEAD_BLOCKS - 1]));
+    lc_heap_stats before, after;
+    lc_heap_get_stats(&before);
+    void *first = NULL;
+    for (int k = 0; k < 1000; k++) {
+        lc_result_ptr r = lc_heap_allocate(HEAD_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        if (k == 0) first = r.value;
+        TEST_ASSERT(!same_page(r.value, head_blocks[0]));
+        TEST_ASSERT(r.value == first);
+        ((uint8_t *)r.value)[0] = (uint8_t)k;
+        lc_heap_free(r.value);
+    }
+    lc_heap_get_stats(&after);
+    TEST_ASSERT_EQ(after.heap_pages_reclaimed, before.heap_pages_reclaimed);
+    for (uint32_t i = 0; i < HEAD_BLOCKS; i++) lc_heap_free(head_blocks[i]);
+}
+
+/*
+ * A free of the owner into a page that was full moves the page to the head
+ * of its class's list, so the next allocation of the class takes the block
+ * just freed, before the room of the page that was the head.
+ */
+static void test_heap_free_into_a_full_page_moves_it_to_the_head(void) {
+    for (uint32_t i = 0; i < HEAD_BLOCKS + 1; i++) {
+        lc_result_ptr r = lc_heap_allocate(HEAD_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        head_blocks[i] = r.value;
+    }
+    /* The first page is full; the last block is on a second, the head. */
+    TEST_REQUIRE(same_page(head_blocks[0], head_blocks[HEAD_BLOCKS - 1]));
+    TEST_REQUIRE(!same_page(head_blocks[0], head_blocks[HEAD_BLOCKS]));
+    void *freed = head_blocks[HEAD_BLOCKS / 2];
+    lc_heap_free(freed);
+    lc_result_ptr r = lc_heap_allocate(HEAD_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == freed);
+    head_blocks[HEAD_BLOCKS / 2] = r.value;
+    for (uint32_t i = 0; i < HEAD_BLOCKS + 1; i++) lc_heap_free(head_blocks[i]);
+}
+
+/*
+ * Freeing every block of a class, in the order they were allocated or the
+ * reverse, gives back every page but the head. Each free into a full page
+ * moves it to the head, and the page it displaces goes back when it is
+ * empty: kept, it would stay in the list, empty, as no free can come into
+ * it, and the heap would keep every page the class had used. Only builds
+ * with LC_STATS count the pages.
+ */
+static bool order_fill(void) {
+    for (uint32_t i = 0; i < ORDER_PAGES * HEAD_BLOCKS; i++) {
+        lc_result_ptr r = lc_heap_allocate(HEAD_SIZE);
+        if (lc_ptr_is_err(r)) {
+            for (uint32_t j = 0; j < i; j++) lc_heap_free(head_blocks[j]);
+            return false;
+        }
+        head_blocks[i] = r.value;
+        ((uint8_t *)r.value)[0] = 1;
+    }
+    return true;
+}
+
+static void test_heap_pages_freed_in_either_order_go_back(void) {
+    lc_heap_stats before, after;
+
+    TEST_REQUIRE(order_fill());
+    lc_heap_get_stats(&before);
+    for (uint32_t i = 0; i < ORDER_PAGES * HEAD_BLOCKS; i++) lc_heap_free(head_blocks[i]);
+    lc_heap_get_stats(&after);
+#if LC_STATS
+    TEST_ASSERT(after.heap_pages_reclaimed - before.heap_pages_reclaimed >= ORDER_PAGES - 1);
+#endif
+
+    TEST_REQUIRE(order_fill());
+    lc_heap_get_stats(&before);
+    for (uint32_t i = ORDER_PAGES * HEAD_BLOCKS; i-- > 0; ) lc_heap_free(head_blocks[i]);
+    lc_heap_get_stats(&after);
+#if LC_STATS
+    TEST_ASSERT(after.heap_pages_reclaimed - before.heap_pages_reclaimed >= ORDER_PAGES - 1);
+#endif
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -1224,6 +1435,13 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_fork_parent_applies_frees_that_waited);
     TEST_RUN(test_heap_fork_child_applies_frees_parked_in_its_copy);
     TEST_RUN(test_heap_vfork_child_runs_on_the_callers_local);
+
+    /* The block index of every class, the head page and the move to it */
+    TEST_RUN(test_heap_free_finds_its_block_in_every_class);
+    TEST_RUN(test_heap_remote_free_finds_its_block_in_every_class);
+    TEST_RUN(test_heap_pairs_beside_a_full_page_keep_their_page);
+    TEST_RUN(test_heap_free_into_a_full_page_moves_it_to_the_head);
+    TEST_RUN(test_heap_pages_freed_in_either_order_go_back);
 
     return test_main();
 }
