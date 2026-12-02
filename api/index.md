@@ -319,6 +319,7 @@ Every public function of lightc, one row each. `sh tools/api-snapshot.sh` writes
 | `lc_socket_shutdown` | `lightc/socket.h` | `[[nodiscard]] lc_result lc_socket_shutdown(int32_t socket_fd, int32_t how);` | Shutdown part of a connection. | `.error` | module | shutdown | yes |
 | `lc_socket_tcp6` | `lightc/socket.h` | `[[nodiscard]] lc_result lc_socket_tcp6(void);` | Create an IPv6 TCP socket, close-on-exec. | `.error` | module | socket | yes |
 | `lc_socket_udp6` | `lightc/socket.h` | `[[nodiscard]] lc_result lc_socket_udp6(void);` | Create an IPv6 UDP socket, close-on-exec. | `.error` | module | socket | yes |
+| `lc_sort` | `lightc/sort.h` | `[[gnu::nonnull(4)]] void lc_sort(void *base, size_t count, size_t size, lc_sort_compare compare, void *context);` | Sort the count elements of size bytes at base in place, into the order that compare gives. | — | module | none, and what its callbacks make | yes, if its callbacks are |
 | `lc_bytes_compare` | `lightc/string.h` | `static inline int32_t lc_bytes_compare(const void *a, const void *b, size_t count);` | Compare `count` raw bytes. | — | module | none | yes |
 | `lc_bytes_copy` | `lightc/string.h` | `static inline void *lc_bytes_copy(void *dst, const void *src, size_t count);` | Copy `count` bytes from `src` to `dst`. | — | module | none | yes |
 | `lc_bytes_fill` | `lightc/string.h` | `static inline void *lc_bytes_fill(void *dst, uint8_t value, size_t count);` | Fill `count` bytes of `dst` with `value`. | — | module | none | yes |

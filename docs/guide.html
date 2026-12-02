@@ -345,6 +345,33 @@ uint16_t port = (uint16_t)r.value;
 {.source}
 Headers: `include/lightc/parse.h`, `string.h`. Source: `src/parse.c`, `src/string.c`.
 
+## Sorting {#sort}
+
+`sort.h`'s `lc_sort(base, count, size, compare, context)` sorts an array in place: the `count` elements of `size` bytes at `base`, into the order `compare` gives. `compare(a, b, context)` returns a negative number when `a` goes before `b`, a positive one when it goes after, and 0 when either order will do, as `lc_string_compare` and `lc_bytes_compare` do; `context` is passed to it untouched, for what the comparison needs, such as the text that elements holding offsets point into.
+
+It is a heapsort: at most 2 n log2 n + 2 n comparisons for n elements, whatever their order, about n log2 n for most arrays, and about 3 n when all the elements are equal. It swaps elements where they lie, eight bytes at a time and then the bytes left, so an element may be of any size and at any alignment; it allocates nothing, uses no recursion and makes no system call, so a signal handler and the child of a raw clone can call it. With `count` 0 or 1, or `size` 0, there is nothing to order: it reads and writes nothing, never calls `compare`, and `base` may be `NULL`.
+
+It is not stable: elements that compare equal may come out in another order than they went in. For a stable order, give each element its index, and compare the indexes when the keys are equal:
+
+```c
+typedef struct { uint32_t offset, index; } entry;   /* a name in text, and its place before the sort */
+
+static int32_t by_name(const void *a, const void *b, void *context) {
+    const char *text = context;
+    const entry *x = a, *y = b;
+    const char *p = text + x->offset, *q = text + y->offset;
+    int32_t order = lc_string_compare(p, lc_string_length(p), q, lc_string_length(q));
+    return order != 0 ? order : (x->index > y->index) - (x->index < y->index);
+}
+
+lc_sort(entries, count, sizeof entries[0], by_name, (void *)text);   /* text is const: by_name only reads it */
+```
+
+`count * size` is the array's size in bytes, which must fit in a `size_t`, as it does for any array in memory. A call whose product does not fit is the caller's error, and `lc_sort` then returns at once, touching nothing; it computes no product that could overflow. [Contracts](contracts.html#sort) gives the rules it is held to.
+
+{.source}
+Header: `include/lightc/sort.h`. Source: `src/sort.c`.
+
 ## Building text {#format}
 
 `format.h` builds text from text and values in one call, with no format string. `LC_FORMAT(buf, size, ...)` formats its arguments into a buffer, `LC_PRINT_LINE(fd, ...)` writes them to an fd as one line, and `LC_FORMAT_ADD(&fmt, ...)` adds them to an `lc_format` in progress, as for a list built in a loop. `_Generic` finds each argument's type, and the type how it is formatted, so no format can disagree with its arguments, and a type the table does not name does not compile.

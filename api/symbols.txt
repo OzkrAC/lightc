@@ -331,6 +331,7 @@ T lc_socket_set_reuse_address
 T lc_socket_shutdown
 T lc_socket_tcp6
 T lc_socket_udp6
+T lc_sort
 T lc_spinlock_acquire
 T lc_spinlock_release
 T lc_spinlock_try_acquire

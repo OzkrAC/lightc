@@ -52,6 +52,7 @@
 #include <lightc/path.h>
 #include <lightc/parse.h>
 #include <lightc/cpu.h>
+#include <lightc/sort.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
@@ -1054,6 +1055,28 @@ static void case_lc_path_is_under(void) {
 static void case_lc_random_bytes(void) { uint8_t buf[16]; enter(); (void)lc_random_bytes(buf, sizeof buf); }
 static void case_lc_random_hex(void) { char buf[16]; enter(); (void)lc_random_hex(buf, sizeof buf); }
 
+/* lightc/sort.h: lc_sort makes no system call and touches no state of the
+ * library, and the index calls it clone-safe, so the case sorts an array
+ * on its own stack with a comparison that counts its calls in a context
+ * there too, under a filter that allows it no system call, with the
+ * program's data read-only and no thread pointer. A sort that went wrong
+ * ends the child with status 1. */
+static int32_t case_sort_compare(const void *a, const void *b, void *context) {
+    ++*(uint32_t *)context;
+    int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void case_lc_sort(void) {
+    int32_t values[9] = { 5, -1, 7, 3, 3, 0, 9, -4, 2 };
+    uint32_t calls = 0;
+    enter();
+    lc_sort(values, 9, sizeof values[0], case_sort_compare, &calls);
+    for (size_t i = 1; i < 9; i++)
+        if (values[i - 1] > values[i]) lc_kernel_exit(1);
+    if (calls == 0) lc_kernel_exit(1);
+}
+
 /* lightc/memory.h: the startup data is the child's copy of the suite's,
  * which _start initialized. Each case of an arena function makes its own
  * arena first. lc_runtime_init gets a stack of its own, which it keeps a
@@ -1334,6 +1357,7 @@ static const index_case cases[] = {
 
     CASE(lc_path_join), CASE(lc_path_normalize), CASE(lc_path_parent), CASE(lc_path_is_under),
     CASE(lc_random_bytes), CASE(lc_random_hex),
+    CASE(lc_sort),
 
     CASE(lc_on_crash_info), CASE(lc_panic_at),
 
@@ -1373,6 +1397,7 @@ static const char *const covered[] = {
     "lightc/parse.h",
     "lightc/assert.h",
     "lightc/cpu.h",
+    "lightc/sort.h",
 };
 
 /* --- Running a case --- */
@@ -1549,6 +1574,7 @@ static void test_string_h(void)   { check_header("lightc/string.h"); }
 static void test_parse_h(void)    { check_header("lightc/parse.h"); }
 static void test_assert_h(void)   { check_header("lightc/assert.h"); }
 static void test_cpu_h(void)      { check_header("lightc/cpu.h"); }
+static void test_sort_h(void)     { check_header("lightc/sort.h"); }
 /* async.h, which is not in covered, has one case: lc_async_ring_fd's. */
 static void test_async_h(void)    { check_header("lightc/async.h"); }
 
@@ -1617,6 +1643,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_parse_h);
     TEST_RUN(test_assert_h);
     TEST_RUN(test_cpu_h);
+    TEST_RUN(test_sort_h);
     TEST_RUN(test_async_h);
     return test_main();
 }

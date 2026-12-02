@@ -196,3 +196,4 @@ LC_HAS_FXATTR                               0.2.0-rc3  lc_kernel_fsetxattr lc_ke
 LC_HAS_TERMIOS                              0.2.0-rc3  lc_termios lc_winsize
 LC_HAS_CPU_AFFINITY                         0.2.0-rc3  lc_kernel_sched_getaffinity lc_kernel_sched_setaffinity lc_cpu_count_available
 LC_HAS_GETCPU                               0.2.0-rc3  lc_kernel_getcpu
+LC_HAS_SORT                                 0.2.0-rc3  lc_sort lc_sort_compare

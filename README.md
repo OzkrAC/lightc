@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (979 tests in 49 suites)
+ninja test           # build and run the test suites (997 tests in 50 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork and spawn stress tests (tests/stress_fork.c, tests/stress_spawn.c)
@@ -95,6 +95,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 | `string.h` | String ops (`length`, `find`, `compare`) and byte ops (`copy`, `fill`, `compare`) via `__builtin_*`; `lc_string_copy`, a copy that always ends with a NUL, reads no byte past its length, and gives `LC_ERR_NAMETOOLONG` when it had to cut |
 | `path.h` | Paths as text, with no system call: `lc_path_join`, which takes an absolute second part under the first, as `openat2`'s `RESOLVE_IN_ROOT` does, and refuses a `..` in it; `lc_path_normalize`, which folds `//` and `.` and refuses `..`; `lc_path_parent`; and `lc_path_is_under`, which compares whole components and refuses a `..` with an error rather than answer. They never cut a path that does not fit, and give `LC_ERR_NAMETOOLONG` with the length it needs. The text cannot see symlinks, which can lead out of any directory: `lc_openat_in` of `io.h` opens a path confined to one |
 | `parse.h` | Numbers read from text and its length, with no NUL needed, no byte read past the length and no system call: `lc_parse_int64` and `lc_parse_uint64`, decimal digits only, with no `+`, space or zero in front, in a range of the caller's, and `lc_parse_duration_ms`, `500ms`, `2s`, `1.5m`, `1h` or `1d` in milliseconds; each gives `LC_ERR_INVAL` for text of another form and `LC_ERR_RANGE` for a value outside its range or past what it can hold, never a wrapped one. Beside them, `string.h`'s `lc_string_has_control` tells whether text holds a control byte, a tab, newline or NUL among them |
+| `sort.h` | `lc_sort(base, count, size, compare, context)`: an array sorted in place by a heapsort, in the order of a comparison of the caller's, which gets `context`, at most 2 n log2 n + 2 n comparisons for n elements, whatever their order. Elements of any size and alignment are swapped where they lie, eight bytes at a time; it allocates nothing, uses no recursion, makes no system call and keeps no state, so a signal handler and the child of a raw clone can call it. Not stable: an index compared when the keys are equal makes the order so |
 | `memory.h` | Arena allocator (bump allocation, reset, inline fast path) and raw page allocation; the startup data anywhere in the program: `lc_runtime_argv`, `lc_runtime_envp`, `lc_env_get` and `lc_auxv_get` |
 | `heap.h` | General-purpose heap allocator with bucket allocator, large block cache, per-thread pages, optional statistics |
 | `format.h` | Type-safe format builder (no format strings, no varargs), and the one-call formatter: `LC_FORMAT(buf, size, "pid ", pid, " exited with ", code)` formats text, integers of every width, `bool`, `char`, pointers and `double`, each by its type through `_Generic`, into a buffer it never overruns, and says when it cut the text (`LC_ERR_NAMETOOLONG`); `LC_PRINT_LINE(fd, ...)` writes the same as one line in one write, cut and marked past 1023 bytes, and `LC_FORMAT_ADD` adds to an `lc_format` in progress. A type the table does not name, or more than 32 arguments, does not compile |
@@ -123,7 +124,7 @@ The math functions of `<lightc/math.h>` give the same bits on x86_64 and aarch64
 
 | Header | Description |
 |---|---|
-| `array.h` | Dynamic array (push, pop, insert, remove, sort) |
+| `array.h` | Dynamic array (push, pop, insert, remove). It has no sort: `lc_sort` of `sort.h` sorts its elements in place, as `lc_sort(lc_array_data(&arr), lc_array_count(&arr), arr.element_size, compare, context)` |
 | `hashmap.h` | Open-addressing hash map (string keys) |
 | `ringbuf.h` | Fixed-capacity ring buffer |
 | `list.h` | Intrusive doubly-linked list |

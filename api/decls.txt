@@ -543,6 +543,8 @@ lightc/socket.h: [[nodiscard]] lc_result lc_socket_set_reuse_address(int32_t soc
 lightc/socket.h: [[nodiscard]] lc_result lc_socket_shutdown(int32_t socket_fd, int32_t how);
 lightc/socket.h: [[nodiscard]] lc_result lc_socket_tcp6(void);
 lightc/socket.h: [[nodiscard]] lc_result lc_socket_udp6(void);
+lightc/sort.h: [[gnu::nonnull(4)]] void lc_sort(void *base, size_t count, size_t size, lc_sort_compare compare, void *context);
+lightc/sort.h: typedef int32_t (*lc_sort_compare)(const void *a, const void *b, void *context);
 lightc/string.h: static inline int32_t lc_bytes_compare(const void *a, const void *b, size_t count);
 lightc/string.h: static inline void *lc_bytes_copy(void *dst, const void *src, size_t count);
 lightc/string.h: static inline void *lc_bytes_fill(void *dst, uint8_t value, size_t count);
