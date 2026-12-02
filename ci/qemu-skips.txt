@@ -231,3 +231,10 @@ regress/HEAP-fork-identity       5
 # small and a refusal of the call, skip: 2 more. The other tests of the
 # count run, as qemu-user passes the affinity calls and getcpu to the host.
 test_cpu                         3
+
+# qemu-user has no bpf and answers it with ENOSYS, so test_bpf's test of a
+# load without privilege skips. Its six tests that need root skip too, as
+# the job runs as the runner's user, and would skip for ENOSYS as root:
+# seven. Its three tests of the encoding of an instruction need no kernel
+# and run.
+test_bpf                         7

@@ -112,6 +112,7 @@
 #define SYS_seccomp           277  /* 3 args */
 #define SYS_getrandom         278  /* 3 args */
 #define SYS_memfd_create      279  /* 2 args */
+#define SYS_bpf               280  /* 3 args */
 #define SYS_execveat          281  /* 5 args */
 #define SYS_statx             291  /* 5 args */
 #define SYS_pidfd_send_signal 424  /* 4 args */

@@ -168,5 +168,6 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 #define LC_HAS_GETCPU                                20003
 #define LC_HAS_SORT                                  20003
 #define LC_HAS_LOG_REOPEN                            20003
+#define LC_HAS_BPF                                   20003
 
 #endif /* LIGHTC_VERSION_H */

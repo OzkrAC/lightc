@@ -25,6 +25,31 @@ lc_barrier size 12 align 4
 lc_barrier.count offset 0 size 4: _Atomic(uint32_t)
 lc_barrier.phase offset 4 size 4: _Atomic(uint32_t)
 lc_barrier.threshold offset 8 size 4: uint32_t
+lc_bpf_cgroup_dev_ctx size 12 align 4
+lc_bpf_cgroup_dev_ctx.access_type offset 0 size 4: uint32_t
+lc_bpf_cgroup_dev_ctx.major offset 4 size 4: uint32_t
+lc_bpf_cgroup_dev_ctx.minor offset 8 size 4: uint32_t
+lc_bpf_insn size 8 align 4
+lc_bpf_insn.code offset 0 size 1: uint8_t
+lc_bpf_insn.registers offset 1 size 1: uint8_t
+lc_bpf_insn.offset offset 2 size 2: int16_t
+lc_bpf_insn.immediate offset 4 size 4: int32_t
+lc_bpf_prog_attach size 16 align 4
+lc_bpf_prog_attach.target_fd offset 0 size 4: int32_t
+lc_bpf_prog_attach.program_fd offset 4 size 4: int32_t
+lc_bpf_prog_attach.attach_type offset 8 size 4: uint32_t
+lc_bpf_prog_attach.flags offset 12 size 4: uint32_t
+lc_bpf_prog_load size 64 align 8
+lc_bpf_prog_load.program_type offset 0 size 4: uint32_t
+lc_bpf_prog_load.instruction_count offset 4 size 4: uint32_t
+lc_bpf_prog_load.instructions offset 8 size 8: const lc_bpf_insn *
+lc_bpf_prog_load.license offset 16 size 8: const char *
+lc_bpf_prog_load.log_level offset 24 size 4: uint32_t
+lc_bpf_prog_load.log_size offset 28 size 4: uint32_t
+lc_bpf_prog_load.log_buffer offset 32 size 8: char *
+lc_bpf_prog_load.kernel_version offset 40 size 4: uint32_t
+lc_bpf_prog_load.flags offset 44 size 4: uint32_t
+lc_bpf_prog_load.name offset 48 size 16: char[16U]
 lc_cap_data size 12 align 4
 lc_cap_data.effective offset 0 size 4: uint32_t
 lc_cap_data.permitted offset 4 size 4: uint32_t

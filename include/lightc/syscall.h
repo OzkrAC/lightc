@@ -2493,6 +2493,294 @@ _Static_assert(sizeof(lc_cap_data) == 12, "lc_cap_data must be 12 bytes");
     return lc_syscall3(SYS_getcpu, (int64_t)cpu, (int64_t)node, (int64_t)cache);
 }
 
+/* --- eBPF programs: bpf, for cgroup device programs ---
+ *
+ * bpf loads an eBPF program, which the kernel's verifier checks first, and
+ * attaches it where the kernel runs it. lightc gives what a container
+ * runtime needs for a cgroup device program: the call, the two parts of
+ * the kernel's union bpf_attr that load and attach one, the program's
+ * context and the encoding of its instructions, under the kernel's names
+ * (<linux/bpf.h>, <linux/bpf_common.h>), each the same on both arches.
+ *
+ * A device program, of type BPF_PROG_TYPE_CGROUP_DEVICE, attached to a
+ * cgroup with BPF_CGROUP_DEVICE, runs whenever a process of that cgroup,
+ * or of a cgroup below it, opens a block or character device or makes one
+ * with mknod, a process of root's too. It returns 1 to allow the access
+ * and 0 to refuse it, and a refused open or mknod fails with -EPERM; an fd
+ * already open keeps working. Which devices a program allows is the
+ * caller's policy.
+ *
+ * Load and attach as root: loading a device program needs CAP_BPF or
+ * CAP_SYS_ADMIN in the initial user namespace, which the root of a user
+ * namespace does not have, and without them BPF_PROG_LOAD gives -EPERM,
+ * whatever the sysctl kernel.unprivileged_bpf_disabled says. A kernel
+ * without CONFIG_BPF_SYSCALL gives -ENOSYS, and so does qemu-user.
+ *
+ * <linux/bpf.h> declares BPF_PROG_LOAD, BPF_PROG_ATTACH,
+ * BPF_PROG_TYPE_CGROUP_DEVICE, BPF_CGROUP_DEVICE and the BPF_DEVCG_
+ * values as enumerators, which these macros would turn into numbers: a
+ * program that includes it includes it before <lightc/syscall.h>. The
+ * other macros are spelled as <linux/bpf_common.h> and <linux/bpf.h> spell
+ * them, so <linux/filter.h>, which a seccomp filter takes, may come before
+ * or after.
+ */
+
+/* bpf's commands: load a program, and attach one. */
+#define BPF_PROG_LOAD   5
+#define BPF_PROG_ATTACH 8
+
+/* The type of a device program, which lc_bpf_prog_load's program_type
+ * takes, and where it is attached, which lc_bpf_prog_attach's attach_type
+ * takes. */
+#define BPF_PROG_TYPE_CGROUP_DEVICE 15
+#define BPF_CGROUP_DEVICE           6
+
+/* The size of lc_bpf_prog_load's name, its NUL included. */
+#define BPF_OBJ_NAME_LEN 16U
+
+/*
+ * lc_bpf_prog_attach's flags, which say what the cgroups below may do. With
+ * 0, the program is the cgroup's only one of its attach type, attaching
+ * another with 0 replaces it, and no cgroup below may attach one (-EPERM).
+ * With BPF_F_ALLOW_OVERRIDE a cgroup below may attach one, which then runs
+ * there instead. With BPF_F_ALLOW_MULTI the cgroup may hold several, a
+ * cgroup below may attach its own, and the cgroup's run there beside them:
+ * an access is allowed only when each program allows it. A cgroup with no
+ * program of its own runs the nearest one above it.
+ */
+#define BPF_F_ALLOW_OVERRIDE	(1U << 0)
+#define BPF_F_ALLOW_MULTI	(1U << 1)
+
+/*
+ * What a device program is given, at r1 when it starts: the kernel's
+ * struct bpf_cgroup_dev_ctx, 12 bytes on both arches. access_type holds
+ * the access asked for, BPF_DEVCG_ACC_MKNOD, BPF_DEVCG_ACC_READ and
+ * BPF_DEVCG_ACC_WRITE, in its high 16 bits, and the kind of device,
+ * BPF_DEVCG_DEV_BLOCK or BPF_DEVCG_DEV_CHAR, in its low 16; major and
+ * minor are the device's numbers. The program reads each field with a
+ * 32-bit load, BPF_LDX | BPF_MEM | BPF_W from r1 at the field's offset;
+ * the verifier refuses a write, and a load of major or minor of another
+ * size.
+ */
+typedef struct {
+    uint32_t access_type;
+    uint32_t major;
+    uint32_t minor;
+} lc_bpf_cgroup_dev_ctx;
+
+_Static_assert(sizeof(lc_bpf_cgroup_dev_ctx) == 12, "lc_bpf_cgroup_dev_ctx must be 12 bytes");
+
+#define BPF_DEVCG_ACC_MKNOD  1
+#define BPF_DEVCG_ACC_READ   2
+#define BPF_DEVCG_ACC_WRITE  4
+#define BPF_DEVCG_DEV_BLOCK  1
+#define BPF_DEVCG_DEV_CHAR   2
+
+/*
+ * An instruction's opcode: a class, its low 3 bits, with the fields of
+ * that class or'd in.
+ *
+ * BPF_LD, BPF_LDX, BPF_ST and BPF_STX load and store, with a size, BPF_W
+ * (32 bits), BPF_H (16), BPF_B (8) or BPF_DW (64), and a mode. BPF_MEM is
+ * memory at a register plus the offset: BPF_LDX | BPF_MEM loads from src +
+ * offset into dst, BPF_STX | BPF_MEM stores src at dst + offset, and
+ * BPF_ST | BPF_MEM stores the immediate there. BPF_LD | BPF_IMM | BPF_DW
+ * loads a 64-bit immediate into dst and takes two instructions: the low
+ * 32 bits in the first's immediate, and the high in the second's, whose
+ * other fields are 0. BPF_ABS and BPF_IND are the packet loads of the
+ * programs that read packets, such as socket filters; a device program
+ * may not use them.
+ *
+ * BPF_ALU64 computes on all 64 bits of dst, and BPF_ALU on its low 32,
+ * which zeroes the high 32: an operation, BPF_ADD, BPF_SUB, BPF_MUL,
+ * BPF_DIV, BPF_OR, BPF_AND, BPF_LSH, BPF_RSH, BPF_NEG, BPF_MOD, BPF_XOR,
+ * BPF_MOV or BPF_ARSH, with a source, BPF_K for the immediate or BPF_X for
+ * src: dst = dst op source, but for BPF_MOV, dst = source, and BPF_NEG,
+ * dst = -dst. BPF_DIV and BPF_MOD are unsigned, BPF_RSH shifts in zeros
+ * and BPF_ARSH the sign. BPF_ALU | BPF_END converts the low bits of dst,
+ * 16, 32 or 64 as the immediate says, to little-endian with BPF_TO_LE in
+ * the source's place, or to big-endian with BPF_TO_BE.
+ *
+ * BPF_JMP compares all 64 bits of dst with the source, and BPF_JMP32 its
+ * low 32, and jumps when the comparison holds: BPF_JEQ, BPF_JNE, BPF_JGT,
+ * BPF_JGE, BPF_JLT and BPF_JLE unsigned, BPF_JSGT, BPF_JSGE, BPF_JSLT and
+ * BPF_JSLE signed, BPF_JSET when dst & source is not 0, and BPF_JMP |
+ * BPF_JA always. A jump goes offset instructions on from the one after
+ * it. BPF_JMP | BPF_CALL calls the kernel's helper number immediate, and
+ * BPF_JMP | BPF_EXIT ends the program, which returns r0.
+ *
+ * An immediate is widened to 64 bits with its sign, so a BPF_JMP that
+ * compares with 0xffffffff compares with -1. These are the instructions
+ * every kernel from lightc's floor, 5.10, takes: those later kernels
+ * added, such as BPF_MEMSX, are left out, and so are classic BPF's
+ * BPF_RET and BPF_MISC, the classes of a seccomp filter, whose numbers, 6
+ * and 7, eBPF gives BPF_JMP32 and BPF_ALU64. BPF_CLASS, BPF_SIZE,
+ * BPF_MODE, BPF_OP and BPF_SRC take each field out of an opcode.
+ */
+#define BPF_CLASS(code) ((code) & 0x07)
+#define BPF_LD		0x00
+#define BPF_LDX		0x01
+#define BPF_ST		0x02
+#define BPF_STX		0x03
+#define BPF_ALU		0x04
+#define BPF_JMP		0x05
+#define BPF_JMP32	0x06
+#define BPF_ALU64	0x07
+
+#define BPF_SIZE(code)  ((code) & 0x18)
+#define BPF_W		0x00
+#define BPF_H		0x08
+#define BPF_B		0x10
+#define BPF_DW		0x18
+
+#define BPF_MODE(code)  ((code) & 0xe0)
+#define BPF_IMM		0x00
+#define BPF_ABS		0x20
+#define BPF_IND		0x40
+#define BPF_MEM		0x60
+
+#define BPF_OP(code)    ((code) & 0xf0)
+#define BPF_ADD		0x00
+#define BPF_SUB		0x10
+#define BPF_MUL		0x20
+#define BPF_DIV		0x30
+#define BPF_OR		0x40
+#define BPF_AND		0x50
+#define BPF_LSH		0x60
+#define BPF_RSH		0x70
+#define BPF_NEG		0x80
+#define BPF_MOD		0x90
+#define BPF_XOR		0xa0
+#define BPF_MOV		0xb0
+#define BPF_ARSH	0xc0
+#define BPF_END		0xd0
+#define BPF_TO_LE	0x00
+#define BPF_TO_BE	0x08
+
+#define BPF_JA		0x00
+#define BPF_JEQ		0x10
+#define BPF_JGT		0x20
+#define BPF_JGE		0x30
+#define BPF_JSET        0x40
+#define BPF_JNE		0x50
+#define BPF_JSGT	0x60
+#define BPF_JSGE	0x70
+#define BPF_CALL	0x80
+#define BPF_EXIT	0x90
+#define BPF_JLT		0xa0
+#define BPF_JLE		0xb0
+#define BPF_JSLT	0xc0
+#define BPF_JSLE	0xd0
+
+#define BPF_SRC(code)   ((code) & 0x08)
+#define BPF_K		0x00
+#define BPF_X		0x08
+
+/*
+ * An eBPF instruction, the kernel's struct bpf_insn: 8 bytes on both
+ * arches. code is the opcode. registers holds the two registers, each r0
+ * to r10, as LC_BPF_REGISTERS(dst, src) makes it: the destination in its
+ * low 4 bits and the source in its high 4, where the kernel's bit-fields
+ * dst_reg and src_reg put them on a little-endian arch, as both of
+ * lightc's are. offset is the signed offset of a load, a store or a jump,
+ * and immediate the signed 32-bit constant.
+ *
+ * r0 holds what the program returns, and a helper's result; r1 to r5 a
+ * helper's arguments, which a call clobbers, and at the start r1 holds the
+ * context, an lc_bpf_cgroup_dev_ctx for a device program; r6 to r9
+ * outlive a call; r10, which the program cannot write, points just past
+ * its 512 bytes of stack. The verifier refuses a program that reads a
+ * register it has not written, or ends without setting r0.
+ */
+typedef struct {
+    uint8_t code;
+    uint8_t registers;
+    int16_t offset;
+    int32_t immediate;
+} lc_bpf_insn;
+
+_Static_assert(sizeof(lc_bpf_insn) == 8, "lc_bpf_insn must be 8 bytes");
+
+/* lc_bpf_insn's registers for destination dst and source src. */
+#define LC_BPF_REGISTERS(dst, src) ((uint8_t)(((dst) & 0x0f) | (((src) & 0x0f) << 4)))
+
+/*
+ * union bpf_attr as BPF_PROG_LOAD reads it, to the program's name: 64
+ * bytes on both arches, the fields of Linux 4.15. The union is versioned
+ * by its size: a caller passes sizeof(lc_bpf_prog_load), and the kernel
+ * reads the fields it has past those as 0, which is what a device program
+ * needs, so every kernel from lightc's floor, 5.10, takes it.
+ *
+ * program_type is BPF_PROG_TYPE_CGROUP_DEVICE for a device program, and
+ * instructions points at instruction_count lc_bpf_insn: 0 or more than
+ * 1,000,000 gives -E2BIG. license points at a string with a NUL, such as
+ * "GPL", which lets the program call the helpers the kernel gives only to
+ * GPL programs; a device program that calls none may give "". With
+ * log_level 1 the verifier writes its log, text with a NUL, to the
+ * log_size bytes at log_buffer: for a program it refuses, the
+ * instructions it walked and why it stopped. Give it at least 128 bytes,
+ * as 5.10 refuses fewer with -EINVAL; a log that does not fit gives
+ * -ENOSPC. With log_level 0, log_size and log_buffer are 0 too.
+ * kernel_version and flags are 0: the first was read only for kprobe
+ * programs, before Linux 5.0, and the second takes BPF_F_ flags of a load,
+ * such as BPF_F_STRICT_ALIGNMENT, which lightc does not name. name, which
+ * bpftool shows, is up to 15 letters, digits, '_' and '.' and a NUL, or
+ * all 0: -EINVAL otherwise.
+ */
+typedef struct {
+    uint32_t           program_type;
+    uint32_t           instruction_count;
+    const lc_bpf_insn *instructions;
+    const char        *license;
+    uint32_t           log_level;
+    uint32_t           log_size;
+    char              *log_buffer;
+    uint32_t           kernel_version;
+    uint32_t           flags;
+    char               name[BPF_OBJ_NAME_LEN];
+} lc_bpf_prog_load;
+
+_Static_assert(sizeof(lc_bpf_prog_load) == 64, "lc_bpf_prog_load must be 64 bytes");
+
+/*
+ * union bpf_attr as BPF_PROG_ATTACH reads it, to its flags: 16 bytes on
+ * both arches, the fields of Linux 4.10, versioned by its size as
+ * lc_bpf_prog_load is. target_fd is where the program goes, for a device
+ * program an fd of the cgroup's directory, opened with O_RDONLY |
+ * O_DIRECTORY; program_fd is the program's, from BPF_PROG_LOAD;
+ * attach_type is BPF_CGROUP_DEVICE for a device program; and flags is 0,
+ * BPF_F_ALLOW_OVERRIDE or BPF_F_ALLOW_MULTI.
+ */
+typedef struct {
+    int32_t  target_fd;
+    int32_t  program_fd;
+    uint32_t attach_type;
+    uint32_t flags;
+} lc_bpf_prog_attach;
+
+_Static_assert(sizeof(lc_bpf_prog_attach) == 16, "lc_bpf_prog_attach must be 16 bytes");
+
+/*
+ * Run the eBPF command cmd, as bpf(2) does, on the size bytes of union
+ * bpf_attr at attr.
+ *
+ * With BPF_PROG_LOAD and an lc_bpf_prog_load, it loads the program, once
+ * the verifier has taken it, and returns its fd, which is close-on-exec. A
+ * program the verifier refuses gives -EACCES or -EINVAL, and its log says
+ * why. With BPF_PROG_ATTACH and an lc_bpf_prog_attach, it attaches the
+ * program and returns 0: the cgroup then holds the program, whose fd may
+ * be closed, until the cgroup is removed. -EBADF where target_fd is not
+ * open or is no cgroup's directory, and -EINVAL where program_fd is no
+ * program of the attach type's. size is sizeof the struct; a size larger
+ * than the kernel's union gives -E2BIG unless each byte past it is 0.
+ * -EPERM without the privilege the command needs, and -ENOSYS without
+ * bpf: lc_kernel_bpf(BPF_PROG_LOAD, NULL, 0), which the kernel refuses
+ * before it does anything, gives -ENOSYS only where there is no bpf.
+ */
+[[nodiscard]] static inline lc_sysret lc_kernel_bpf(int32_t cmd, void *attr, uint32_t size) {
+    return lc_syscall3(SYS_bpf, cmd, (int64_t)attr, size);
+}
+
 /* --- Async I/O --- */
 
 /* Create an io_uring of `entries` entries. Returns its fd. */

@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (1030 tests in 50 suites)
+ninja test           # build and run the test suites (1040 tests in 51 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork and spawn stress tests (tests/stress_fork.c, tests/stress_spawn.c)
@@ -92,7 +92,7 @@ The compilers' intrinsics headers work on lightc, `<immintrin.h>`, `<x86intrin.h
 
 | Header | Description |
 |---|---|
-| `syscall.h` | Raw Linux syscall wrappers (inline assembly) |
+| `syscall.h` | Raw Linux syscall wrappers (inline assembly), with the constants and structs they take; among them `lc_kernel_bpf`, with `lc_bpf_prog_load`, `lc_bpf_prog_attach`, `lc_bpf_insn` and the encoding of its instructions, which load and attach a cgroup device program |
 | `syscall_table.h` | Both arches' syscall numbers, on either arch, for seccomp filters: `LC_SYS_X86_64_<name>` and `LC_SYS_AARCH64_<name>`, -1 where an arch has none, for each call lightc makes and each call lightbox's filters name, and `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64`, spelled as `<linux/audit.h>` spells them. It includes nothing, so a filter generator or a test can include it alone |
 | `probe.h` | `lc_probe_kernel`: whether this process can use a newer kernel feature, such as `fchmodat2`, `openat2` or io_uring, tested once with a harmless call |
 | `types.h` | `uint8_t`, `size_t` and the like, from the compiler's own freestanding `<stdint.h>` and `<stddef.h>` (not libc's); `lc_sysret`, `version.h` and `result.h` |

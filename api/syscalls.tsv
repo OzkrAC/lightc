@@ -259,6 +259,7 @@ lc_heap_tls_slots	gettid	x86_64 aarch64
 lc_heap_tls_slots	mmap	x86_64 aarch64
 lc_heap_tls_slots	write	x86_64 aarch64
 lc_kernel_advise_memory	madvise	x86_64 aarch64
+lc_kernel_bpf	bpf	x86_64 aarch64
 lc_kernel_capget	capget	x86_64 aarch64
 lc_kernel_capset	capset	x86_64 aarch64
 lc_kernel_chdir	chdir	x86_64 aarch64

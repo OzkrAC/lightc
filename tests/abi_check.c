@@ -63,6 +63,7 @@
 #include <asm/unistd.h>      /* __NR_* */
 #include <linux/audit.h>     /* AUDIT_ARCH_*, which <lightc/syscall_table.h> defines too */
 #include <linux/auxvec.h>    /* AT_NULL, AT_PAGESZ */
+#include <linux/bpf.h>       /* BPF_*, union bpf_attr, struct bpf_insn, struct bpf_cgroup_dev_ctx */
 #include <linux/capability.h>  /* CAP_*, _LINUX_CAPABILITY_*, struct __user_cap_* */
 #include <linux/close_range.h>  /* CLOSE_RANGE_* */
 #include <linux/elf.h>       /* Elf64_*, ELFMAG*, PT_*, DT_*, ... */
@@ -273,6 +274,25 @@ struct sockaddr {
      * (<linux/limits.h>) */                                                \
     X(XATTR_CREATE) X(XATTR_REPLACE) X(XATTR_NAME_MAX) X(XATTR_SIZE_MAX)    \
     X(XATTR_LIST_MAX)                                                       \
+    /* <lightc/syscall.h>: bpf's commands, the type and attach type of a    \
+     * device program, its attach flags, the size of its name and the bits  \
+     * of its context (<linux/bpf.h>), and the classes, sizes, modes,       \
+     * operations and sources of an eBPF instruction (<linux/bpf_common.h>, \
+     * <linux/bpf.h>). BPF_PROG_LOAD, BPF_PROG_ATTACH,                      \
+     * BPF_PROG_TYPE_CGROUP_DEVICE, BPF_CGROUP_DEVICE and BPF_DEVCG_* are   \
+     * enum constants of the UAPI, as IORING_OP_* are */                    \
+    X(BPF_PROG_LOAD) X(BPF_PROG_ATTACH) X(BPF_PROG_TYPE_CGROUP_DEVICE)      \
+    X(BPF_CGROUP_DEVICE) X(BPF_OBJ_NAME_LEN) X(BPF_F_ALLOW_OVERRIDE)        \
+    X(BPF_F_ALLOW_MULTI) X(BPF_DEVCG_ACC_MKNOD) X(BPF_DEVCG_ACC_READ)       \
+    X(BPF_DEVCG_ACC_WRITE) X(BPF_DEVCG_DEV_BLOCK) X(BPF_DEVCG_DEV_CHAR)     \
+    X(BPF_LD) X(BPF_LDX) X(BPF_ST) X(BPF_STX) X(BPF_ALU) X(BPF_JMP)         \
+    X(BPF_JMP32) X(BPF_ALU64) X(BPF_W) X(BPF_H) X(BPF_B) X(BPF_DW)          \
+    X(BPF_IMM) X(BPF_ABS) X(BPF_IND) X(BPF_MEM) X(BPF_ADD) X(BPF_SUB)       \
+    X(BPF_MUL) X(BPF_DIV) X(BPF_OR) X(BPF_AND) X(BPF_LSH) X(BPF_RSH)        \
+    X(BPF_NEG) X(BPF_MOD) X(BPF_XOR) X(BPF_MOV) X(BPF_ARSH) X(BPF_END)      \
+    X(BPF_TO_LE) X(BPF_TO_BE) X(BPF_JA) X(BPF_JEQ) X(BPF_JGT) X(BPF_JGE)    \
+    X(BPF_JSET) X(BPF_JNE) X(BPF_JSGT) X(BPF_JSGE) X(BPF_CALL) X(BPF_EXIT)  \
+    X(BPF_JLT) X(BPF_JLE) X(BPF_JSLT) X(BPF_JSLE) X(BPF_K) X(BPF_X)         \
     /* src/kernel.h */                                                      \
     X(IORING_OFF_SQ_RING) X(IORING_OFF_CQ_RING) X(IORING_OFF_SQES)          \
     X(IORING_OP_TIMEOUT) X(IORING_OP_ACCEPT) X(IORING_OP_READ)              \
@@ -431,6 +451,11 @@ struct sockaddr {
      * bit off gives 3 or 0, a mask one bit narrower bit 7, and one wider   \
      * a shift past 31, which does not compile */                           \
     X(CAP_TO_INDEX, 55) X(CAP_TO_MASK, 55)                                  \
+    /* <lightc/syscall.h>: the fields of an eBPF opcode. Each takes its     \
+     * bits of 0xff, all of them set, so a mask one bit off gives another   \
+     * result */                                                            \
+    X(BPF_CLASS, 0xff) X(BPF_SIZE, 0xff) X(BPF_MODE, 0xff) X(BPF_OP, 0xff)  \
+    X(BPF_SRC, 0xff)                                                        \
     /* src/kernel.h */                                                      \
     X(ELF64_ST_BIND, 0x9d) X(ELF64_ST_TYPE, 0x9d)                           \
     X(ELF64_R_SYM, 0x9234567987654321) X(ELF64_R_TYPE, 0x9234567987654321)
@@ -548,6 +573,10 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     /* <lightc/io.h>: lc_file_map's flags, which lightc turns into an       \
      * madvise and an mmap flag */                                          \
     X(LC_FILE_MAP_WILLNEED) X(LC_FILE_MAP_POPULATE)                         \
+    /* <lightc/syscall.h>: an eBPF instruction's registers byte, which the  \
+     * kernel declares as two bit-fields (abi_check checks the byte, and    \
+     * test_bpf the nibbles) */                                             \
+    X(LC_BPF_REGISTERS)                                                     \
     /* <lightc/version.h> */                                                \
     X(LC_VERSION_MAJOR) X(LC_VERSION_MINOR) X(LC_VERSION_PATCH)             \
     X(LC_ABI_NAME_) X(LC_ABI_NAME) X(LC_ABI_STRING_) X(LC_ABI_STRING)       \
@@ -591,7 +620,7 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_LIO_LOOP_CREATE_EX) X(LC_HAS_CAPABILITIES) X(LC_HAS_GETEUID)   \
     X(LC_HAS_GETGID) X(LC_HAS_GETEGID) X(LC_HAS_FXATTR) X(LC_HAS_TERMIOS)   \
     X(LC_HAS_CPU_AFFINITY) X(LC_HAS_GETCPU) X(LC_HAS_SORT)                  \
-    X(LC_HAS_LOG_REOPEN)                                                    \
+    X(LC_HAS_LOG_REOPEN) X(LC_HAS_BPF)                                      \
     /* <lightc/heap.h> and <lightc/memory.h> */                             \
     X(LC_STATS)                                                             \
     /* <lightc/memory.h> */                                                 \
@@ -1231,6 +1260,73 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef XATTR_NAME_MAX
 #undef XATTR_SIZE_MAX
 #undef XATTR_LIST_MAX
+/* <lightc/syscall.h>'s bpf names. The enum constants' #undef does
+ * nothing, and <lightc/syscall.h>'s macros then hide them. */
+#undef BPF_PROG_LOAD
+#undef BPF_PROG_ATTACH
+#undef BPF_PROG_TYPE_CGROUP_DEVICE
+#undef BPF_CGROUP_DEVICE
+#undef BPF_OBJ_NAME_LEN
+#undef BPF_F_ALLOW_OVERRIDE
+#undef BPF_F_ALLOW_MULTI
+#undef BPF_DEVCG_ACC_MKNOD
+#undef BPF_DEVCG_ACC_READ
+#undef BPF_DEVCG_ACC_WRITE
+#undef BPF_DEVCG_DEV_BLOCK
+#undef BPF_DEVCG_DEV_CHAR
+#undef BPF_LD
+#undef BPF_LDX
+#undef BPF_ST
+#undef BPF_STX
+#undef BPF_ALU
+#undef BPF_JMP
+#undef BPF_JMP32
+#undef BPF_ALU64
+#undef BPF_W
+#undef BPF_H
+#undef BPF_B
+#undef BPF_DW
+#undef BPF_IMM
+#undef BPF_ABS
+#undef BPF_IND
+#undef BPF_MEM
+#undef BPF_ADD
+#undef BPF_SUB
+#undef BPF_MUL
+#undef BPF_DIV
+#undef BPF_OR
+#undef BPF_AND
+#undef BPF_LSH
+#undef BPF_RSH
+#undef BPF_NEG
+#undef BPF_MOD
+#undef BPF_XOR
+#undef BPF_MOV
+#undef BPF_ARSH
+#undef BPF_END
+#undef BPF_TO_LE
+#undef BPF_TO_BE
+#undef BPF_JA
+#undef BPF_JEQ
+#undef BPF_JGT
+#undef BPF_JGE
+#undef BPF_JSET
+#undef BPF_JNE
+#undef BPF_JSGT
+#undef BPF_JSGE
+#undef BPF_CALL
+#undef BPF_EXIT
+#undef BPF_JLT
+#undef BPF_JLE
+#undef BPF_JSLT
+#undef BPF_JSLE
+#undef BPF_K
+#undef BPF_X
+#undef BPF_CLASS
+#undef BPF_SIZE
+#undef BPF_MODE
+#undef BPF_OP
+#undef BPF_SRC
 
 /*
  * src/kernel.h's HWCAP_* and HWCAP2_*, the bits of AT_HWCAP and AT_HWCAP2
@@ -1362,7 +1458,7 @@ AARCH64_HWCAPS(CHECK_HWCAP)
     X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open) X(clone3)      \
     X(close_range) X(openat2) X(mount_setattr) X(pidfd_send_signal)         \
     X(waitid) X(ppoll) X(getrandom) X(sched_setaffinity)                    \
-    X(sched_getaffinity) X(getcpu) X(sched_yield)
+    X(sched_getaffinity) X(getcpu) X(bpf) X(sched_yield)
 #define SYSCALLS_X86_64_ONLY(X)                                             \
     X(open) X(arch_prctl)
 #define SYSCALLS_AARCH64_ONLY(X)
@@ -1424,8 +1520,8 @@ SYSCALLS_AARCH64_ONLY(CHECK_NR)
     X(io_uring_register) X(open_tree) X(move_mount) X(fsopen) X(fsconfig)   \
     X(fsmount) X(fspick) X(pidfd_open) X(clone3) X(close_range) X(openat2)  \
     X(mount_setattr) X(pidfd_send_signal) X(waitid) X(ppoll) X(getrandom)   \
-    X(sched_setaffinity) X(sched_getaffinity) X(getcpu) X(sched_yield)      \
-    X(accept) X(acct) X(add_key) X(adjtimex) X(bpf) X(cachestat)            \
+    X(sched_setaffinity) X(sched_getaffinity) X(getcpu) X(bpf)              \
+    X(sched_yield) X(accept) X(acct) X(add_key) X(adjtimex) X(cachestat)    \
     X(clock_adjtime) X(clock_getres) X(clock_settime) X(copy_file_range)    \
     X(delete_module) X(dup) X(epoll_create1) X(epoll_ctl) X(epoll_pwait)    \
     X(epoll_pwait2) X(faccessat) X(fadvise64) X(fallocate) X(fanotify_mark) \
@@ -1496,10 +1592,10 @@ SYSCALLS_AARCH64_ONLY(CHECK_NR)
     X(fsopen) X(fsconfig) X(fsmount) X(fspick) X(pidfd_open) X(clone3)      \
     X(close_range) X(openat2) X(mount_setattr) X(pidfd_send_signal)         \
     X(waitid) X(ppoll) X(getrandom) X(sched_setaffinity)                    \
-    X(sched_getaffinity) X(getcpu) X(sched_yield) X(accept) X(acct)         \
-    X(add_key) X(adjtimex) X(bpf) X(cachestat) X(clock_adjtime)             \
-    X(clock_getres) X(clock_settime) X(copy_file_range) X(delete_module)    \
-    X(dup) X(epoll_create1) X(epoll_ctl) X(epoll_pwait) X(epoll_pwait2)     \
+    X(sched_getaffinity) X(getcpu) X(bpf) X(sched_yield) X(accept) X(acct)  \
+    X(add_key) X(adjtimex) X(cachestat) X(clock_adjtime) X(clock_getres)    \
+    X(clock_settime) X(copy_file_range) X(delete_module) X(dup)             \
+    X(epoll_create1) X(epoll_ctl) X(epoll_pwait) X(epoll_pwait2)            \
     X(faccessat) X(fadvise64) X(fallocate) X(fanotify_mark) X(fchown)       \
     X(fdatasync) X(finit_module) X(ftruncate) X(futex_requeue)              \
     X(futex_wait) X(futex_waitv) X(futex_wake) X(get_mempolicy)             \
@@ -2071,6 +2167,57 @@ SAME_FIELD(lc_winsize, rows, struct winsize, ws_row)
 SAME_FIELD(lc_winsize, columns, struct winsize, ws_col)
 SAME_FIELD(lc_winsize, width_pixels, struct winsize, ws_xpixel)
 SAME_FIELD(lc_winsize, height_pixels, struct winsize, ws_ypixel)
+
+/*
+ * bpf reads a union bpf_attr (<linux/bpf.h>) as long as the size it is
+ * given, and takes the rest as 0: lc_bpf_prog_load is its part that
+ * BPF_PROG_LOAD reads, to the end of prog_name, and lc_bpf_prog_attach
+ * the part that BPF_PROG_ATTACH reads, to the end of attach_flags. Each
+ * pointer of lc_bpf_prog_load is one of the union's __aligned_u64 fields,
+ * which are as large on both arches.
+ */
+SAME_FIELD(lc_bpf_prog_load, program_type, union bpf_attr, prog_type)
+SAME_FIELD(lc_bpf_prog_load, instruction_count, union bpf_attr, insn_cnt)
+SAME_FIELD(lc_bpf_prog_load, instructions, union bpf_attr, insns)
+SAME_FIELD(lc_bpf_prog_load, license, union bpf_attr, license)
+SAME_FIELD(lc_bpf_prog_load, log_level, union bpf_attr, log_level)
+SAME_FIELD(lc_bpf_prog_load, log_size, union bpf_attr, log_size)
+SAME_FIELD(lc_bpf_prog_load, log_buffer, union bpf_attr, log_buf)
+SAME_FIELD(lc_bpf_prog_load, kernel_version, union bpf_attr, kern_version)
+SAME_FIELD(lc_bpf_prog_load, flags, union bpf_attr, prog_flags)
+SAME_FIELD(lc_bpf_prog_load, name, union bpf_attr, prog_name)
+_Static_assert(sizeof(lc_bpf_prog_load) == offsetof(union bpf_attr, prog_name) + BPF_OBJ_NAME_LEN,
+               "lc_bpf_prog_load does not end where union bpf_attr's prog_name does");
+
+SAME_FIELD(lc_bpf_prog_attach, target_fd, union bpf_attr, target_fd)
+SAME_FIELD(lc_bpf_prog_attach, program_fd, union bpf_attr, attach_bpf_fd)
+SAME_FIELD(lc_bpf_prog_attach, attach_type, union bpf_attr, attach_type)
+SAME_FIELD(lc_bpf_prog_attach, flags, union bpf_attr, attach_flags)
+_Static_assert(sizeof(lc_bpf_prog_attach) ==
+                   offsetof(union bpf_attr, attach_flags) + sizeof(((union bpf_attr *)0)->attach_flags),
+               "lc_bpf_prog_attach does not end where union bpf_attr's attach_flags does");
+
+/*
+ * struct bpf_insn's registers are the bit-fields dst_reg and src_reg,
+ * which offsetof cannot see: lc_bpf_insn's registers is the byte between
+ * code and off, where they are. test_bpf's test_registers_as_the_kernel_
+ * lays_them_out reads the nibbles back through a struct declared as the
+ * kernel declares struct bpf_insn, and its programs show the kernel reads
+ * them so.
+ */
+SAME_SIZE(lc_bpf_insn, struct bpf_insn)
+SAME_FIELD(lc_bpf_insn, code, struct bpf_insn, code)
+_Static_assert(offsetof(lc_bpf_insn, registers) == offsetof(struct bpf_insn, code) + 1 &&
+               offsetof(lc_bpf_insn, registers) + 1 == offsetof(struct bpf_insn, off),
+               "lc_bpf_insn.registers is not the byte between struct bpf_insn's code and off");
+SAME_FIELD(lc_bpf_insn, offset, struct bpf_insn, off)
+SAME_FIELD(lc_bpf_insn, immediate, struct bpf_insn, imm)
+
+/* A device program's context. */
+SAME_SIZE(lc_bpf_cgroup_dev_ctx, struct bpf_cgroup_dev_ctx)
+SAME_FIELD(lc_bpf_cgroup_dev_ctx, access_type, struct bpf_cgroup_dev_ctx, access_type)
+SAME_FIELD(lc_bpf_cgroup_dev_ctx, major, struct bpf_cgroup_dev_ctx, major)
+SAME_FIELD(lc_bpf_cgroup_dev_ctx, minor, struct bpf_cgroup_dev_ctx, minor)
 
 /*
  * src/kernel.h: the siginfo_t the kernel gives a handler of SA_SIGINFO,

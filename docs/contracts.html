@@ -424,5 +424,21 @@ Before 6.6 no system call changes the mode at a path without following a symlink
 
 A symlink has no fallback, as it has no mode to change: Linux checks no symlink's mode bits. From 6.6 the kernel refuses to change them, with `EOPNOTSUPP`. Before 6.6 a chmod through `/proc` of a symlink's descriptor does what the filesystem does, and some change the bits and then fail with `EOPNOTSUPP`. So step 2 refuses a symlink, as `lc_kernel_fchmodat` with `AT_SYMLINK_NOFOLLOW` does on every kernel.
 
+### Cgroup device programs {#bpf}
+
+`lc_kernel_bpf(cmd, attr, size)`, in `<lightc/syscall.h>`, is `bpf`, which loads the eBPF program a container runtime attaches to a container's cgroup to decide which devices its processes may open or make. lightc gives the call, the two parts of `union bpf_attr` that load and attach a program, `lc_bpf_prog_load` and `lc_bpf_prog_attach`, the program's context, `lc_bpf_cgroup_dev_ctx`, and the encoding of its instructions, `lc_bpf_insn` and the `BPF_` names of an opcode; which devices a program allows is the runtime's. Everything it needs is in 5.10: `bpf` came in 3.18, `BPF_PROG_ATTACH` in 4.10 and device programs in 4.15. A device program attaches only to a cgroup of the v2 hierarchy, and `BPF_PROG_ATTACH` gives `EBADF` for a directory of v1.
+
+| Default | Enforced by |
+|---|---|
+| Each struct is versioned by its size: a caller passes `sizeof` the struct, `lc_bpf_prog_load` the fields of 4.15, 64 bytes, and `lc_bpf_prog_attach` those of 4.10, 16, and the kernel reads each field it has past them as 0. A longer attr whose bytes past the kernel's union are 0 is taken; one with a byte there that is not 0 gives `-E2BIG`. | `test_bpf`: `test_longer_attr_needs_zeros_past_the_kernels` |
+| Each struct's size and each field's offset, and each value and opcode macro, are the kernel's on both arches. `lc_bpf_insn`'s `registers` holds the destination in its low 4 bits and the source in its high 4, where the kernel's bit-fields `dst_reg` and `src_reg` are. | `tests/abi_check.c`; `test_bpf`: `test_opcodes_as_the_kernel_encodes_them`, `test_allow_all_and_deny_all_bytes`, `test_registers_as_the_kernel_lays_them_out` |
+| Loading a device program needs `CAP_BPF` or `CAP_SYS_ADMIN` in the initial user namespace: without them `BPF_PROG_LOAD` gives `-EPERM`, whatever `kernel.unprivileged_bpf_disabled` says; the root of any other user namespace has neither, and gets `-EPERM` too. Without `bpf`, as under qemu-user, the call gives `-ENOSYS`. | `test_bpf`: `test_load_without_privilege_is_eperm`, which as root drops to uid 65534 in a child first |
+| A program that returns 1 allows the access, and a process in the cgroup opens the device; one that returns 0 refuses it, and the open fails with `EPERM`, but a file that is no device still opens. A program reads the kind of device and its numbers from its context. The cgroup holds the program once it is attached, whose fd may be closed, until the cgroup is removed. | `test_bpf`, as root: `test_allow_all_lets_dev_null_open`, `test_deny_all_makes_dev_null_eperm`, `test_program_reads_major_and_minor` |
+| A program the verifier refuses gives `-EACCES`, or `-EINVAL` for an instruction it does not know, and with `log_level` 1 the verifier's log, in `log_buffer`, says why. | `test_bpf`, as root: `test_refused_program_shows_the_verifier_log` |
+| `BPF_PROG_ATTACH` to a directory of no cgroup gives `-EBADF`, and of an fd that is no program `-EINVAL`. | `test_bpf`, as root: `test_attach_refuses_what_is_no_cgroup_or_program` |
+| `lc_kernel_bpf` makes only `bpf`. | `test_index`: `test_syscall_h` |
+
+`ninja test` runs `test_bpf` as the user who runs it, so its tests that need root skip there; CI runs the suite again under `sudo` on the native x86_64 and arm64 jobs, where none may skip. Each test as root makes a scratch cgroup, `/sys/fs/cgroup/lightc-test-bpf.<pid>`, moves only a child of its own into it, and removes it.
+
 {.source}
 The headers say the rest: `<lightc/io.h>` for the writer and reader, `<lightc/log.h>` for logging, `<lightc/thread.h>` for threads and locks, `<lightc/library.h>` for the loader, `<lightc/async.h>` and `<lightio/lightio.h>` for the ring and the loop. `AGENTS.md`, at the root of the source tree, is the guide for changing lightc itself.

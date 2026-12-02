@@ -560,11 +560,16 @@ lightc/string.h: [[gnu::pure, gnu::nonnull(1, 3)]] int64_t lc_string_find_substr
 lightc/string.h: [[nodiscard, gnu::pure]] bool lc_string_has_control(const char *text, size_t length);
 lightc/string.h: [[gnu::pure, gnu::nonnull(1)]] size_t lc_string_length(const char *str);
 lightc/string.h: [[gnu::pure, gnu::nonnull(1, 3)]] bool lc_string_starts_with(const char *str, size_t str_length, const char *prefix, size_t prefix_length);
+lightc/syscall.h: typedef struct { ... } lc_bpf_cgroup_dev_ctx;
+lightc/syscall.h: typedef struct { ... } lc_bpf_insn;
+lightc/syscall.h: typedef struct { ... } lc_bpf_prog_attach;
+lightc/syscall.h: typedef struct { ... } lc_bpf_prog_load;
 lightc/syscall.h: typedef struct { ... } lc_cap_data;
 lightc/syscall.h: typedef struct { ... } lc_cap_header;
 lightc/syscall.h: typedef struct { ... } lc_child_info;
 lightc/syscall.h: typedef struct { ... } lc_flock;
 lightc/syscall.h: static inline lc_sysret lc_kernel_advise_memory(void *addr, size_t len, int32_t advice);
+lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_bpf(int32_t cmd, void *attr, uint32_t size);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_capget(lc_cap_header *header, lc_cap_data *data);
 lightc/syscall.h: [[nodiscard]] static inline lc_sysret lc_kernel_capset(lc_cap_header *header, const lc_cap_data *data);
 lightc/syscall.h: static inline lc_sysret lc_kernel_chdir(const char *path);

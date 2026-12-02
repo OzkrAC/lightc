@@ -269,6 +269,31 @@ The extended attributes of the file `fd` is open on, by the fd forms of the call
 
 **Terminals.** A terminal takes its requests through `lc_kernel_device_control`, which `syscall.h` names as the kernel does: `TCGETS` and `TCSETS` read and set its modes, an `lc_termios`, and `TIOCGWINSZ` and `TIOCSWINSZ` its window size, an `lc_winsize`; `TIOCSCTTY` makes it the controlling terminal of a session leader that has none. `lc_termios` is the kernel's `struct termios`, 36 bytes, not the C library's, which adds two speeds the kernel does not read; its fields are `input_flags`, `output_flags`, `control_flags`, `local_flags`, `line_discipline` and `control_characters`. The bits of a raw mode are named, as `cfmakeraw` clears them: `IGNBRK`, `BRKINT`, `PARMRK`, `ISTRIP`, `INLCR`, `IGNCR`, `ICRNL`, `IXON`, `OPOST`, `CSIZE`, `PARENB`, `ISIG`, `ICANON`, `ECHO`, `ECHONL` and `IEXTEN`, with `CS8`, and `VMIN` and `VTIME` index `control_characters`. A pseudo-terminal's master comes from an open of `/dev/ptmx`; `TIOCSPTLCK` unlocks its peer, and `TIOCGPTPEER` opens the peer from the master's fd, by no path, with the open's flags as its argument. Each value and layout is the same on x86_64 and aarch64, and `tests/abi_check.c` checks them all; `test_syscall` runs each request on a pty.
 
+**Cgroup device programs.** A container runtime decides which devices a container may open or make with an eBPF program that it loads with `bpf` and attaches to the container's cgroup; the kernel runs it on each open of a block or character device, and each `mknod` of one, by a process of that cgroup or of one below it, and a program that returns 0 refuses the access, with `EPERM`. `lc_kernel_bpf(cmd, attr, size)` makes the call, `[[nodiscard]]`, with every argument it takes. `lc_bpf_prog_load` is the part of the kernel's `union bpf_attr` that `BPF_PROG_LOAD` reads, the fields of Linux 4.15 to the program's name, and `lc_bpf_prog_attach` the part that `BPF_PROG_ATTACH` reads, those of 4.10; the size passed is the struct's, and the kernel reads the fields it has past it as 0, so each kernel from 5.10 takes both. `lc_bpf_insn` is an instruction, the kernel's `struct bpf_insn`, with its two registers in one byte that `LC_BPF_REGISTERS(dst, src)` makes, and `lc_bpf_cgroup_dev_ctx` is what the program reads at `r1`: the access and the kind of device, as `BPF_DEVCG_ACC_*` and `BPF_DEVCG_DEV_*`, and the device's major and minor. The commands, the program's type `BPF_PROG_TYPE_CGROUP_DEVICE`, its attach type `BPF_CGROUP_DEVICE`, the attach flags `BPF_F_ALLOW_OVERRIDE` and `BPF_F_ALLOW_MULTI`, and the classes, sizes, modes, operations and sources of an opcode, `BPF_ALU64`, `BPF_MOV`, `BPF_K`, `BPF_JMP`, `BPF_EXIT` and the rest, are named as `<linux/bpf.h>` and `<linux/bpf_common.h>` name them; a program that includes `<linux/bpf.h>`, whose enumerators these macros would replace, includes it first. Loading one needs `CAP_BPF` or `CAP_SYS_ADMIN` in the initial user namespace, so `EPERM` without them, and a kernel without `bpf`, as qemu-user, gives `ENOSYS`. Which devices a program allows is the runtime's policy; lightc gives the encoding. A program that allows everything, attached to a cgroup whose directory is open at `cgroup_fd`:
+
+```c
+static const lc_bpf_insn allow_all[] = {
+    { .code = BPF_ALU64 | BPF_MOV | BPF_K, .registers = LC_BPF_REGISTERS(0, 0), .immediate = 1 },
+    { .code = BPF_JMP | BPF_EXIT },                                     /* return r0 */
+};
+char log[4096];
+lc_bpf_prog_load load = {
+    .program_type = BPF_PROG_TYPE_CGROUP_DEVICE,
+    .instruction_count = 2, .instructions = allow_all, .license = "GPL",
+    .log_level = 1, .log_size = sizeof log, .log_buffer = log,         /* why the verifier refused */
+};
+lc_sysret program = lc_kernel_bpf(BPF_PROG_LOAD, &load, sizeof load);   /* an fd, close-on-exec */
+if (program < 0) return program;
+lc_bpf_prog_attach attach = {
+    .target_fd = cgroup_fd, .program_fd = (int32_t)program, .attach_type = BPF_CGROUP_DEVICE,
+};
+lc_sysret attached = lc_kernel_bpf(BPF_PROG_ATTACH, &attach, sizeof attach);
+lc_kernel_close_file((int32_t)program);   /* the cgroup holds the program until it is removed */
+return attached;
+```
+
+`tests/abi_check.c` checks each struct's size and each field's offset, and each value, against the UAPI headers on both arches; `test_bpf` checks the encoding byte by byte, and as root loads and attaches programs to a scratch cgroup and opens devices in it.
+
 **Constants.** `syscall.h` also defines the flags and file descriptors the wrappers take: `STDIN` (0), `STDOUT` (1), `STDERR` (2); open flags `O_RDONLY`, `O_WRONLY`, `O_CREAT`, `O_TRUNC`; protection `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`; mapping `MAP_PRIVATE`, `MAP_SHARED`, `MAP_ANONYMOUS`, `MAP_FIXED`.
 
 The constants of the file calls keep the kernel's names, with no `LC_` prefix: the whole `O_*` set, among them `O_PATH` and `O_TMPFILE`, the `S_IF*` file types and `S_I*` permission bits, the `AT_*` flags, the `F_*` commands of `fcntl`, `FD_CLOEXEC`, `F_RDLCK`, `F_WRLCK`, `F_UNLCK` and the `F_SEAL_*` seals, `LOCK_*`, `MFD_*`, `UTIME_NOW` and `UTIME_OMIT`, `ST_*`, and `MS_NOATIME`, `MS_NODIRATIME`, `MS_RELATIME` and `MS_STRICTATIME` beside the other `MS_*`. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE`, and so `O_TMPFILE`, have other values on aarch64 than on x86_64, and the header gives each arch's. `tests/abi_check.c` checks each against the kernel's headers for both arches, or says why none can.

@@ -594,6 +594,9 @@ static void case_lc_kernel_sched_setaffinity(void) {
     (void)lc_kernel_sched_setaffinity(0, sizeof none, &none);
 }
 static void case_lc_kernel_getcpu(void) { uint32_t cpu, node; enter(); (void)lc_kernel_getcpu(&cpu, &node, NULL); }
+/* No attr and no instructions: the kernel refuses it before it loads
+ * anything, with EPERM or E2BIG. */
+static void case_lc_kernel_bpf(void) { enter(); (void)lc_kernel_bpf(BPF_PROG_LOAD, NULL, 0); }
 
 /* lightc/io.h */
 
@@ -1294,6 +1297,7 @@ static const index_case cases[] = {
     CASE(lc_kernel_close_range),
     CASE(lc_kernel_get_random),
     CASE(lc_kernel_sched_getaffinity), CASE(lc_kernel_sched_setaffinity), CASE(lc_kernel_getcpu),
+    CASE(lc_kernel_bpf),
 
     CASE(lc_writer_create), CASE(lc_writer_destroy), CASE(lc_writer_flush), CASE(lc_writer_put_byte),
     CASE(lc_writer_put_char), CASE(lc_writer_put_hex), CASE(lc_writer_put_line), CASE(lc_writer_put_newline),

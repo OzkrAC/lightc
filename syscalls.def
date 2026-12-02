@@ -242,6 +242,13 @@ syscall sched_setaffinity  203     122      3
 syscall sched_getaffinity  204     123      3
 syscall getcpu             309     168      3
 
+# eBPF programs: loading one and attaching it, for the cgroup device
+# programs a container runtime gives a container (lc_kernel_bpf,
+# lc_bpf_prog_load and lc_bpf_prog_attach, <lightc/syscall.h>); bpf came
+# in Linux 3.18, BPF_PROG_ATTACH in 4.10 and BPF_PROG_TYPE_CGROUP_DEVICE in
+# 4.15
+syscall bpf                321     280      3
+
 # fault injection: the chaos points of the faultinject build (src/fault.c)
 syscall sched_yield        24      124      0
 
@@ -258,7 +265,6 @@ number accept                   43      202
 number acct                     163     89
 number add_key                  248     217
 number adjtimex                 159     171
-number bpf                      321     280
 number cachestat                451     451
 number clock_adjtime            305     266
 number clock_getres             229     114

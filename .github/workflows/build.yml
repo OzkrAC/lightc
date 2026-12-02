@@ -113,6 +113,22 @@ jobs:
             fi
           fi
           exit 0
+      # test_bpf's device programs need root, which loading one takes:
+      # ninja test runs as the runner's user, so those cases skip there, and
+      # this runs the suite again under sudo, where no case may skip. Each
+      # case that needs root makes a scratch cgroup under /sys/fs/cgroup,
+      # moves only a child of its own into it, and removes it. This also
+      # runs when a suite failed, so one run reports both.
+      - name: Run test_bpf as root
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja build/test_bpf
+          sudo sh tests/run.sh build/test_bpf 2>&1 | tee build/test-bpf-root.log
+          if grep -E '^[[:space:]]*SKIP:' build/test-bpf-root.log; then
+            echo "A case of test_bpf skipped as root."
+            exit 1
+          fi
       # The programs of the fixed defects that tests/regress/manifest marks
       # gating. This also runs when a suite failed, so one run reports both.
       - name: Run regress programs
@@ -342,16 +358,33 @@ jobs:
       # tests/run.sh fails only a suite that skips every test, so one case
       # that skips, such as test_syscall's tmpfs mount, would go unseen.
       # Print each SKIP: line with its suite, and fail on any. This also
-      # runs when a suite failed, so one run reports both.
+      # runs when a suite failed, so one run reports both. test_bpf's cases
+      # that need root skip as the runner's user, with "SKIP: needs root:",
+      # and only those are let through: the step after this runs them as
+      # root.
       - name: Check that no case skipped
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |
           awk '/^--- build\/test_[a-z0-9_]* ---$/ { suite = $2; sub(/^build\//, "", suite); next }
+               suite == "test_bpf" && /^[ \t]*SKIP: needs root:/ { root++; next }
                /^[ \t]*SKIP:/ { sub(/^[ \t]*/, ""); print suite ": " $0; skips++ }
                END {
+                   if (root) print "test_bpf: " root " cases that need root skipped; the next step runs them as root."
                    if (skips) { print "Cases skipped: " skips ". On this runner every case must run."; exit 1 }
-                   print "No case skipped."
+                   print (root ? "No other case skipped." : "No case skipped.")
                }' build/test.log
+      # As in the x86_64 cells: test_bpf again under sudo, where no case
+      # may skip.
+      - name: Run test_bpf as root
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja build/test_bpf
+          sudo sh tests/run.sh build/test_bpf 2>&1 | tee build/test-bpf-root.log
+          if grep -E '^[[:space:]]*SKIP:' build/test-bpf-root.log; then
+            echo "A case of test_bpf skipped as root."
+            exit 1
+          fi
       # As in the aarch64-qemu job: no gating regress program may skip.
       - name: Run regress programs
         if: ${{ !cancelled() }}

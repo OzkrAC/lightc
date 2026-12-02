@@ -7,10 +7,10 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
-| 0.2.0-rc3 | not out yet | 20003 | 10 | 15 | 5 |
+| 0.2.0-rc3 | not out yet | 20003 | 11 | 16 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 95 | 221 | 45 |
+| All | | | 96 | 222 | 49 |
 
 ## 0.2.0-rc3, not out yet
 
@@ -18,6 +18,11 @@ What the tree has added since 0.2.0-rc2. Until 0.2.0-rc3 is out, its macros may 
 
 | Macro | Name | Header | Purpose |
 | --- | --- | --- | --- |
+| `LC_HAS_BPF` | `lc_kernel_bpf` | `lightc/syscall.h` | Run the eBPF command cmd, as bpf(2) does, on the size bytes of union bpf_attr at attr. |
+| `LC_HAS_BPF` | `lc_bpf_cgroup_dev_ctx` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_bpf_cgroup_dev_ctx;` |
+| `LC_HAS_BPF` | `lc_bpf_insn` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_bpf_insn;` |
+| `LC_HAS_BPF` | `lc_bpf_prog_attach` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_bpf_prog_attach;` |
+| `LC_HAS_BPF` | `lc_bpf_prog_load` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_bpf_prog_load;` |
 | `LC_HAS_CAPABILITIES` | `lc_kernel_capget` | `lightc/syscall.h` | Read the effective, permitted and inheritable capabilities of the thread header->pid names into data, as capget does. |
 | `LC_HAS_CAPABILITIES` | `lc_kernel_capset` | `lightc/syscall.h` | Set the calling thread's effective, permitted and inheritable capabilities to those of data, as capset does. |
 | `LC_HAS_CAPABILITIES` | `lc_cap_data` | `lightc/syscall.h` | Type: `typedef struct { ... } lc_cap_data;` |
