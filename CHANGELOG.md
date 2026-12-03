@@ -7,10 +7,18 @@ Changes since 0.2.0-rc3.
 ### Upgrading
 
 - Run configure again: `liblightc.a` has two new objects, `sha256.o` and `crc32.o`, and a `build.ninja` from an earlier configure does not build them.
+- A coroutine's FP mode no longer leaks into the code that runs after it: a program that set the rounding mode, flush-to-zero or the x87 control word in one coroutine and counted on it in another, or after `lc_scheduler_run`, must set it where it uses it, or before `lc_coroutine_create`, whose coroutine starts with its caller's. The saved stack pointer of an `lc_coroutine_context`, `rsp` or `sp`, now points 8 bytes (x86_64) or 16 bytes (aarch64) lower, at the FP control state the switch pushed: a program that read it, or that built a context itself and switched to it with `lc_coroutine_switch`, which no header declares, must allow for that.
 
 ### Behaviour changes
 
 - A program linked with lightc's flags carries a GNU build ID, a SHA-1 of its contents: `lightc.pc`'s Libs and `configure`'s links pass `-Wl,--build-id=sha1`, and both linker scripts keep `.note.gnu.build-id`, in a `PT_NOTE` at the start of the text segment, inside the file's first page, where they discarded every note before. A core dump keeps that page, so a crash report, a debug file split off with `objcopy --only-keep-debug`, or a debuginfod server matches the build by it, and tiny mode's stripping keeps it. Every program gains 36 bytes of note and one program header: tiny hello grows by 96 bytes on x86_64 and 88 on aarch64. A program linked with the linker scripts but without `--build-id` gets an empty `PT_NOTE`.
+- **A coroutine's FP control state is its own.** The context switch of the scheduler and of lightio now keeps MXCSR's control bits and the x87 control word on x86_64, and FPCR on aarch64, for each context, as the ABIs preserve them across a call: a coroutine that sets round toward zero or flush-to-zero and yields finds its mode again when it resumes, and changes no other coroutine's, nor that of the code that runs the scheduler, which has its own back when `lc_scheduler_run` returns. A new coroutine starts with the state its creator has at `lc_coroutine_create`, as a thread starts with its creator's, and a lightio handler with that of the loop's thread when its connection is accepted. The exception flags (MXCSR's status bits and the x87 status word, FPSR on aarch64) stay the thread's, shared by its coroutines. The state is kept on the coroutine's stack, at its saved stack pointer, so no struct changes, and a register is written only when the entered context's state differs from the thread's: a switch takes 11.5 ns where it took 9.6 (release, x86_64, a laptop core of 2017). `docs/coroutines.html` describes it, and README.md and the docs give that time where they said about 5 ns.
+
+### Fixed
+
+| Id | Severity | What users see |
+| --- | --- | --- |
+| CORO-mxcsr | low | `lc_coroutine_switch` saved neither MXCSR nor the x87 control word on x86_64, which the SysV ABI makes callee-saved, nor FPCR on aarch64: a coroutine that set round toward zero and yielded ran the next coroutine in its mode, where MXCSR read 0x7f80 and cvtsd2si(2.7) gave 2, and `lc_scheduler_run` returned with the mode of the coroutine that ran last. Each context now keeps its own: the next coroutine reads 0x1f80 and gets 3, the one that yielded finds its own mode when it resumes, and main has its own after the run, on both arches. |
 
 ### Added
 
@@ -18,7 +26,7 @@ Changes since 0.2.0-rc3.
 
 ### Build and CI
 
-- `ninja test` runs 1072 tests in 52 suites.
+- `ninja test` runs 1075 tests in 52 suites.
 - The workflows use the first major version of each action that runs on Node.js 24, where GitHub now runs their Node.js 20 versions on 24 with a warning on every job: `actions/checkout` v5, `actions/upload-artifact` v6, `actions/download-artifact` v7, `actions/configure-pages` v6, `actions/deploy-pages` v5 and `actions/upload-pages-artifact` v5, which `docs.yml` tells to keep `docs/.nojekyll`, as v4 and later leave out a file whose name starts with a dot.
 - Each x86_64 job of `build.yml` builds `build/math-sweep`, the tool of the nightly math sweep, which `ninja` alone does not build, so a change that breaks it fails its push rather than the next sweep.
 - `api/features.txt`, `<lightc/version.h>`, `api/ADDED.md` and `docs/migration-0.2.0-rc3.html` say when an `LC_HAS_` macro goes: only with what it covers, when a later minor version removes a function or type of its line, so that `#ifdef` on it always means lightc has all it covers and a program's own copy under `#ifndef` builds again. Until then a macro keeps its value and its names.
@@ -30,6 +38,8 @@ Changes since 0.2.0-rc3.
 - `test_index` runs the seven functions of `<lightc/digest.h>` under a seccomp filter that allows no system call. Under qemu-user its 23 tests that need a filter skip, as `ci/qemu-skips.txt` says.
 - `tests/abi_check.c` lists `LC_HAS_DIGEST`, `LC_SHA256_BYTES` and `LC_SHA256_HEX` as lightc's own.
 - `docs/contracts.html` has a Digests section: each rule of `<lightc/digest.h>` with the test or check that enforces it.
+- `ninja regress` runs `regress/CORO-mxcsr`, which fails before this change on x86_64 and on aarch64 under qemu-user: two coroutines in different rounding, flush-to-zero and x87 modes yield to each other and to main, which must each keep their own, checked by the control words and by conversions that round.
+- `test_coroutine` has two new tests: a new coroutine starts in the mode its creator had at `lc_coroutine_create`, main's at each create and a coroutine's for one it makes in a nested scheduler, and main has its own back after the run; and an inexact flag one coroutine raises is seen by the next and by main. `test_lightio` has one: a handler that sets round toward zero and blocks in `lio_read` leaves the loop's thread in its own mode and the next handler starting in it. Under qemu-user it skips with the suite's others, so `ci/qemu-skips.txt` lists 14 for `test_lightio`.
 
 ## 0.2.0-rc3
 

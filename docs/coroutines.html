@@ -22,7 +22,7 @@ Stackful coroutines and a cooperative scheduler. `lightc/coroutine.h`.
 
 ## Detailed description {#detail}
 
-A coroutine is a function with its own call stack that can suspend in the middle and resume later. A scheduler runs a set of them round-robin on a single thread, switching context in about five nanoseconds. Coroutines are the machinery under [lightio](async.html#lightio), where each connection is a coroutine.
+A coroutine is a function with its own call stack that can suspend in the middle and resume later. A scheduler runs a set of them round-robin on a single thread, switching context in about 12 nanoseconds, measured in a release build on an x86_64 laptop core of 2017. Coroutines are the machinery under [lightio](async.html#lightio), where each connection is a coroutine.
 
 ### Execution model {#model}
 
@@ -34,10 +34,20 @@ Switching is a short assembly routine that saves the current registers and loads
 
 | Arch | Saved |
 |---|---|
-| x86_64 | `rbx`, `rbp`, `r12`–`r15`, `rsp` |
-| aarch64 | `x19`–`x28`, `x29` (fp), `x30` (lr), `sp`, and `d8`–`d15` |
+| x86_64 | `rbx`, `rbp`, `r12`–`r15`, `rsp`, and the FP control state: MXCSR's control bits and the x87 control word |
+| aarch64 | `x19`–`x28`, `x29` (fp), `x30` (lr), `sp`, `d8`–`d15`, and the FP control state: FPCR |
 
 On aarch64 the low 64 bits of `d8`–`d15` are callee-saved by the ABI, so the switch preserves them too. A new coroutine's context is arranged so the first switch enters a trampoline that calls its function, with the stack aligned to the ABI's 16-byte rule at entry.
+
+### The FP control state {#fp}
+
+A call preserves the FP control state too, so the switch keeps it for each context: on x86_64 MXCSR's control bits (the rounding mode, flush-to-zero, denormals-are-zero and the exception masks) and the x87 control word (its rounding and precision), on aarch64 FPCR. A coroutine that sets round toward zero or flush-to-zero and yields finds its mode again when it resumes, and changes no other coroutine's, nor that of the code that runs the scheduler, which has its own back when `lc_scheduler_run` returns.
+
+A new coroutine starts with the FP control state of the code that calls `lc_coroutine_create`, at that call, as a thread starts with its creator's. So a program that sets flush-to-zero once, before it creates its coroutines, has it in each of them, and a coroutine made by another starts in its maker's mode. A [lightio](async.html#lightio) handler starts with the state of the loop's thread when the loop accepts its connection, and keeps its own across the reads, writes and sleeps that suspend it.
+
+The exception flags are not part of the state: MXCSR's six status bits and the x87 status word on x86_64, FPSR on aarch64. A call does not preserve them either, so they are the thread's, and its coroutines share them: a coroutine that tests them after a yield may find flags another raised, so clear them and test them between two yields.
+
+`lc_coroutine_context`, whose layout is public, has no room for the state. The switch pushes it onto the stack it leaves, where the saved stack pointer then points, and pops it off the stack it enters. It reads MXCSR and the x87 control word, or FPCR, at every switch, and writes one only when the entered context's differs from the thread's: a write of FPCR can stall some cores, and coroutines that never change their mode never pay for one. On x86_64 the reads add about 2 ns to a switch (release, a laptop core of 2017).
 
 ### Stacks {#stacks}
 
@@ -77,7 +87,7 @@ Create a scheduler by value. `lc_scheduler_create` allows up to `LC_MAX_COROUTIN
 ```c
 lc_coroutine *lc_coroutine_create(lc_scheduler *sched, lc_coroutine_func func, void *arg);
 ```
-Add a coroutine to `sched`. Maps its stack and prepares its initial context; it does not run until `lc_scheduler_run`.
+Add a coroutine to `sched`. Maps its stack and prepares its initial context; it does not run until `lc_scheduler_run`. It starts with the FP control state its caller has at this call, and keeps its own from then on ([the FP control state](#fp)).
 
 | Parameter | |
 |---|---|

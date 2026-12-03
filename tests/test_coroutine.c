@@ -369,6 +369,138 @@ static void test_coroutine_scheduler_oom(void) {
     lc_scheduler_destroy(&sched);  /* safe on an empty scheduler */
 }
 
+/* ===== The FP control state of a coroutine =====
+ *
+ * Each context keeps its own FP control state across a switch: MXCSR's
+ * control bits and the x87 control word on x86_64, FPCR on aarch64
+ * (tests/regress/CORO-mxcsr checks that). A new coroutine starts with that
+ * of the code that created it, at lc_coroutine_create, as a thread starts
+ * with its creator's. The exception flags are not part of it: they stay
+ * the thread's, as a call does not preserve them either. */
+
+#if defined(__x86_64__)
+static uint32_t get_mxcsr(void) {
+    uint32_t word;
+    __asm__ volatile("stmxcsr %0" : "=m"(word));
+    return word;
+}
+static uint16_t get_x87_control(void) {
+    uint16_t word;
+    __asm__ volatile("fnstcw %0" : "=m"(word));
+    return word;
+}
+/* MXCSR without its flags in the low half, the x87 control word above */
+static uint64_t fp_mode(void) {
+    return (uint64_t)(get_mxcsr() & ~0x3fu) | (uint64_t)get_x87_control() << 32;
+}
+/* Sets the mode, and clears MXCSR's flags. */
+static void fp_set_mode(uint64_t word) {
+    uint32_t mxcsr = (uint32_t)word;
+    uint16_t x87 = (uint16_t)(word >> 32);
+    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+    __asm__ volatile("fldcw %0" : : "m"(x87));
+}
+/* Whether an inexact operation has raised its flag, PE */
+static bool fp_inexact_raised(void) {
+    return (get_mxcsr() & 0x20u) != 0;
+}
+#define FP_DEFAULT     0x0000037f00001f80ull  /* to nearest; x87 extended */
+#define FP_TOWARD_ZERO 0x00000f7f0000ff80ull  /* and flush-to-zero; x87 too */
+#define FP_UP          0x00000b7f00005f80ull  /* x87 too */
+#define FP_DOWN        0x0000077f00003f80ull  /* x87 too */
+#elif defined(__aarch64__)
+static uint64_t fp_mode(void) {
+    uint64_t word;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(word));
+    return word;
+}
+/* Sets the mode, and clears FPSR's flags. */
+static void fp_set_mode(uint64_t word) {
+    __asm__ volatile("msr fpcr, %0" : : "r"(word));
+    __asm__ volatile("msr fpsr, xzr");
+}
+/* Whether an inexact operation has raised its flag, FPSR's IXC */
+static bool fp_inexact_raised(void) {
+    uint64_t status;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(status));
+    return (status & 0x10u) != 0;
+}
+#define FP_DEFAULT     0x00000000ull          /* to nearest */
+#define FP_TOWARD_ZERO 0x01c00000ull          /* and flush-to-zero */
+#define FP_UP          0x00400000ull
+#define FP_DOWN        0x00800000ull
+#endif
+
+static uint64_t started_in[3];
+
+static void record_mode(void *arg) {
+    started_in[(intptr_t)arg] = fp_mode();
+}
+
+/* Records its mode, then sets another and makes and runs a scheduler of
+ * its own, whose coroutine must start in that one. */
+static void record_and_nest(void *arg) {
+    started_in[(intptr_t)arg] = fp_mode();
+    fp_set_mode(FP_DOWN);
+    lc_scheduler inner = lc_scheduler_create_with_capacity(1);
+    if (lc_coroutine_create(&inner, record_mode, (void *)(intptr_t)2) != NULL)
+        lc_scheduler_run(&inner);
+    lc_scheduler_destroy(&inner);
+}
+
+static void test_coroutine_starts_in_its_creators_fp_mode(void) {
+    for (int i = 0; i < 3; i++) started_in[i] = 0;
+
+    lc_scheduler sched = lc_scheduler_create_with_capacity(2);
+    fp_set_mode(FP_TOWARD_ZERO);
+    TEST_ASSERT_NOT_NULL(lc_coroutine_create(&sched, record_and_nest, (void *)(intptr_t)0));
+    fp_set_mode(FP_UP);
+    TEST_ASSERT_NOT_NULL(lc_coroutine_create(&sched, record_mode, (void *)(intptr_t)1));
+    fp_set_mode(FP_DEFAULT);
+    lc_scheduler_run(&sched);
+    uint64_t main_after = fp_mode();
+    lc_scheduler_destroy(&sched);
+
+    TEST_ASSERT_EQ(started_in[0], (uint64_t)FP_TOWARD_ZERO);  /* main's at the first create */
+    TEST_ASSERT_EQ(started_in[1], (uint64_t)FP_UP);           /* main's at the second */
+    TEST_ASSERT_EQ(started_in[2], (uint64_t)FP_DOWN);         /* its creator's, a coroutine */
+    TEST_ASSERT_EQ(main_after, (uint64_t)FP_DEFAULT);         /* main's own, after the run */
+}
+
+/* A raises the inexact flag and yields; B, which starts in another mode,
+ * must see the flag, and so must main after the run. */
+static volatile double fp_two_point_seven = 2.7;
+static bool b_saw_inexact;
+static uint64_t b_mode;
+
+static void raise_inexact(void *arg) {
+    (void)arg;
+    volatile int64_t truncated = (int64_t)fp_two_point_seven;   /* inexact */
+    (void)truncated;
+    lc_coroutine_yield();
+}
+
+static void see_flags(void *arg) {
+    (void)arg;
+    b_saw_inexact = fp_inexact_raised();
+    b_mode = fp_mode();
+}
+
+static void test_coroutine_fp_flags_stay_the_threads(void) {
+    lc_scheduler sched = lc_scheduler_create_with_capacity(2);
+    TEST_ASSERT_NOT_NULL(lc_coroutine_create(&sched, raise_inexact, NULL));
+    fp_set_mode(FP_UP);
+    TEST_ASSERT_NOT_NULL(lc_coroutine_create(&sched, see_flags, NULL));
+    fp_set_mode(FP_DEFAULT);      /* and no flag raised */
+    lc_scheduler_run(&sched);
+    lc_scheduler_destroy(&sched);
+
+    TEST_ASSERT(b_saw_inexact);
+    TEST_ASSERT_EQ(b_mode, (uint64_t)FP_UP);
+    TEST_ASSERT(fp_inexact_raised());                  /* main sees it too */
+    TEST_ASSERT_EQ(fp_mode(), (uint64_t)FP_DEFAULT);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -407,6 +539,10 @@ int main(int argc, char **argv, char **envp) {
 
     /* entry stack alignment (16-byte ABI) */
     TEST_RUN(test_coroutine_stack_alignment);
+
+    /* the FP control state: a new coroutine's, and the flags */
+    TEST_RUN(test_coroutine_starts_in_its_creators_fp_mode);
+    TEST_RUN(test_coroutine_fp_flags_stay_the_threads);
 
     return test_main();
 }

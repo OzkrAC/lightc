@@ -933,6 +933,145 @@ static void test_lightio_one_listener_a_loop(void) {
     expect_returns_in_child(lost_listeners_stay_the_programs);
 }
 
+/* ===== A handler's FP control state is its own =====
+ *
+ * Each handler runs in a coroutine, which starts with the FP control state
+ * the loop's thread has when it accepts the connection, and keeps its own
+ * across the switches that lio_read makes (MXCSR and the x87 control word
+ * on x86_64, FPCR on aarch64). The loop's thread sets round up and runs
+ * the loop. The first handler sets round toward zero and blocks in
+ * lio_read; the second, accepted while the first waits, must start in
+ * round up, the loop's, and sets round down and blocks too, as the loop
+ * runs on one thread. The client then wakes the first, which must find
+ * toward zero, then the second, which must find down, and the loop's
+ * thread must have round up after the run. */
+
+#if defined(__x86_64__)
+static uint64_t fp_mode(void) {
+    uint32_t mxcsr;
+    uint16_t x87;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(x87));
+    return (uint64_t)(mxcsr & ~0x3fu) | (uint64_t)x87 << 32;   /* not the flags */
+}
+static void fp_set_mode(uint64_t word) {
+    uint32_t mxcsr = (uint32_t)word;
+    uint16_t x87 = (uint16_t)(word >> 32);
+    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+    __asm__ volatile("fldcw %0" : : "m"(x87));
+}
+static int64_t fp_round(double x) {
+    int64_t r;
+    __asm__ volatile("cvtsd2si %1, %0" : "=r"(r) : "x"(x));
+    return r;
+}
+#define FP_UP          0x00000b7f00005f80ull   /* MXCSR and the x87 control word */
+#define FP_TOWARD_ZERO 0x00000f7f00007f80ull
+#define FP_DOWN        0x0000077f00003f80ull
+#elif defined(__aarch64__)
+static uint64_t fp_mode(void) {
+    uint64_t word;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(word));
+    return word;
+}
+static void fp_set_mode(uint64_t word) {
+    __asm__ volatile("msr fpcr, %0" : : "r"(word));
+}
+static int64_t fp_round(double x) {
+    double r;
+    __asm__ volatile("frinti %d0, %d1" : "=w"(r) : "w"(x));
+    return (int64_t)r;
+}
+#define FP_UP          0x00400000ull           /* FPCR's RMode */
+#define FP_TOWARD_ZERO 0x00c00000ull
+#define FP_DOWN        0x00800000ull
+#endif
+
+static lio_loop *fp_loop;
+static _Atomic(int32_t) fp_handlers;          /* handlers started */
+static _Atomic(int32_t) fp_blocked[2];        /* handler i set its mode, and reads */
+static _Atomic(int32_t) fp_done[2];           /* handler i resumed */
+static uint64_t fp_started[2], fp_resumed[2], fp_loop_after;
+static int64_t fp_rounded[2][2];              /* 2.7 and -2.7, rounded on resuming */
+static volatile double fp_two_point_seven = 2.7;
+
+static void fp_mode_handler(lio_stream *stream) {
+    int32_t i = atomic_fetch_add(&fp_handlers, 1);
+    if (i > 1) return;
+    fp_started[i] = fp_mode();
+    fp_set_mode(i == 0 ? FP_TOWARD_ZERO : FP_DOWN);
+    atomic_store(&fp_blocked[i], 1);
+    char byte;
+    (void)lio_read(stream, &byte, 1);         /* the loop and the other handler run */
+    fp_resumed[i] = fp_mode();
+    fp_rounded[i][0] = fp_round(fp_two_point_seven);
+    fp_rounded[i][1] = fp_round(-fp_two_point_seven);
+    atomic_store(&fp_done[i], 1);
+}
+
+static int32_t run_fp_loop(void *arg) {
+    (void)arg;
+    fp_set_mode(FP_UP);
+    lio_loop_run(fp_loop);
+    fp_loop_after = fp_mode();
+    return 0;
+}
+
+/* Waits up to 5 s for *flag; whether it was set. */
+static bool fp_wait(_Atomic(int32_t) *flag) {
+    for (int i = 0; i < 5000 && !atomic_load(flag); i++) lc_time_sleep_milliseconds(1);
+    return atomic_load(flag) != 0;
+}
+
+/* Connects to port and sends nothing yet; the fd, or -1. */
+static int32_t fp_connect(uint16_t port) {
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, port);
+    return lc_is_ok(c) ? (int32_t)c.value : -1;
+}
+
+static void test_lightio_handler_fp_mode_is_its_own(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+
+    fp_loop = lio_loop_create();
+    TEST_REQUIRE_NOT_NULL(fp_loop);
+    int32_t listener = next_fd();
+    TEST_REQUIRE(listener >= 0);
+    TEST_REQUIRE_OK(lio_tcp_serve(fp_loop, 0, fp_mode_handler));
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    TEST_REQUIRE(lc_kernel_getsockname(listener, &bound, &bound_length) == 0);
+    uint16_t port = lc_network_to_host_16(bound.port);
+    lc_thread server;
+    TEST_REQUIRE_OK(lc_thread_create(&server, run_fp_loop, NULL));
+
+    int32_t first = fp_connect(port);
+    bool first_blocked = first >= 0 && fp_wait(&fp_blocked[0]);
+    int32_t second = fp_connect(port);
+    bool second_blocked = second >= 0 && fp_wait(&fp_blocked[1]);
+    bool first_done = first_blocked && lc_is_ok(lc_socket_send(first, "1", 1)) &&
+                      fp_wait(&fp_done[0]);
+    bool second_done = second_blocked && lc_is_ok(lc_socket_send(second, "2", 1)) &&
+                       fp_wait(&fp_done[1]);
+    if (first >= 0) lc_socket_close(first);
+    if (second >= 0) lc_socket_close(second);
+    stop_and_join(fp_loop, &server);
+    lio_loop_destroy(fp_loop);
+
+    TEST_ASSERT(first_blocked);
+    TEST_ASSERT(second_blocked);
+    TEST_ASSERT(first_done);
+    TEST_ASSERT(second_done);
+    TEST_ASSERT_EQ(fp_started[0], (uint64_t)FP_UP);          /* the loop's */
+    TEST_ASSERT_EQ(fp_started[1], (uint64_t)FP_UP);          /* the loop's, not the first's */
+    TEST_ASSERT_EQ(fp_resumed[0], (uint64_t)FP_TOWARD_ZERO); /* its own, not the second's */
+    TEST_ASSERT_EQ(fp_rounded[0][0], 2);
+    TEST_ASSERT_EQ(fp_rounded[0][1], -2);
+    TEST_ASSERT_EQ(fp_resumed[1], (uint64_t)FP_DOWN);        /* its own */
+    TEST_ASSERT_EQ(fp_rounded[1][0], 2);
+    TEST_ASSERT_EQ(fp_rounded[1][1], -3);
+    TEST_ASSERT_EQ(fp_loop_after, (uint64_t)FP_UP);          /* the loop's thread's own */
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -956,6 +1095,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_accepts_again_after_a_stop);
     TEST_RUN(test_lightio_port_binds_again_after_the_loop);
     TEST_RUN(test_lightio_one_listener_a_loop);
+    TEST_RUN(test_lightio_handler_fp_mode_is_its_own);
 
     return test_main();
 }

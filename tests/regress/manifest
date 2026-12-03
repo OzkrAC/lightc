@@ -126,3 +126,6 @@ HEAP-large-bestfit      gating
 HEAP-large-retention    gating
 HEAP-large-shrink       gating
 HEAP-stats-peak         gating
+
+# N.18: each coroutine keeps its own FP control state across a switch
+CORO-mxcsr              gating

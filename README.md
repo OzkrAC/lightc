@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (1072 tests in 52 suites)
+ninja test           # build and run the test suites (1075 tests in 52 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork and spawn stress tests (tests/stress_fork.c, tests/stress_spawn.c)
@@ -112,7 +112,7 @@ The compilers' intrinsics headers work on lightc, `<immintrin.h>`, `<x86intrin.h
 | `print.h` | Direct-to-fd printing (char, string, integer, hex) |
 | `io.h` | Buffered reader/writer, file utilities, safe file writes (`lc_file_write_all_flags`: a mode of the caller's, no symlink followed, only a file that is there, or an atomic replace, fsynced with its directory; and `lc_file_sync_parent`), file status from statx (`lc_file_stat` and its kin), directory listing, and file helpers: `lc_file_exists`, `lc_file_is_directory` and `lc_directory_is_empty`, which tell "no" from "could not tell", `lc_directory_create_all` (mkdir -p) and `lc_file_remove_durable` (unlink, then fsync the directory); opening in a root with openat2 (`lc_openat_in`, where neither `..` nor a symlink leads out, and which fails closed without openat2) and writes in one (`lc_file_write_all_at`); `lc_directory_walk`, a tree walk by fds that never follows a symlink; and `lc_file_map`, which maps a whole file into memory, read-only, sized by `statx` of the fd it opened, a zero-length file as an empty map |
 | `thread.h` | Threads via `clone` syscall; a spinlock that spins a few microseconds, then sleeps on a futex; a mutex, condition variable, read-write lock, barrier and once on futexes; all six private to one process |
-| `coroutine.h` | Stackful coroutines with cooperative scheduling (~5ns context switch) |
+| `coroutine.h` | Stackful coroutines with cooperative scheduling (a context switch of about 12 ns) |
 | `async.h` | Async I/O via `io_uring` |
 | `socket.h` | TCP/UDP sockets, IPv4 and IPv6, and sockets of any family through `lc_socket_open`; all close-on-exec, and sends never raise SIGPIPE |
 | `netlink.h` | Route netlink, which `ip` speaks: the kernel's structures and constants for interfaces, addresses and routes, a builder of messages over the caller's buffer that never writes past it, a reader that checks every length it reads, `lc_netlink_request`, which sends a request and reads its whole reply, matched to it by sequence number and port id, and `lc_ifreq` for an interface's flags |
@@ -157,7 +157,9 @@ The heap uses a segment/page architecture with thread-local ownership:
 
 ### Coroutines
 
-Stackful coroutines with per-coroutine `mmap`'d stacks and a guard page at the bottom. Context switching saves/restores only callee-saved registers via hand-written assembly: 7 on x86_64 (rbx, rbp, r12-r15, rsp) and 21 on aarch64 (x19-x28, x29, x30, sp, d8-d15). A yield between two coroutines takes ~5ns.
+Stackful coroutines with per-coroutine `mmap`'d stacks and a guard page at the bottom. Context switching saves/restores only callee-saved registers via hand-written assembly: 7 on x86_64 (rbx, rbp, r12-r15, rsp) and 21 on aarch64 (x19-x28, x29, x30, sp, d8-d15). A switch takes about 12 ns, measured in a release build on an x86_64 laptop core of 2017.
+
+A switch also keeps each coroutine's FP control state, which a call preserves too: MXCSR's control bits and the x87 control word on x86_64, FPCR on aarch64, kept on the coroutine's own stack. A new coroutine starts with its creator's, and the exception flags stay the thread's.
 
 ## Build modes and compile-time flags
 

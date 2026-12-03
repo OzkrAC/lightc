@@ -7,7 +7,7 @@
  * Coroutines — cooperative multitasking in userspace.
  *
  * Each coroutine has its own stack (mmap'd) and saved registers.
- * Context switches are ~15 instructions, pure userspace, no syscalls.
+ * Context switches are ~30 instructions, pure userspace, no syscalls.
  *
  * Usage:
  *   lc_scheduler sched = lc_scheduler_create();
@@ -27,7 +27,10 @@ typedef enum {
     LC_COROUTINE_FINISHED
 } lc_coroutine_state;
 
-/* Saved CPU context — callee-saved registers only */
+/* Saved CPU context — callee-saved registers only. The FP control state,
+ * which a call preserves too (MXCSR's control bits and the x87 control
+ * word on x86_64, FPCR on aarch64), is not here: the switch keeps it on
+ * the context's own stack, at the saved stack pointer. */
 typedef struct {
 #if defined(__x86_64__)
     uint64_t rbx, rbp, r12, r13, r14, r15, rsp;
@@ -82,7 +85,15 @@ lc_scheduler lc_scheduler_create_with_capacity(uint32_t max_coroutines);
 /* Destroy a scheduler and free all coroutine stacks. */
 void lc_scheduler_destroy(lc_scheduler *sched);
 
-/* Create a new coroutine in the scheduler. Returns pointer to it, or NULL if full. */
+/* Create a new coroutine in the scheduler. Returns pointer to it, or NULL if full.
+ * The coroutine starts with the FP control state its caller has at this
+ * call, as a thread starts with its creator's: the rounding mode,
+ * flush-to-zero and the exception masks, which are MXCSR's control bits
+ * and the x87 control word on x86_64 and FPCR on aarch64. From then on it
+ * keeps its own across every switch, so a mode it sets changes no other
+ * coroutine's, nor that of the code that runs the scheduler. The exception
+ * flags are not part of it: as across a call, they are the thread's, and
+ * its coroutines share them. */
 lc_coroutine *lc_coroutine_create(lc_scheduler *sched, lc_coroutine_func func, void *arg);
 
 /* Run all coroutines until they all finish. A coroutine may run a scheduler

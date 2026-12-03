@@ -11,6 +11,21 @@
  *   AAPCS64 requires d8-d15 to be preserved across calls, so a double held
  *   across a context switch must be saved/restored like the GP registers.
  *
+ * AAPCS64 makes FPCR, the FP modes (rounding, flush-to-zero, the trap
+ * enables), state that only the functions meant to change it change, as
+ * fesetround, so any other call leaves it as it was. So each context keeps
+ * its own FPCR: a coroutine that changes its rounding mode changes no
+ * other's. It is not in the context, whose
+ * layout is public. The switch pushes it onto the stack it leaves, so that
+ * the saved sp points at it, and pops it off the stack it enters;
+ * coroutine_context_init (src/internal.h) puts a new context's there, its
+ * creator's. A 16-byte slot keeps sp aligned. It is pushed, not stored
+ * below sp, as a signal frame starts right below sp here, with no red zone.
+ * The exception flags are in FPSR, which a call does not preserve, so they
+ * stay the thread's. FPCR is written only when it differs, as Linux's
+ * fpsimd_restore_fpcr does: a write of FPCR may be self-synchronising, and
+ * stall the pipeline, where a read and a compare are cheap.
+ *
  * Arguments:
  *   x0 = pointer to save context
  *   x1 = pointer to restore context
@@ -34,6 +49,10 @@
 .type lc_coroutine_switch, %function
 
 lc_coroutine_switch:
+    /* Push FPCR, the thread's now, which x2 keeps */
+    mrs     x2, fpcr
+    str     x2, [sp, #-16]!
+
     /* Save callee-saved registers into save context */
     stp     x19, x20, [x0, #0]
     stp     x21, x22, [x0, #16]
@@ -41,8 +60,8 @@ lc_coroutine_switch:
     stp     x25, x26, [x0, #48]
     stp     x27, x28, [x0, #64]
     stp     x29, x30, [x0, #80]
-    mov     x2, sp
-    str     x2, [x0, #96]
+    mov     x3, sp
+    str     x3, [x0, #96]
     /* Save callee-saved FP/SIMD registers (low 64 bits of v8-v15) */
     stp     d8,  d9,  [x0, #104]
     stp     d10, d11, [x0, #120]
@@ -56,14 +75,21 @@ lc_coroutine_switch:
     ldp     x25, x26, [x1, #48]
     ldp     x27, x28, [x1, #64]
     ldp     x29, x30, [x1, #80]
-    ldr     x2, [x1, #96]
-    mov     sp, x2
+    /* Pop the entered context's FPCR into x4, read before sp moves above it */
+    ldr     x3, [x1, #96]
+    ldr     x4, [x3], #16
+    mov     sp, x3
     /* Restore callee-saved FP/SIMD registers (low 64 bits of v8-v15) */
     ldp     d8,  d9,  [x1, #104]
     ldp     d10, d11, [x1, #120]
     ldp     d12, d13, [x1, #136]
     ldp     d14, d15, [x1, #152]
 
+    /* Write FPCR only when it differs */
+    cmp     x4, x2
+    b.eq    1f
+    msr     fpcr, x4
+1:
     /* Return to lr (x30) of the restored context */
     ret
 

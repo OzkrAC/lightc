@@ -9,6 +9,24 @@
  * Callee-saved registers:
  *   rbx, rbp, r12, r13, r14, r15, rsp
  *
+ * The ABI also makes the FP control state callee-saved: MXCSR's control
+ * bits (rounding, flush-to-zero, denormals-are-zero, the exception masks)
+ * and the x87 control word. So each context keeps its own: a coroutine
+ * that changes its rounding mode changes no other's. They are not in the
+ * context, whose layout is public. The switch pushes them onto the stack
+ * it leaves, so that the saved rsp points at them, and pops them off the
+ * stack it enters; coroutine_context_init (src/internal.h) puts a new
+ * context's there, its creator's. The 8 bytes at a saved rsp:
+ *   offset  0: MXCSR
+ *   offset  4: x87 control word
+ *   offset  6: unused
+ * The exception flags, MXCSR's bits 0-5 and the x87 status word, are not
+ * preserved across a call, so they stay the thread's: the switch loads the
+ * control bits of the context it enters beside the flags MXCSR has when it
+ * is called. It writes each register only when its control bits differ,
+ * so a switch between contexts in the same mode loads neither. No SSE
+ * register is saved, as the ABI makes none callee-saved.
+ *
  * Arguments (C calling convention):
  *   rdi = pointer to save context
  *   rsi = pointer to restore context
@@ -28,6 +46,14 @@
 .type lc_coroutine_switch, @function
 
 lc_coroutine_switch:
+    /* Push the FP control state of the context we leave, which is the
+     * thread's now: keep MXCSR in eax and the x87 control word in ecx */
+    subq    $8, %rsp
+    stmxcsr (%rsp)
+    fnstcw  4(%rsp)
+    movl    (%rsp), %eax
+    movzwl  4(%rsp), %ecx
+
     /* Save callee-saved registers into save context */
     movq    %rbx,  0(%rdi)
     movq    %rbp,  8(%rdi)
@@ -45,6 +71,21 @@ lc_coroutine_switch:
     movq    32(%rsi), %r14
     movq    40(%rsi), %r15
     movq    48(%rsi), %rsp
+
+    /* Pop the FP control state of the context we enter. edx gets the
+     * control bits of MXCSR that differ from the thread's, and then, when
+     * some do, the entered context's control bits with the thread's flags. */
+    movl    (%rsp), %edx
+    xorl    %eax, %edx
+    andl    $-64, %edx
+    jz      1f
+    xorl    %eax, %edx
+    movl    %edx, (%rsp)
+    ldmxcsr (%rsp)
+1:  cmpw    4(%rsp), %cx
+    je      2f
+    fldcw   4(%rsp)
+2:  addq    $8, %rsp
 
     /* Return to wherever the restored rsp's return address points */
     ret
