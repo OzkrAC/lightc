@@ -1,0 +1,663 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Migrating to 0.2.0-rc3 · lightc</title><script src="https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/tern.js"></script>
+
+:::meta
+description: Moving a program from lightc 0.2.0-rc2 to 0.2.0-rc3 — the names that may clash, the futex that the heap's locks and lc_spinlock can now make, the behaviour changes of the heap, the spinlock and the log, the LC_HAS_ feature macros for building against both release candidates, and what was added. Every line that changed in api/ between the two release candidates has an entry.
+:::
+
+:::use
+https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/themes/github.css
+https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/addons/code.js
+lightc-docs.js
+docs.css
+:::
+
+::site-nav
+
+# Migrating to 0.2.0-rc3 {#top}
+
+{.brief}
+From lightc 0.2.0-rc2 to 0.2.0-rc3, the third release candidate of 0.2.0. It brings a heap that keeps its emptied pages for reuse, no longer walks past full pages, makes no system call under its locks, bounds its cache of large mappings, and gives back the tail of a shrunk block and, on demand, the memory it keeps; a spinlock that sleeps; log messages that stay on one line, and log rotation; a feature macro for each function added since 0.1.1; and the rest of the system layer a container runtime needs, capabilities, extended attributes, terminals, cgroup device programs, CPU affinity and both arches' syscall numbers for seccomp filters, with `lc_sort`, the compiler's helpers for 16-bit floats and popcount, and the intrinsics headers. No declaration of rc2 changed. The API sections cover every line that differs between the snapshots `api/v0.2.0-rc2/` and `api/v0.2.0-rc3/`, and the macros, which the snapshots leave out. The sections after them give what changed with no change to the API. `CHANGELOG.md` gives every fix.
+
+::toc
+
+## In short {#short}
+
+1. **Run `./configure` again, then build and install lightc again.** A `build.ninja` written by rc2 makes a `liblightc.a` without the objects of `lc_sort` and of the compiler's helpers, and `ninja install` now puts the new headers in place, with `include/lightc/compat/`, which `lightc.pc`'s Cflags now name first. See [Building and testing](#build).
+2. **Rebuild with rc3's headers; an object built with rc2's still works.** No declaration, struct layout or inline function of rc2 changed and the ABI tag is the same, so an object compiled against rc2's headers links with rc3's `liblightc.a` and runs as rc3 does, and no result of rc2's needs a new check. See [The ABI tag](#abi-tag).
+3. **Include `<stddef.h>` yourself in a file that includes the intrinsics headers** and took `size_t` or `NULL` from the C library's `<stdlib.h>` through them, and take aligned memory from `lc_arena_allocate_aligned`, not `_mm_malloc`. See [below](#compat).
+4. **Remove your own copies of what lightc now defines**: the capabilities, prctl's options and seccomp's modes, the terminal requests and bits, bpf's names, the extended attributes' flags and limits, 17 signal names, 13 `SYS_*` numbers, the `LC_HAS_` macros and the names of libgcc's helpers. Include `<linux/bpf.h>` before `<lightc/syscall.h>`, and `<linux/capability.h>` and the kernel's terminal headers after it. See [Names that may clash](#clashes).
+5. **Allow `futex` in a seccomp filter** for `lc_spinlock_acquire`, `lc_spinlock_release` and the 41 functions that take one of the heap's locks, `lc_heap_allocate`, `lc_heap_free`, `lc_thread_create`, `lc_kernel_fork` and `lio_loop_run` among them, and, in a debug build, `write` and `exit_group` for seven more. See [System calls](#syscalls).
+6. **Keep each `lc_spinlock` to the threads of one process**, and take a `state` of 2 for held, if you read it. See [below](#spinlock-shared).
+7. **Read the text log's escapes back, and rotate the log with `lc_log_reopen`.** See [Logging](#b-log).
+8. **Expect the heap to keep and give back memory on other terms**: up to two empty pages per size class kept for reuse, a bounded cache of large mappings, the tail of a shrunk large block given back, and `lc_heap_collect` and `lc_heap_trim` for a program going idle. See [The heap](#b-heap).
+9. **Test for an addition with its `LC_HAS_` macro** where a program must build against rc2 and rc3 both. See [The LC_HAS_ macros](#feature-macros).
+10. **Move your own helpers to lightc's.** See [For programs with helpers of their own](#own-helpers).
+
+## Changes that may need a code change {#breaking}
+
+### No declaration of rc2 changed {#unchanged}
+
+The diff of the snapshots removes no line of `decls.txt`, `symbols.txt`, the layout files or `syscalls.tsv`: every function, type and struct of rc2 is declared and laid out as it was, and every symbol is still defined. The 45 rows of `api/index.md` that changed did so in their system calls, their purpose or the reason a function is not clone-safe, never in their signature, error convention or layer, and no function became clone-safe or stopped being so. [System calls](#syscalls) gives what changed, and [the rows that changed](#index-rows) the rows of rc2. What follows are the places where rc3 can still ask for a change: a file that includes the compiler's intrinsics headers, a spinlock shared between processes, a tool that reads the text log, a kernel header beside lightc's, and names that a program defined itself.
+
+### The intrinsics headers and lightc.pc's Cflags {#compat}
+
+`lightc.pc`'s Cflags now begin with `-I${includedir}/lightc/compat`, where `ninja install` puts a `mm_malloc.h` of lightc's in place of the compiler's. GCC's `<immintrin.h>`, `<x86intrin.h>` and `<xmmintrin.h>` include `<mm_malloc.h>`, and GCC's own includes the C library's `<stdlib.h>`; lightc's includes nothing. So, with the Cflags:
+
+- **A file that took `size_t` or `NULL` from `<stdlib.h>` through those headers must include `<stddef.h>` itself**, or `<lightc/types.h>`.
+- **`_mm_malloc` and `_mm_free` fail to compile**, where they failed to link, with a message that points to `lc_arena_allocate_aligned` of `<lightc/memory.h>`, which gives memory at any power-of-two alignment: lightc's heap has no aligned allocation yet.
+- **The intrinsics headers build under `-nostdinc`**, with `-isystem $(cc -print-file-name=include)` and the Cflags in either order, as compilers search every `-I` directory before any `-isystem` one: `<immintrin.h>`, `<x86intrin.h>` and `<cpuid.h>` on x86_64, and `<arm_neon.h>` on aarch64. A stand-in of the program's own for `<mm_malloc.h>` can go. `pkg-config --variable=compatdir lightc` prints the directory, and [Intrinsics headers](guide.html#intrinsics) in the guide shows the build.
+
+### lc_spinlock is for the threads of one process {#spinlock-shared}
+
+`lc_spinlock` now sleeps on a private futex once it has spun a few microseconds, as `lc_mutex` does ([Locks](#b-locks)). A private futex is woken only by a thread of its own process, so a spinlock in `MAP_SHARED` memory that two processes take can leave a waiter in one asleep for ever, as the other's release never wakes it; in rc2 it spun until the lock was free. Between processes, use a futex of your own with `lc_kernel_futex_wait` and `lc_kernel_futex_wake`, which make shared futexes. `<lightc/thread.h>` now says that each of its sync objects, `lc_spinlock`, `lc_mutex`, `lc_condvar`, `lc_rwlock`, `lc_barrier` and `lc_once`, is private to its process. Code that reads a spinlock's word itself must take a `state` of 2 for held too ([Struct layouts](#layouts)).
+
+### Tools that read the text log {#log-text}
+
+In text mode the log now writes each control byte of a message, below 0x20 or 0x7f, as `\xNN`, with lowercase hex, and a backslash as `\\`. A message with a newline, a tab, an ANSI colour or a Windows path comes out escaped, so a tool that parses the text log must read `\\` and `\xNN` back, and a test that compares a log line holding such a message must expect the escapes. JSON output is unchanged. [Logging](#b-log) gives the rest.
+
+### Kernel headers beside lightc's {#kernel-headers}
+
+lightc's headers define the kernel's names themselves, to take the place of the UAPI headers rather than to sit beside them. That was so before rc3, for `O_RDONLY`, `AT_FDCWD`, `SIG_DFL`, `MS_PRIVATE` and many more, and rc3's additions are more of the same. A UAPI header included before a lightc header that defines the same macros makes lightc's definitions redefinitions, which the compiler warns of and `-Werror` refuses, wherever lightc spells one otherwise; one included after can fail to compile, where it declares as enumerators names that lightc defines as macros. So keep a file that needs a UAPI header apart from lightc's headers where you can. Where a file needs both, of rc3's additions:
+
+- **`<linux/bpf.h>` goes before `<lightc/syscall.h>`.** It declares `BPF_PROG_LOAD`, `BPF_PROG_ATTACH`, `BPF_PROG_TYPE_CGROUP_DEVICE`, `BPF_CGROUP_DEVICE` and the `BPF_DEVCG_*` kinds as enumerators, which lightc's macros of those names turn into numbers when lightc's header comes first, and the file then does not compile, as `<linux/rtnetlink.h>` must come before `<lightc/netlink.h>`. `<linux/filter.h>` and `<linux/bpf_common.h>` may come in either order.
+- **`<linux/capability.h>`, `<asm/termbits.h>`, `<asm/ioctls.h>` and `<linux/termios.h>` compile after lightc's headers, not before.** lightc spells five of their macros otherwise, with the same values: `CAP_TO_INDEX` and `CAP_TO_MASK` name their parameter `cap` where the kernel's name it `x`, `IXON` is `0x400` where the kernel's is `0x0400`, and `TIOCSPTLCK` and `TIOCGPTPEER` are numbers where the kernel's are made with `_IOW` and `_IO`. A kernel header that comes after redefines them in a system header, which draws no warning. GCC with the UAPI headers of Linux 6.14 does so on both arches.
+- `<linux/audit.h>` and `<linux/elf-em.h>` may come before or after `<lightc/syscall_table.h>`, which spells `AUDIT_ARCH_X86_64`, `AUDIT_ARCH_AARCH64`, `EM_X86_64`, `EM_AARCH64`, `__AUDIT_ARCH_64BIT` and `__AUDIT_ARCH_LE` as they do; so may `<linux/prctl.h>`, `<linux/seccomp.h>`, `<linux/xattr.h>` and `<linux/limits.h>` beside `<lightc/syscall.h>`.
+
+### Names that may clash {#clashes}
+
+rc3 adds names that a program built on rc2 may have defined itself, to fill what lightc lacked. Remove your own:
+
+- **Macros.** [Macros](#macros) lists the 1011 new ones, the same names on both arches: kernel constants under the kernel's names (`CAP_SYS_ADMIN`, `PR_SET_NO_NEW_PRIVS`, `SECCOMP_MODE_FILTER`, `XATTR_CREATE`, `TCGETS`, `ECHO`, `BPF_PROG_LOAD`, ...), 13 `SYS_*` numbers, 17 `LC_SIG*` names, the 97 `LC_HAS_` macros, and the 712 `LC_SYS_*` numbers and the `AUDIT_ARCH_*` and `EM_*` names of `<lightc/syscall_table.h>`. A copy spelled as lightc spells it is a harmless redefinition; one spelled otherwise, such as `ECHO` as `0000010`, is a redefinition the compiler warns of. Rename anything of your own by one of these names that is not a macro, such as an enumerator `ECHO` or a function `BPF_CLASS`. Copies under names of your own do not clash.
+- **The `LC_HAS_` macros.** `<lightc/version.h>`, and every lightc header that includes it, now defines 97 of them, from `LC_HAS_ASYNC_FLUSH_EX` to `LC_HAS_HEAP_TRIM`: a program that defined a macro of one of those names itself, as to say what its own build has, gets a redefinition warning. [The LC_HAS_ macros](#feature-macros) lists them.
+- **Types.** `lc_cap_header`, `lc_cap_data`, `lc_termios`, `lc_winsize`, `lc_bpf_prog_load`, `lc_bpf_prog_attach`, `lc_bpf_insn`, `lc_bpf_cgroup_dev_ctx` and `lc_sort_compare` ([Types](#types)): a type declared twice does not compile.
+- **The helpers of libgcc.** `liblightc.a` now defines `__extendhfsf2`, `__truncsfhf2`, `__extendhfdf2`, `__truncdfhf2`, `__extendbfsf2`, `__truncsfbf2`, `__truncdfbf2`, `__trunchfbf2`, `__popcountsi2` and `__popcountdi2`, which GCC and clang call for a conversion of `_Float16` or `__bf16` and for `__builtin_popcount`, `popcountl` and `popcountll` on a baseline ISA; no lightc header declares them. A program that defined one of them itself, to link such a conversion or popcount, can now fail with a multiple definition once it also uses another from the library: remove its own.
+- **Symbols that no header declares.** `liblightc.a` now defines `lc_spinlock_release_quiet` and `lc_spinlock_wake`, the two halves of a release that the heap's fork hooks use, and a library built without `NDEBUG` (debug, ubsan, faultinject) `lc_heap_debug_pages_in_use`, the number of slab pages that size classes hold, beside `lc_heap_debug_pages_visited`. A program must not define a symbol of any of those names.
+
+## Struct layouts {#layouts}
+
+No struct of rc2 changed: the layout files lose no line, and gain lines only for the eight new structs, the same on both arches, which [Types](#types) gives with each field. What one field holds did change:
+
+| Field | 0.2.0-rc2 | 0.2.0-rc3 | What to do |
+|---|---|---|---|
+| `lc_spinlock.state` | 0, unlocked; 1, locked | 0, unlocked; 1, locked; 2, locked, with a waiter that may be asleep on it | Nothing, unless code reads the word itself: take any value but 0 for held. `LC_SPINLOCK_INIT` and the struct's 4 bytes are as they were. Take and release it only with the functions, as only a release of theirs wakes a sleeper. |
+
+## The ABI tag {#abi-tag}
+
+The version is still 0.2.0 and the ABI tag still `lc_abi_0_2`: the `LC_VERSION_*` of `<lightc/version.h>` and `lightc.pc`'s Version are unchanged, as the release candidates of 0.2.0 share the tag with 0.2.0. So an object compiled against rc2's headers links with rc3's `liblightc.a`. This time nothing in it is stale: no inline function of rc2's headers changed, no struct of rc2 moved, and `lc_spinlock_acquire` and `lc_spinlock_release`, which did change, are functions of the library, so such an object takes the new spinlock and the new heap with the rest of rc3. What it lacks is what rc3's headers add, such as the `LC_HAS_` macros. Build everything with each release candidate all the same.
+
+## Behaviour changes {#behaviour}
+
+What a program can see change with no change to the API, or beyond the changed lines above. `CHANGELOG.md` gives the details and the defects behind each.
+
+### The heap {#b-heap}
+
+- **The head page of each size class stays, even when empty.** The next allocation of a class looks at its head page first, and the heap now keeps that page when it empties beside full pages of its class, where it kept only a class's sole page. A loop that allocates and frees beside full pages no longer faults a page in at every pair: 200,000 pairs of 48 bytes took 200,000 minor faults, each with a madvise under the heap's global lock, and now take 1, 16 ns a pair where it was 2.7 µs (release, x86_64). The page stays with its thread until the thread exits or calls `lc_heap_collect`.
+- **A page that empties beside others waits in its class's reserve.** A thread keeps up to two empty pages per size class, besides the head, resident and on no list, and the next allocation of the class that finds every page of its list full takes the newest back, with no lock and no page fault. A reserve page goes back to its segment once 4096 allocations and frees of its thread have passed without reusing it, at once when it empties while the reserve holds two, at the thread's exit, or at `lc_heap_trim`. That keeps up to 128 KiB per size class, at most 3.4 MiB per thread, for as long as a thread that stops calling the heap lives: freeing 200,000 blocks of 48 bytes leaves VmRSS at 1852 kB where it was 1724 kB. A program that watches its VmRSS fall as it frees, or whose threads allocate a burst and then idle, calls `lc_heap_trim` on each such thread.
+- **`heap_pages_reclaimed` counts a page when it goes back to its segment**, which is now later: when the purge delay passes, when it empties with the reserve full, or at the thread's exit. A program that expected the count to rise, or VmRSS to drop, at the free that emptied a page sees up to two pages per size class come back later. Only a build with `LC_STATS` keeps statistics.
+- **An allocation no longer walks past full pages.** A page that an allocation finds full leaves its class's list for a list of full pages, and comes back to the head when a free makes room in it: at once for its owner's free, and through the owner's list of pages to collect for another thread's. So an allocation looks at one page or two however the blocks were freed. With 1M blocks of 48 bytes live, a free of the oldest block and an allocation take about 25 ns, where they took 6.5 µs, and a random free and an allocation about 0.19 µs, where they took 2.1 µs (release, x86_64): a queue that frees its oldest blocks first gains the most.
+- **Frees into the pages of an exited thread no longer take turns on the heap's lock.** Each pushes onto a list of its own page with a compare-and-swap, and the holder of the lock applies a page's whole list at once: four threads freeing 1M blocks of 48 bytes of an exited thread take 43 ms, where they took 99 ms.
+- **Small frees are faster, and large blocks a little slower.** A small block's free finds its bit with a multiply, not a division, and an allocation skips the atomic exchange of an empty list of other threads' frees: an alloc/free pair of `bench_heap` takes 16 ns where it took 23 ns (release, x86_64). The large-block path is a function of its own now, and a large alloc/free pair takes about 2 ns more.
+- **The heap makes no system call while it holds one of its locks.** It madvises a page while the page is still its owner's, or once the global lock is released; it maps a segment before it takes the lock to link it, and unmaps one after the lock is released. So a thread that waits on a heap lock waits for loads and stores, not for the kernel, and the fork hooks also wait for a segment that another thread is mapping or unmapping. A build without `NDEBUG` stops the process, with `lightc: heap mmap, munmap or madvise with a heap lock held` and status 134, if the heap ever does: that message is a defect of lightc's, to report.
+- **The cache of freed large mappings is bounded.** A request takes a cached mapping only when it has at most twice the pages the request needs, the fewest such; the free of a mapping over 32 MiB unmaps it at once; and the cache keeps at most 16 mappings and 64 MiB, evicting its oldest entries rather than its smallest, and unmaps them once its lock is released. A 5000-byte request no longer takes a freed 256 MiB mapping, and a buffer grown by doubling to 512 MiB leaves 32 MiB cached after its free, not 1 GiB. A program that frees a block over 32 MiB and allocates it again, round after round, now maps it and faults its pages in each time: keep it, or reallocate it, instead. A cache hit costs about 24 ns where it cost 21.5 (release, x86_64, one entry).
+- **A large block shrunk in place gives back the tail of its mapping.** `lc_heap_reallocate` of a block of over 4080 bytes to a size still over 4080 unmaps the pages the block no longer needs, in whole pages of the kernel's, when they are at least 64 KiB or a quarter of the mapping, and the block keeps the rest: a 512 MiB buffer shrunk to 8 KiB keeps 12 KiB mapped, where it kept all 512 MiB resident. A smaller shrink keeps the mapping, as does one whose `munmap` fails, and the `munmap` takes none of the heap's locks. The shrunk block grows in place again only within the pages it kept, and moves past them, so a buffer that a program shrinks and grows back round after round is now copied at each growth: keep it at its larger size if it is to grow again. Its free puts only what is left in the large-block cache, and `lc_heap_trim` counts it so. A shrink to 4080 bytes or less moves the block to the small allocator, as before.
+- **`peak_active_bytes` rises with a block grown in place.** A growth in place by `lc_heap_reallocate`, of a small block or a large one, raises the peak as an allocation does, so `lc_heap_get_stats` no longer gives a peak below `active_bytes`. Only a build with `LC_STATS` keeps statistics.
+- **`lc_heap_collect` and `lc_heap_trim` give back what the heap keeps.** A program about to go idle, as a daemon after a burst or once its workers have exited, calls `lc_heap_collect()`, then `lc_heap_trim(0)`, on each thread that allocated. After 100 threads each allocated 1 MiB in 64-byte blocks and exited, and main freed every block, the two calls took VmRSS from 6140 kB above its start to 4 kB above it.
+
+[Reclamation](heap.html#reclaim), [Large blocks](heap.html#large) and [Giving memory back on demand](heap.html#give-back) document the reserve, the cache and the two calls, and [Locks](#b-locks) what a wait on a heap lock now does. These defects of the November 2026 review's ledger are fixed, all of them in the heap:
+
+| Id | Severity | What a program sees now |
+|---|---|---|
+| HEAP-reclaim-thrash | medium | A loop beside a full page, or a batch that spilled onto a second page, faulted a page in at every pair or every batch, with a madvise under the heap's global lock that other threads waited on. Each now takes under 0.01 faults a pair, the batch none, and a pair of four threads takes 1.1 to 1.4 times as long as one thread's (release, x86_64). |
+| HEAP-fifo-walk | medium | An allocation walked every full page of its size class, from the head of its list: with 1M blocks of 48 bytes live, 901.69 pages an allocation when blocks were freed oldest first, and 418.23 in random order. It now visits 1.00 and 1.16, and an oldest-first pair takes 1.0 to 1.3 times as long at 100k and 1M live as at 1k. |
+| HEAP-large-bestfit | medium | A 5000-byte request took the 256 MiB mapping that a freed block left in the cache, and the next 256 MiB request mapped a second one: 512 MiB resident for 256 MiB live. A request now takes only a mapping of at most twice the pages it needs. |
+| HEAP-large-retention | medium | The cache kept up to 16 freed large mappings of any size, resident: a buffer grown by doubling to 512 MiB kept 1 GiB after its free, and a freed 256 MiB spike kept 256 MiB. The doubling now leaves 32 MiB, and the spike none. |
+| HEAP-large-shrink | low | A large block shrunk in place to a size still large kept its whole mapping: a 512 MiB buffer shrunk to 8 KiB kept 524,292 kB mapped and resident. It now keeps 12 kB. |
+| HEAP-stats-peak | low | A block grown in place added to `active_bytes` without raising `peak_active_bytes`, so the peak read below what was active. Both kinds of growth now raise it, and it is never below `active_bytes` while no other thread is in a heap call. |
+
+### Locks {#b-locks}
+
+- **`lc_spinlock` sleeps after a short spin.** A waiter reads the word with `PAUSE` on x86_64 or `YIELD` on aarch64 between reads, 100 times on x86_64, about 5 µs on a laptop core of 2017, and 1000 times on aarch64; takes the lock with a compare-and-swap as soon as it reads it free; and after its spin marks the word as held with waiters and sleeps on it as a private futex, until the release that finds the mark wakes one sleeper. In rc2 a waiter spun on an atomic exchange until the lock was free. 8 threads behind a holder that sleeps 50 ms used 0.1 to 0.3 ms of CPU in all, where they used 100 to 230 ms, as many CPUs as they had (release, x86_64, 4 and 2 CPUs).
+- **An uncontended acquire and release takes about 14 ns, where it took 8.7 ns** (release, x86_64), what an uncontended `lc_mutex` lock and unlock already took: the release is now an atomic exchange, not a store, so that it cannot miss a waiter that marks the word as it releases it. A spinlock taken on a hot path with no contention costs that much more.
+- **`lc_spinlock_try_acquire` is one compare-and-swap of 0 to 1**, and a failed one writes nothing.
+- **The heap's three locks are spinlocks**, so a thread that waits on one sleeps too, and a call that takes one can make `futex` ([System calls](#syscalls)). The heap's fork hooks wake a thread that slept on one of their locks only once they hold none.
+- **Each spinlock is private to its process** ([above](#spinlock-shared)), as `lc_mutex`, `lc_condvar`, `lc_rwlock`, `lc_barrier` and `lc_once` already were.
+
+[Spinlock](threads.html#spinlock) documents the lock.
+
+### Logging {#b-log}
+
+- **A message is always one line.** In text mode, `lc_log`, `lc_log_string` and `lc_log_commit` write each control byte of a message, below 0x20 or 0x7f, as `\xNN`, and a backslash as `\\`, so a newline in a message no longer starts a line that can pass for another entry, and an ESC no longer reaches a terminal. Bytes from 0x80 up go out as they are, so UTF-8 text is untouched. JSON output is unchanged. `lc_log_commit`'s row of `api/index.md` says so.
+- **A message with a byte to escape is cut at 1024 bytes.** Its line is built in 1024 bytes on the stack, as a JSON line is, and one that does not fit is cut after a whole escape and a whole UTF-8 sequence, and ends in `...` before its newline. A message with nothing to escape is still written from where it is, whatever its length. Log a long text of many lines a line at a time: each line is then a message of its own, with nothing to escape.
+- **`lc_log_reopen(path)` rotates the log.** It opens `path` with `O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY`, mode 0600, puts it in place of the log fd with `dup3`, which keeps the fd's number and close-on-exec flag, and closes the new fd: threads that log meanwhile never write to a closed fd, and each line goes whole to one file. A SIGHUP handler, as logrotate's `postrotate` asks for, or the child of a raw clone may call it, and on failure the log goes on in its old file. A rotation of the program's own, which opened the new file, called `lc_log_set_output` and closed the old one, could lose the lines of threads that logged meanwhile: replace it with this call. With the default fd 2, stderr itself becomes the file.
+
+[Logging](guide.html#log) in the guide documents both, and [Logging](contracts.html#logging) in the contracts their tests.
+
+### 16-bit floats and popcount {#b-f16}
+
+- **Conversions of `_Float16` and `__bf16`, and `__builtin_popcount`, `popcountl` and `popcountll` on a baseline ISA, now link**, against the helpers that `liblightc.a` now defines ([Names that may clash](#clashes)). Each conversion rounds once, to nearest with ties to even, as F16C's `vcvtps2ph` and aarch64's `fcvt` and `bfcvt` do, keeps subnormals, overflows to infinity, keeps the sign of zero, and gives a quiet NaN with the top bits of the payload. It works on the bits, so it ignores the rounding mode and raises no floating-point flag.
+
+[16-bit floats and popcount](guide.html#f16) in the guide documents them, and [Linking](contracts.html#linking) in the contracts names the helpers of libgcc that still do not link.
+
+## System calls {#syscalls}
+
+`api/syscalls.tsv` gives every system call each function can make, for a seccomp filter built from it. These functions of rc2 can now make calls they did not, on both arches, and a filter in front of a program that uses them must allow them:
+
+| Functions | Calls they can now make | Why |
+|---|---|---|
+| `lc_spinlock_acquire`, `lc_spinlock_release` | `futex` | A waiter sleeps on the lock's word as a private futex after its spin, and the release that finds a sleeper wakes it. Only contention makes the call. |
+| `lc_array_destroy`, `lc_array_insert`, `lc_array_push`, `lc_array_reserve`, `lc_async_ring_create`, `lc_async_ring_destroy`, `lc_coroutine_create`, `lc_coroutine_yield`, `lc_directory_walk`, `lc_file_read_all`, `lc_hashmap_destroy`, `lc_hashmap_remove`, `lc_hashmap_set`, `lc_heap_allocate`, `lc_heap_allocate_zeroed`, `lc_heap_free`, `lc_heap_get_stats`, `lc_heap_reallocate`, `lc_heap_tls_slots`, `lc_kernel_clone`, `lc_kernel_fork`, `lc_library_close`, `lc_library_open`, `lc_reader_create`, `lc_reader_destroy`, `lc_ringbuf_create`, `lc_ringbuf_destroy`, `lc_scheduler_create`, `lc_scheduler_create_with_capacity`, `lc_scheduler_destroy`, `lc_scheduler_run`, `lc_thread_create`, `lc_thread_create_with_stack`, `lc_tls_get`, `lc_tls_set`, `lc_writer_create`, `lc_writer_destroy`, `lio_loop_create`, `lio_loop_create_ex`, `lio_loop_destroy`, `lio_loop_run` | `futex` | Each takes one of the heap's three locks, which are spinlocks, itself or through the heap, as above. `lc_heap_get_stats`, which made no call, now can. |
+| `lc_heap_tls_slots`, `lc_tls_get`, `lc_tls_set`, `lc_coroutine_create`, `lc_coroutine_yield`, `lc_scheduler_run` | `write`, `exit_group` | In a build without `NDEBUG`, the check before the heap's `mmap` of a thread's heap local, which stops the process if one of the heap's locks is held. A release build makes neither. |
+| `lio_loop_run` | `exit_group` | The same check; it made `write` already. |
+
+A filter that fails `futex` with an errno leaves a waiter spinning at full CPU, as in rc2, and one that kills the process on it kills it at the first wait on a contended lock. No function lost a call: `api/syscalls.tsv` removes no line.
+
+The new functions make: `lc_cpu_count_available` `sched_getaffinity`, and `mmap` and `munmap` when a kernel refuses its 1024-byte mask as too small; `lc_heap_collect` `madvise`, `munmap` and `futex`, and `write` and `exit_group` when the heap finds its state broken; `lc_heap_trim` the same: `madvise`, `munmap`, `futex`, `write` and `exit_group`; `lc_log_reopen` `fcntl`, `openat`, `dup3` and `close`; `lc_sort` none, but what its comparison makes; and each new wrapper its own call: `lc_kernel_bpf` `bpf`, `lc_kernel_capget` `capget`, `lc_kernel_capset` `capset`, `lc_kernel_fgetxattr` `fgetxattr`, `lc_kernel_flistxattr` `flistxattr`, `lc_kernel_fremovexattr` `fremovexattr`, `lc_kernel_fsetxattr` `fsetxattr`, `lc_kernel_getcpu` `getcpu`, `lc_kernel_getegid` `getegid`, `lc_kernel_geteuid` `geteuid`, `lc_kernel_getgid` `getgid`, `lc_kernel_sched_getaffinity` `sched_getaffinity` and `lc_kernel_sched_setaffinity` `sched_setaffinity`.
+
+Of the 45 rows of `api/index.md` that changed, 43 list the calls above: the 41 functions that take a heap lock and the two of the spinlock. Three have a new purpose, the first sentence of the comment: those of `lc_log_commit`, `lc_spinlock_acquire` and `lc_spinlock_release`. Three name another global they touch as the reason they are not clone-safe, with the same answer: `lc_heap_allocate` and `lc_heap_free`, whose large-block path is a function of its own, and `lio_loop_run_threaded`. `lc_spinlock_acquire` and `lc_spinlock_release` are still clone-safe. [The rows that changed](#index-rows) gives the 45 rows of rc2 as they were.
+
+## Added {#added}
+
+### Headers {#headers}
+
+- `<lightc/sort.h>`: `lc_sort`, an in-place heapsort of elements of any size, which allocates nothing.
+- `<lightc/syscall_table.h>`: both arches' syscall numbers on either arch, and `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64`, for seccomp filters ([below](#syscall-table)). It includes nothing and refers to nothing in the library, so a filter generator built with a C library can include it alone; so it defines no `LC_HAS_` macro: test for it with `__has_include(<lightc/syscall_table.h>)`.
+- `include/lightc/compat/mm_malloc.h`, installed by `ninja install` from `include/compat/`: lightc's stand-in for the compiler's `<mm_malloc.h>` ([above](#compat)). The snapshots leave it out, as it declares nothing of lightc's API.
+
+### Functions {#functions}
+
+Each is a new line of `decls.txt` and a new row of `api/index.md`, with its system calls in `api/syscalls.tsv`, and of `symbols.txt` but for those marked inline:
+
+| Functions | Header | What they do |
+|---|---|---|
+| `lc_cpu_count_available` | `lightc/cpu.h` | Count the CPUs the calling thread may run on, the online CPUs of its affinity mask: it follows `taskset` and a cgroup's cpuset, not a `cpu.max` quota. The count, at least 1, is in `.value`, or sched_getaffinity's errno in `.error`. Clone-safe. |
+| `lc_heap_collect`, `lc_heap_trim` | `lightc/heap.h` | Give back the calling thread's pages that other threads' frees emptied, its empty head pages, and the pages of exited threads that such frees emptied; give back its reserve pages, and unmap the large-block cache's oldest mappings until it keeps at most `keep_bytes`. Each returns the bytes it gave back, and cannot fail. |
+| `lc_log_reopen` | `lightc/log.h` | Reopen the log at a path, for log rotation: open the file and `dup3` it over the log fd. Clone-safe. |
+| `lc_sort` | `lightc/sort.h` | Sort `count` elements of `size` bytes in place, in the order of a comparison that also takes a context: a bottom-up heapsort, at most 2 n log2 n + 2 n comparisons, and not stable. Clone-safe if the comparison is. |
+| `lc_kernel_geteuid`, `lc_kernel_getgid`, `lc_kernel_getegid` | `lightc/syscall.h` | geteuid, getgid and getegid, beside `lc_kernel_getuid`, each id a `uint32_t` as the caller's user namespace sees it. Inline. |
+| `lc_kernel_capget`, `lc_kernel_capset` | `lightc/syscall.h` | capget and capset, on an `lc_cap_header` of version `LC_CAPABILITY_VERSION_3` and an array of `LC_CAPABILITY_U32S_3` `lc_cap_data`; capset sets only the calling thread's sets. Inline. |
+| `lc_kernel_fsetxattr`, `lc_kernel_fgetxattr`, `lc_kernel_flistxattr`, `lc_kernel_fremovexattr` | `lightc/syscall.h` | The fd forms of the extended-attribute calls, each with every argument; with a size of 0 the get and the list return the size they need. Inline. |
+| `lc_kernel_sched_getaffinity`, `lc_kernel_sched_setaffinity`, `lc_kernel_getcpu` | `lightc/syscall.h` | A thread's affinity mask, as `uint64_t` words, CPU n in bit n % 64 of word n / 64, with `len` in bytes, a multiple of 8; the CPU and NUMA node the caller runs on. Inline. |
+| `lc_kernel_bpf` | `lightc/syscall.h` | bpf, to load and attach cgroup device programs. Inline. |
+
+Each new wrapper but the three of the ids is `[[nodiscard]]`, and so are `lc_cpu_count_available` and `lc_log_reopen`. [The syscall layer](guide.html#syscalls), [Sorting](guide.html#sort), [Logging](guide.html#log), [The CPUs a thread may run on](guide.html#cpu-count) and [Giving memory back on demand](heap.html#give-back) document them, and [Contracts](contracts.html) the defaults each holds, with their tests.
+
+### Types {#types}
+
+Each is a new line of `decls.txt`; each struct is new in both layout files, with the same size and fields on both arches, and is checked against the kernel's struct, field by field, by `tests/abi_check.c`.
+
+| Type | Header | Size | Its fields, with the kernel's names for them |
+|---|---|---|---|
+| `lc_cap_header` | `lightc/syscall.h` | 8 bytes | `version`, `pid`: the kernel's `struct __user_cap_header_struct`. |
+| `lc_cap_data` | `lightc/syscall.h` | 12 bytes | `effective`, `permitted`, `inheritable`: `struct __user_cap_data_struct`. |
+| `lc_termios` | `lightc/syscall.h` | 36 bytes | `input_flags` (`c_iflag`), `output_flags` (`c_oflag`), `control_flags` (`c_cflag`), `local_flags` (`c_lflag`), `line_discipline` (`c_line`), `control_characters` (`c_cc`, `NCCS` bytes): the kernel's `struct termios`, as `TCGETS` and `TCSETS` take it, not the C library's of 60 bytes. |
+| `lc_winsize` | `lightc/syscall.h` | 8 bytes | `rows` (`ws_row`), `columns` (`ws_col`), `width_pixels` (`ws_xpixel`), `height_pixels` (`ws_ypixel`): `struct winsize`. |
+| `lc_bpf_prog_load` | `lightc/syscall.h` | 64 bytes | `program_type` (`prog_type`), `instruction_count` (`insn_cnt`), `instructions` (`insns`), `license`, `log_level`, `log_size`, `log_buffer` (`log_buf`), `kernel_version` (`kern_version`), `flags` (`prog_flags`), `name` (`prog_name`): the part of `union bpf_attr` that `BPF_PROG_LOAD` reads, the fields of Linux 4.15. |
+| `lc_bpf_prog_attach` | `lightc/syscall.h` | 16 bytes | `target_fd`, `program_fd` (`attach_bpf_fd`), `attach_type`, `flags` (`attach_flags`): the part that `BPF_PROG_ATTACH` reads, those of 4.10. |
+| `lc_bpf_insn` | `lightc/syscall.h` | 8 bytes | `code`, `registers` (the bit-fields `dst_reg`, its low 4 bits, and `src_reg`, its high 4, which `LC_BPF_REGISTERS(dst, src)` makes), `offset` (`off`), `immediate` (`imm`): `struct bpf_insn`. |
+| `lc_bpf_cgroup_dev_ctx` | `lightc/syscall.h` | 12 bytes | `access_type`, `major`, `minor`: `struct bpf_cgroup_dev_ctx`, what a device program reads at `r1`. |
+| `lc_sort_compare` | `lightc/sort.h` | | `typedef int32_t (*lc_sort_compare)(const void *a, const void *b, void *context);`, the comparison of `lc_sort`. |
+
+### Macros {#macros}
+
+The snapshots leave macros out. A diff of `gcc -dM -E` of every public header of rc2 and rc3, on x86_64 and with `aarch64-linux-gnu-gcc`, gives 1011 new macros on each arch, the same names on both, and none removed or changed. Of them, 712 are the numbers of `<lightc/syscall_table.h>`, under [Both arches' numbers](#syscall-table), and 97 the `LC_HAS_` macros, under [The LC_HAS_ macros](#feature-macros). Those that are the kernel's are checked by `tests/abi_check.c` against the UAPI headers of both arches, by their own name or, for an `LC_` name, against the kernel's value it stands for; the `SYS_*` and `LC_SYS_*` numbers against `__NR_*`.
+
+| Macros | Header | | Checked |
+|---|---|---|---|
+| `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_KILL`, `CAP_SETGID`, `CAP_SETUID`, `CAP_SETPCAP`, `CAP_LINUX_IMMUTABLE`, `CAP_NET_BIND_SERVICE`, `CAP_NET_BROADCAST`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_IPC_LOCK`, `CAP_IPC_OWNER`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_CHROOT`, `CAP_SYS_PTRACE`, `CAP_SYS_PACCT`, `CAP_SYS_ADMIN`, `CAP_SYS_BOOT`, `CAP_SYS_NICE`, `CAP_SYS_RESOURCE`, `CAP_SYS_TIME`, `CAP_SYS_TTY_CONFIG`, `CAP_MKNOD`, `CAP_LEASE`, `CAP_AUDIT_WRITE`, `CAP_AUDIT_CONTROL`, `CAP_SETFCAP`, `CAP_MAC_OVERRIDE`, `CAP_MAC_ADMIN`, `CAP_SYSLOG`, `CAP_WAKE_ALARM`, `CAP_BLOCK_SUSPEND`, `CAP_AUDIT_READ`, `CAP_PERFMON`, `CAP_BPF`, `CAP_CHECKPOINT_RESTORE`, `CAP_LAST_CAP` | `lightc/syscall.h` | The capabilities, 0 to 40, the same on both arches; `CAP_LAST_CAP` is `CAP_CHECKPOINT_RESTORE`, the last that Linux 5.9 knows. | the kernel's |
+| `CAP_TO_INDEX`, `CAP_TO_MASK` | `lightc/syscall.h` | The word and the bit of a capability in an array of `lc_cap_data`. | the kernel's, on a probe |
+| `LC_CAPABILITY_VERSION_3`, `LC_CAPABILITY_U32S_3` | `lightc/syscall.h` | 0x20080522, the version of capget's header that `lc_kernel_capget` and `lc_kernel_capset` take, and 2, the `lc_cap_data` it reads and writes. | as `_LINUX_CAPABILITY_VERSION_3` and `_LINUX_CAPABILITY_U32S_3` |
+| `PR_GET_DUMPABLE`, `PR_SET_DUMPABLE`, `PR_GET_KEEPCAPS`, `PR_SET_KEEPCAPS`, `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_SECCOMP`, `PR_SET_SECCOMP`, `PR_CAPBSET_READ`, `PR_CAPBSET_DROP`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`, `PR_CAP_AMBIENT`, `PR_CAP_AMBIENT_IS_SET`, `PR_CAP_AMBIENT_RAISE`, `PR_CAP_AMBIENT_LOWER`, `PR_CAP_AMBIENT_CLEAR_ALL` | `lightc/syscall.h` | The options of `lc_kernel_prctl` that set a process's privileges, each with the one that reads it back, and the four operations of `PR_CAP_AMBIENT`. | the kernel's |
+| `SECCOMP_MODE_DISABLED`, `SECCOMP_MODE_STRICT`, `SECCOMP_MODE_FILTER` | `lightc/syscall.h` | What `PR_GET_SECCOMP` gives and `PR_SET_SECCOMP` takes. | the kernel's |
+| `XATTR_CREATE`, `XATTR_REPLACE`, `XATTR_NAME_MAX`, `XATTR_SIZE_MAX`, `XATTR_LIST_MAX` | `lightc/syscall.h` | `lc_kernel_fsetxattr`'s flags, and the kernel's limits: 255 bytes of a name, 65536 of a value and of a list. | the kernel's |
+| `TCGETS`, `TCSETS`, `TIOCGWINSZ`, `TIOCSWINSZ`, `TIOCSCTTY`, `TIOCSPTLCK`, `TIOCGPTPEER` | `lightc/syscall.h` | The requests that `lc_kernel_device_control` makes on a terminal: its modes, its window size, a controlling terminal, and a pseudo-terminal's peer, unlocked and opened. | the kernel's |
+| `IGNBRK`, `BRKINT`, `PARMRK`, `ISTRIP`, `INLCR`, `IGNCR`, `ICRNL`, `IXON`, `OPOST`, `CSIZE`, `CS8`, `PARENB`, `ISIG`, `ICANON`, `ECHO`, `ECHONL`, `IEXTEN` | `lightc/syscall.h` | The bits of `lc_termios`'s flags that a raw mode changes, as `cfmakeraw` does. | the kernel's |
+| `VTIME`, `VMIN`, `NCCS` | `lightc/syscall.h` | Two indexes of `control_characters`, and its 19 bytes. | the kernel's |
+| `BPF_PROG_LOAD`, `BPF_PROG_ATTACH`, `BPF_PROG_TYPE_CGROUP_DEVICE`, `BPF_CGROUP_DEVICE`, `BPF_OBJ_NAME_LEN`, `BPF_F_ALLOW_OVERRIDE`, `BPF_F_ALLOW_MULTI` | `lightc/syscall.h` | bpf's two commands, a device program's type and the attach type of a cgroup's devices, the length of a program's name, and the flags of an attach. | the kernel's |
+| `BPF_DEVCG_ACC_MKNOD`, `BPF_DEVCG_ACC_READ`, `BPF_DEVCG_ACC_WRITE`, `BPF_DEVCG_DEV_BLOCK`, `BPF_DEVCG_DEV_CHAR` | `lightc/syscall.h` | The access and the kind of device in `lc_bpf_cgroup_dev_ctx`'s `access_type`. | the kernel's |
+| `BPF_CLASS`, `BPF_SIZE`, `BPF_MODE`, `BPF_OP`, `BPF_SRC` | `lightc/syscall.h` | The fields of an opcode. | the kernel's, on a probe |
+| `BPF_LD`, `BPF_LDX`, `BPF_ST`, `BPF_STX`, `BPF_ALU`, `BPF_JMP`, `BPF_JMP32`, `BPF_ALU64`, `BPF_W`, `BPF_H`, `BPF_B`, `BPF_DW`, `BPF_IMM`, `BPF_ABS`, `BPF_IND`, `BPF_MEM`, `BPF_K`, `BPF_X` | `lightc/syscall.h` | An instruction's classes, sizes, modes and sources. | the kernel's |
+| `BPF_ADD`, `BPF_SUB`, `BPF_MUL`, `BPF_DIV`, `BPF_OR`, `BPF_AND`, `BPF_LSH`, `BPF_RSH`, `BPF_NEG`, `BPF_MOD`, `BPF_XOR`, `BPF_MOV`, `BPF_ARSH`, `BPF_END`, `BPF_TO_LE`, `BPF_TO_BE` | `lightc/syscall.h` | The arithmetic operations, and a byte swap's order. | the kernel's |
+| `BPF_JA`, `BPF_JEQ`, `BPF_JGT`, `BPF_JGE`, `BPF_JSET`, `BPF_JNE`, `BPF_JLT`, `BPF_JLE`, `BPF_JSGT`, `BPF_JSGE`, `BPF_JSLT`, `BPF_JSLE`, `BPF_CALL`, `BPF_EXIT` | `lightc/syscall.h` | The jumps, a call and the exit. | the kernel's |
+| `LC_BPF_REGISTERS` | `lightc/syscall.h` | The `registers` byte of an `lc_bpf_insn`, from its destination and its source. | lightc's own; `test_bpf` checks it against the kernel's bit-fields |
+| `LC_SIGKILL` (9), `LC_SIGUSR2` (12), `LC_SIGSTKFLT` (16), `LC_SIGCHLD` (17), `LC_SIGCONT` (18), `LC_SIGSTOP` (19), `LC_SIGTSTP` (20), `LC_SIGTTIN` (21), `LC_SIGTTOU` (22), `LC_SIGURG` (23), `LC_SIGXCPU` (24), `LC_SIGXFSZ` (25), `LC_SIGVTALRM` (26), `LC_SIGPROF` (27), `LC_SIGWINCH` (28), `LC_SIGIO` (29), `LC_SIGPWR` (30) | `lightc/signal.h` | The rest of the standard signals, so that `<lightc/signal.h>` names each of 1 to 31; the same on both arches. | as `SIG*` |
+| `SYS_*`: the 13 of [the table below](#sys-numbers) | `lightc/arch/*/syscall_nr.h` | Each arch's numbers. | against `__NR_*` |
+| The 97 `LC_HAS_*` of [The LC_HAS_ macros](#feature-macros) | `lightc/version.h`, and each header that includes it | 20001, 20002 or 20003, the release that added what each covers. | lightc's own |
+| `LC_SYS_X86_64_*` and `LC_SYS_AARCH64_*`: the 712 of [the table below](#syscall-table) | `lightc/syscall_table.h` | Both arches' numbers, on either arch. | against each arch's `__NR_*` |
+| `AUDIT_ARCH_X86_64`, `AUDIT_ARCH_AARCH64`, `EM_X86_64`, `EM_AARCH64`, `__AUDIT_ARCH_64BIT`, `__AUDIT_ARCH_LE` | `lightc/syscall_table.h` | The arch that a filter reads in `seccomp_data.arch`, and what it is made of. | against `<linux/audit.h>` and `<linux/elf-em.h>`, which `tests/abi_check.c` includes first, so that a definition spelled otherwise fails its compile |
+| `LIGHTC_SORT_H`, `LIGHTC_SYSCALL_TABLE_H` | the new headers | Their include guards. | not checked |
+
+The installed `mm_malloc.h` defines `_MM_MALLOC_H_INCLUDED` and `__MM_MALLOC_H`, the include guards of GCC's and clang's `<mm_malloc.h>`, so that the compiler's adds nothing after it, nor it after the compiler's.
+
+### The SYS_ numbers {#sys-numbers}
+
+Each arch's, in `lightc/arch/x86_64/syscall_nr.h` and `lightc/arch/aarch64/syscall_nr.h`, which `<lightc/syscall.h>` includes for its arch. Each has a wrapper of rc3's.
+
+| Number | x86_64 | aarch64 | Number | x86_64 | aarch64 |
+|---|---|---|---|---|---|
+| `SYS_getgid` | 104 | 176 | `SYS_fsetxattr` | 190 | 7 |
+| `SYS_geteuid` | 107 | 175 | `SYS_fgetxattr` | 193 | 10 |
+| `SYS_getegid` | 108 | 177 | `SYS_flistxattr` | 196 | 13 |
+| `SYS_capget` | 125 | 90 | `SYS_fremovexattr` | 199 | 16 |
+| `SYS_capset` | 126 | 91 | `SYS_sched_setaffinity` | 203 | 122 |
+| `SYS_getcpu` | 309 | 168 | `SYS_sched_getaffinity` | 204 | 123 |
+| `SYS_bpf` | 321 | 280 | | | |
+
+### Both arches' numbers {#syscall-table}
+
+`<lightc/syscall_table.h>` defines, for each of the 356 calls of `syscalls.def`, `LC_SYS_X86_64_<call>` and `LC_SYS_AARCH64_<call>`, the call's number on x86_64 and on aarch64, whichever arch the header is built for, or `(-1)` where the arch has no such call: 124 calls that lightc makes and 232 that it only numbers, for filters. The names are the kernel's, as in `__NR_<call>`, which are not always the C library's: `fstatat` is `newfstatat`, and `pread` is `pread64`. The 47 calls of x86_64 alone, such as `open`, `fork` and `arch_prctl`, are `(-1)` on aarch64, which has their newer forms; every call of aarch64 is on x86_64 too. A filter checks `seccomp_data.arch` against `AUDIT_ARCH_X86_64` or `AUDIT_ARCH_AARCH64` first, then the numbers of that arch: [The syscall layer](guide.html#syscalls) shows a table of rows that picks them for the target. Each row below gives one call's two macros, with -1 for `(-1)`:
+
+| Call | x86_64 | aarch64 | Call | x86_64 | aarch64 |
+|---|---|---|---|---|---|
+| `_sysctl` | 156 | -1 | `mq_timedsend` | 242 | 182 |
+| `accept` | 43 | 202 | `mq_unlink` | 241 | 181 |
+| `accept4` | 288 | 242 | `mremap` | 25 | 216 |
+| `access` | 21 | -1 | `msgctl` | 71 | 187 |
+| `acct` | 163 | 89 | `msgget` | 68 | 186 |
+| `add_key` | 248 | 217 | `msgrcv` | 70 | 188 |
+| `adjtimex` | 159 | 171 | `msgsnd` | 69 | 189 |
+| `alarm` | 37 | -1 | `msync` | 26 | 227 |
+| `arch_prctl` | 158 | -1 | `munlock` | 150 | 229 |
+| `bind` | 49 | 200 | `munlockall` | 152 | 231 |
+| `bpf` | 321 | 280 | `munmap` | 11 | 215 |
+| `brk` | 12 | 214 | `name_to_handle_at` | 303 | 264 |
+| `cachestat` | 451 | 451 | `nanosleep` | 35 | 101 |
+| `capget` | 125 | 90 | `newfstatat` | 262 | 79 |
+| `capset` | 126 | 91 | `nfsservctl` | 180 | 42 |
+| `chdir` | 80 | 49 | `open` | 2 | -1 |
+| `chmod` | 90 | -1 | `open_by_handle_at` | 304 | 265 |
+| `chown` | 92 | -1 | `open_tree` | 428 | 428 |
+| `chroot` | 161 | 51 | `openat` | 257 | 56 |
+| `clock_adjtime` | 305 | 266 | `openat2` | 437 | 437 |
+| `clock_getres` | 229 | 114 | `pause` | 34 | -1 |
+| `clock_gettime` | 228 | 113 | `perf_event_open` | 298 | 241 |
+| `clock_nanosleep` | 230 | 115 | `personality` | 135 | 92 |
+| `clock_settime` | 227 | 112 | `pidfd_getfd` | 438 | 438 |
+| `clone` | 56 | 220 | `pidfd_open` | 434 | 434 |
+| `clone3` | 435 | 435 | `pidfd_send_signal` | 424 | 424 |
+| `close` | 3 | 57 | `pipe` | 22 | -1 |
+| `close_range` | 436 | 436 | `pipe2` | 293 | 59 |
+| `connect` | 42 | 203 | `pivot_root` | 155 | 41 |
+| `copy_file_range` | 326 | 285 | `pkey_alloc` | 330 | 289 |
+| `creat` | 85 | -1 | `pkey_free` | 331 | 290 |
+| `create_module` | 174 | -1 | `pkey_mprotect` | 329 | 288 |
+| `delete_module` | 176 | 106 | `poll` | 7 | -1 |
+| `dup` | 32 | 23 | `ppoll` | 271 | 73 |
+| `dup2` | 33 | -1 | `prctl` | 157 | 167 |
+| `dup3` | 292 | 24 | `pread64` | 17 | 67 |
+| `epoll_create` | 213 | -1 | `preadv` | 295 | 69 |
+| `epoll_create1` | 291 | 20 | `preadv2` | 327 | 286 |
+| `epoll_ctl` | 233 | 21 | `prlimit64` | 302 | 261 |
+| `epoll_pwait` | 281 | 22 | `process_madvise` | 440 | 440 |
+| `epoll_pwait2` | 441 | 441 | `process_mrelease` | 448 | 448 |
+| `epoll_wait` | 232 | -1 | `process_vm_readv` | 310 | 270 |
+| `eventfd` | 284 | -1 | `process_vm_writev` | 311 | 271 |
+| `eventfd2` | 290 | 19 | `pselect6` | 270 | 72 |
+| `execve` | 59 | 221 | `ptrace` | 101 | 117 |
+| `execveat` | 322 | 281 | `pwrite64` | 18 | 68 |
+| `exit` | 60 | 93 | `pwritev` | 296 | 70 |
+| `exit_group` | 231 | 94 | `pwritev2` | 328 | 287 |
+| `faccessat` | 269 | 48 | `query_module` | 178 | -1 |
+| `faccessat2` | 439 | 439 | `quotactl` | 179 | 60 |
+| `fadvise64` | 221 | 223 | `read` | 0 | 63 |
+| `fallocate` | 285 | 47 | `readahead` | 187 | 213 |
+| `fanotify_mark` | 301 | 263 | `readlink` | 89 | -1 |
+| `fchdir` | 81 | 50 | `readlinkat` | 267 | 78 |
+| `fchmod` | 91 | 52 | `readv` | 19 | 65 |
+| `fchmodat` | 268 | 53 | `reboot` | 169 | 142 |
+| `fchmodat2` | 452 | 452 | `recvfrom` | 45 | 207 |
+| `fchown` | 93 | 55 | `recvmmsg` | 299 | 243 |
+| `fchownat` | 260 | 54 | `recvmsg` | 47 | 212 |
+| `fcntl` | 72 | 25 | `remap_file_pages` | 216 | 234 |
+| `fdatasync` | 75 | 83 | `removexattr` | 197 | 14 |
+| `fgetxattr` | 193 | 10 | `rename` | 82 | -1 |
+| `finit_module` | 313 | 273 | `renameat` | 264 | 38 |
+| `flistxattr` | 196 | 13 | `renameat2` | 316 | 276 |
+| `flock` | 73 | 32 | `request_key` | 249 | 218 |
+| `fork` | 57 | -1 | `restart_syscall` | 219 | 128 |
+| `fremovexattr` | 199 | 16 | `rmdir` | 84 | -1 |
+| `fsconfig` | 431 | 431 | `rseq` | 334 | 293 |
+| `fsetxattr` | 190 | 7 | `rt_sigaction` | 13 | 134 |
+| `fsmount` | 432 | 432 | `rt_sigpending` | 127 | 136 |
+| `fsopen` | 430 | 430 | `rt_sigprocmask` | 14 | 135 |
+| `fspick` | 433 | 433 | `rt_sigqueueinfo` | 129 | 138 |
+| `fstat` | 5 | 80 | `rt_sigreturn` | 15 | 139 |
+| `fstatfs` | 138 | 44 | `rt_sigsuspend` | 130 | 133 |
+| `fsync` | 74 | 82 | `rt_sigtimedwait` | 128 | 137 |
+| `ftruncate` | 77 | 46 | `rt_tgsigqueueinfo` | 297 | 240 |
+| `futex` | 202 | 98 | `sched_get_priority_max` | 146 | 125 |
+| `futex_requeue` | 456 | 456 | `sched_get_priority_min` | 147 | 126 |
+| `futex_wait` | 455 | 455 | `sched_getaffinity` | 204 | 123 |
+| `futex_waitv` | 449 | 449 | `sched_getattr` | 315 | 275 |
+| `futex_wake` | 454 | 454 | `sched_getparam` | 143 | 121 |
+| `futimesat` | 261 | -1 | `sched_getscheduler` | 145 | 120 |
+| `get_kernel_syms` | 177 | -1 | `sched_rr_get_interval` | 148 | 127 |
+| `get_mempolicy` | 239 | 236 | `sched_setaffinity` | 203 | 122 |
+| `get_robust_list` | 274 | 100 | `sched_setattr` | 314 | 274 |
+| `get_thread_area` | 211 | -1 | `sched_setparam` | 142 | 118 |
+| `getcpu` | 309 | 168 | `sched_setscheduler` | 144 | 119 |
+| `getcwd` | 79 | 17 | `sched_yield` | 24 | 124 |
+| `getdents` | 78 | -1 | `seccomp` | 317 | 277 |
+| `getdents64` | 217 | 61 | `select` | 23 | -1 |
+| `getegid` | 108 | 177 | `semctl` | 66 | 191 |
+| `geteuid` | 107 | 175 | `semget` | 64 | 190 |
+| `getgid` | 104 | 176 | `semop` | 65 | 193 |
+| `getgroups` | 115 | 158 | `semtimedop` | 220 | 192 |
+| `getitimer` | 36 | 102 | `sendfile` | 40 | 71 |
+| `getpeername` | 52 | 205 | `sendmmsg` | 307 | 269 |
+| `getpgid` | 121 | 155 | `sendmsg` | 46 | 211 |
+| `getpgrp` | 111 | -1 | `sendto` | 44 | 206 |
+| `getpid` | 39 | 172 | `set_mempolicy` | 238 | 237 |
+| `getppid` | 110 | 173 | `set_mempolicy_home_node` | 450 | 450 |
+| `getpriority` | 140 | 141 | `set_robust_list` | 273 | 99 |
+| `getrandom` | 318 | 278 | `set_thread_area` | 205 | -1 |
+| `getresgid` | 120 | 150 | `set_tid_address` | 218 | 96 |
+| `getresuid` | 118 | 148 | `setfsgid` | 123 | 152 |
+| `getrlimit` | 97 | 163 | `setfsuid` | 122 | 151 |
+| `getrusage` | 98 | 165 | `setgid` | 106 | 144 |
+| `getsid` | 124 | 156 | `setgroups` | 116 | 159 |
+| `getsockname` | 51 | 204 | `sethostname` | 170 | 161 |
+| `getsockopt` | 55 | 209 | `setitimer` | 38 | 103 |
+| `gettid` | 186 | 178 | `setns` | 308 | 268 |
+| `gettimeofday` | 96 | 169 | `setpgid` | 109 | 154 |
+| `getuid` | 102 | 174 | `setpriority` | 141 | 140 |
+| `getxattr` | 191 | 8 | `setregid` | 114 | 143 |
+| `init_module` | 175 | 105 | `setresgid` | 119 | 149 |
+| `inotify_add_watch` | 254 | 27 | `setresuid` | 117 | 147 |
+| `inotify_init` | 253 | -1 | `setreuid` | 113 | 145 |
+| `inotify_init1` | 294 | 26 | `setrlimit` | 160 | 164 |
+| `inotify_rm_watch` | 255 | 28 | `setsid` | 112 | 157 |
+| `io_cancel` | 210 | 3 | `setsockopt` | 54 | 208 |
+| `io_destroy` | 207 | 1 | `settimeofday` | 164 | 170 |
+| `io_getevents` | 208 | 4 | `setuid` | 105 | 146 |
+| `io_pgetevents` | 333 | 292 | `setxattr` | 188 | 5 |
+| `io_setup` | 206 | 0 | `shmat` | 30 | 196 |
+| `io_submit` | 209 | 2 | `shmctl` | 31 | 195 |
+| `io_uring_enter` | 426 | 426 | `shmdt` | 67 | 197 |
+| `io_uring_register` | 427 | 427 | `shmget` | 29 | 194 |
+| `io_uring_setup` | 425 | 425 | `shutdown` | 48 | 210 |
+| `ioctl` | 16 | 29 | `sigaltstack` | 131 | 132 |
+| `ioperm` | 173 | -1 | `signalfd` | 282 | -1 |
+| `iopl` | 172 | -1 | `signalfd4` | 289 | 74 |
+| `ioprio_get` | 252 | 31 | `socket` | 41 | 198 |
+| `ioprio_set` | 251 | 30 | `socketpair` | 53 | 199 |
+| `kcmp` | 312 | 272 | `splice` | 275 | 76 |
+| `kexec_file_load` | 320 | 294 | `stat` | 4 | -1 |
+| `kexec_load` | 246 | 104 | `statfs` | 137 | 43 |
+| `keyctl` | 250 | 219 | `statmount` | 457 | 457 |
+| `kill` | 62 | 129 | `statx` | 332 | 291 |
+| `landlock_add_rule` | 445 | 445 | `swapoff` | 168 | 225 |
+| `landlock_create_ruleset` | 444 | 444 | `swapon` | 167 | 224 |
+| `landlock_restrict_self` | 446 | 446 | `symlink` | 88 | -1 |
+| `lchown` | 94 | -1 | `symlinkat` | 266 | 36 |
+| `lgetxattr` | 192 | 9 | `sync` | 162 | 81 |
+| `link` | 86 | -1 | `sync_file_range` | 277 | 84 |
+| `linkat` | 265 | 37 | `syncfs` | 306 | 267 |
+| `listen` | 50 | 201 | `sysfs` | 139 | -1 |
+| `listmount` | 458 | 458 | `sysinfo` | 99 | 179 |
+| `listxattr` | 194 | 11 | `tee` | 276 | 77 |
+| `llistxattr` | 195 | 12 | `tgkill` | 234 | 131 |
+| `lookup_dcookie` | 212 | 18 | `time` | 201 | -1 |
+| `lremovexattr` | 198 | 15 | `timer_create` | 222 | 107 |
+| `lseek` | 8 | 62 | `timer_delete` | 226 | 111 |
+| `lsetxattr` | 189 | 6 | `timer_getoverrun` | 225 | 109 |
+| `lstat` | 6 | -1 | `timer_gettime` | 224 | 108 |
+| `madvise` | 28 | 233 | `timer_settime` | 223 | 110 |
+| `map_shadow_stack` | 453 | 453 | `timerfd_create` | 283 | 85 |
+| `mbind` | 237 | 235 | `timerfd_gettime` | 287 | 87 |
+| `membarrier` | 324 | 283 | `timerfd_settime` | 286 | 86 |
+| `memfd_create` | 319 | 279 | `times` | 100 | 153 |
+| `memfd_secret` | 447 | 447 | `tkill` | 200 | 130 |
+| `migrate_pages` | 256 | 238 | `truncate` | 76 | 45 |
+| `mincore` | 27 | 232 | `umask` | 95 | 166 |
+| `mkdir` | 83 | -1 | `umount2` | 166 | 39 |
+| `mkdirat` | 258 | 34 | `uname` | 63 | 160 |
+| `mknod` | 133 | -1 | `unlink` | 87 | -1 |
+| `mknodat` | 259 | 33 | `unlinkat` | 263 | 35 |
+| `mlock` | 149 | 228 | `unshare` | 272 | 97 |
+| `mlock2` | 325 | 284 | `uselib` | 134 | -1 |
+| `mlockall` | 151 | 230 | `userfaultfd` | 323 | 282 |
+| `mmap` | 9 | 222 | `ustat` | 136 | -1 |
+| `mount` | 165 | 40 | `utime` | 132 | -1 |
+| `mount_setattr` | 442 | 442 | `utimensat` | 280 | 88 |
+| `move_mount` | 429 | 429 | `utimes` | 235 | -1 |
+| `move_pages` | 279 | 239 | `vfork` | 58 | -1 |
+| `mprotect` | 10 | 226 | `vmsplice` | 278 | 75 |
+| `mq_getsetattr` | 245 | 185 | `wait4` | 61 | 260 |
+| `mq_notify` | 244 | 184 | `waitid` | 247 | 95 |
+| `mq_open` | 240 | 180 | `write` | 1 | 64 |
+| `mq_timedreceive` | 243 | 183 | `writev` | 20 | 66 |
+
+## The LC_HAS_ macros {#feature-macros}
+
+`<lightc/version.h>` now defines a feature macro, `LC_HAS_<NAME>`, for each function and type added since 0.1.1, alone or with its family: 97 of them, each listed in `api/features.txt` with the release that added it and what it covers, and `api/ADDED.md` gives each function's purpose. A program tests one to know that the lightc it is built with has everything the macro covers, rather than testing a version. Each is the number of the release that added it, the version as `lc_version()` gives it, times 100, plus the release candidate: 20001 for 0.2.0-rc1, 20002 for rc2, 20003 for rc3, and 99 in place of the candidate for a release itself, so 20099 for 0.2.0. Once its release is out, a macro keeps its value and what it covers and is never removed, so `#ifdef LC_HAS_SORT` means the same in every later lightc. Every lightc header that includes `<lightc/version.h>` defines them, that is all but `<lightc/assert.h>`, `<lightc/result.h>`, `<lightc/syscall_table.h>` and the `syscall_nr.h` of each arch, which `<lightc/syscall.h>` includes; include `<lightc/version.h>` before the test, which also gives rc2's version macros.
+
+A program that must build against rc2 and rc3 both keeps its own copy of a call under `#ifndef LC_HAS_<NAME>`, and deletes the copy once it needs a lightc that defines the macro:
+
+```c
+#include <lightc/version.h>
+
+#ifdef LC_HAS_SORT
+#include <lightc/sort.h>                 /* rc3 and later */
+#define app_sort lc_sort
+#else
+/* lightc 0.2.0-rc2: the program's own heapsort, with lc_sort's arguments,
+ * until the program needs 0.2.0-rc3. */
+static void app_sort(void *base, size_t count, size_t size,
+                     int32_t (*compare)(const void *, const void *, void *),
+                     void *context);
+#endif
+```
+
+- **Only the macros of 20003 tell rc2 from rc3.** rc2 defines no `LC_HAS_` macro at all, so one of 20001 or 20002, such as `LC_HAS_PIDFD`, is not defined there although rc2 has what it covers: a test of it takes the program's own copy with rc2, which works if the copy has a name of its own, and does not compile if the copy takes lightc's name. To build against rc1 and rc2 too, test those macros' functions some other way, or not at all, as rc2 has every one of them.
+- **Test with `#ifdef`, `#ifndef` or `defined()`.** `#if LC_HAS_SORT` works too, but `-Wundef` warns of it under rc2, where the macro is not defined.
+- **A constant or a `SYS_*` number has no `LC_HAS_` macro**, as it is a macro itself: `#ifndef PR_CAP_AMBIENT` or `#ifndef SYS_capget` guards a copy of the program's own, for each arch, until it needs rc3.
+- **`<lightc/syscall_table.h>` defines none**, as it includes nothing: test for it with `__has_include(<lightc/syscall_table.h>)`.
+- **Until rc3 is tagged, the macros of 20003 may still change**, as the tree between two releases has the macros of the next; from the tag on they are fixed.
+
+Each macro of 0.2.0-rc3, and what it covers:
+
+| Macro | Value | Functions and types | Header |
+|---|---|---|---|
+| `LC_HAS_CAPABILITIES` | 20003 | `lc_kernel_capget`, `lc_kernel_capset`, `lc_cap_header`, `lc_cap_data` | `lightc/syscall.h` |
+| `LC_HAS_GETEUID` | 20003 | `lc_kernel_geteuid` | `lightc/syscall.h` |
+| `LC_HAS_GETGID` | 20003 | `lc_kernel_getgid` | `lightc/syscall.h` |
+| `LC_HAS_GETEGID` | 20003 | `lc_kernel_getegid` | `lightc/syscall.h` |
+| `LC_HAS_FXATTR` | 20003 | `lc_kernel_fsetxattr`, `lc_kernel_fgetxattr`, `lc_kernel_flistxattr`, `lc_kernel_fremovexattr` | `lightc/syscall.h` |
+| `LC_HAS_TERMIOS` | 20003 | `lc_termios`, `lc_winsize` | `lightc/syscall.h` |
+| `LC_HAS_CPU_AFFINITY` | 20003 | `lc_kernel_sched_getaffinity`, `lc_kernel_sched_setaffinity`, `lc_cpu_count_available` | `lightc/cpu.h`, `lightc/syscall.h` |
+| `LC_HAS_GETCPU` | 20003 | `lc_kernel_getcpu` | `lightc/syscall.h` |
+| `LC_HAS_SORT` | 20003 | `lc_sort`, `lc_sort_compare` | `lightc/sort.h` |
+| `LC_HAS_LOG_REOPEN` | 20003 | `lc_log_reopen` | `lightc/log.h` |
+| `LC_HAS_BPF` | 20003 | `lc_kernel_bpf`, `lc_bpf_prog_load`, `lc_bpf_prog_attach`, `lc_bpf_insn`, `lc_bpf_cgroup_dev_ctx` | `lightc/syscall.h` |
+| `LC_HAS_HEAP_TRIM` | 20003 | `lc_heap_collect`, `lc_heap_trim` | `lightc/heap.h` |
+
+The macros of 0.2.0-rc2, new in rc3's headers too, which rc2's headers do not define:
+
+| Macro | Value | Functions and types | Header |
+|---|---|---|---|
+| `LC_HAS_ASSERT` | 20002 | `lc_panic_at` | `lightc/assert.h` |
+| `LC_HAS_ASYNC_RING_FD` | 20002 | `lc_async_ring_fd` | `lightc/async.h` |
+| `LC_HAS_CPU_FEATURES` | 20002 | `lc_cpu_features`, `lc_cpu_features_disable`, `lc_cpu_x86_64_level`, `lc_cpu_feature_set` | `lightc/cpu.h` |
+| `LC_HAS_EVENT_FD` | 20002 | `lc_kernel_create_event_fd`, `lc_event_fd_create`, `lc_event_fd_read`, `lc_event_fd_write` | `lightc/event.h`, `lightc/syscall.h` |
+| `LC_HAS_POLL` | 20002 | `lc_kernel_ppoll`, `lc_poll`, `lc_wait_fd`, `lc_pollfd` | `lightc/event.h`, `lightc/syscall.h` |
+| `LC_HAS_FORMAT_ARGS` | 20002 | `lc_format_args`, `lc_format_add_args`, `lc_format_print_line`, `lc_format_arg_bool`, `lc_format_arg_char`, `lc_format_arg_double`, `lc_format_arg_pointer`, `lc_format_arg_signed`, `lc_format_arg_text`, `lc_format_arg_unsigned`, `lc_format_arg` | `lightc/format.h` |
+| `LC_HAS_FILE_STAT` | 20002 | `lc_file_stat`, `lc_file_stat_at`, `lc_file_stat_fd`, `lc_file_info`, `lc_file_time` | `lightc/io.h` |
+| `LC_HAS_FILE_WRITE_ALL_FLAGS` | 20002 | `lc_file_write_all_flags` | `lightc/io.h` |
+| `LC_HAS_FILE_WRITE_ALL_AT` | 20002 | `lc_file_write_all_at` | `lightc/io.h` |
+| `LC_HAS_FILE_SYNC_PARENT` | 20002 | `lc_file_sync_parent` | `lightc/io.h` |
+| `LC_HAS_FILE_EXISTS` | 20002 | `lc_file_exists` | `lightc/io.h` |
+| `LC_HAS_FILE_IS_DIRECTORY` | 20002 | `lc_file_is_directory` | `lightc/io.h` |
+| `LC_HAS_DIRECTORY_IS_EMPTY` | 20002 | `lc_directory_is_empty` | `lightc/io.h` |
+| `LC_HAS_DIRECTORY_CREATE_ALL` | 20002 | `lc_directory_create_all` | `lightc/io.h` |
+| `LC_HAS_FILE_REMOVE_DURABLE` | 20002 | `lc_file_remove_durable` | `lightc/io.h` |
+| `LC_HAS_OPENAT_IN` | 20002 | `lc_openat_in` | `lightc/io.h` |
+| `LC_HAS_DIRECTORY_WALK` | 20002 | `lc_directory_walk`, `lc_directory_walk_path`, `lc_directory_walk_entry`, `lc_directory_walk_fn`, `lc_directory_walker` | `lightc/io.h` |
+| `LC_HAS_FILE_MAP` | 20002 | `lc_file_map`, `lc_file_unmap`, `lc_file_mapping` | `lightc/io.h` |
+| `LC_HAS_ATFORK` | 20002 | `lc_atfork`, `lc_atfork_func` | `lightc/lifecycle.h` |
+| `LC_HAS_EXIT_BY_SIGNAL` | 20002 | `lc_exit_by_signal` | `lightc/lifecycle.h` |
+| `LC_HAS_LIFECYCLE_ENABLE_SHUTDOWN_SIGNALS_EX` | 20002 | `lc_lifecycle_enable_shutdown_signals_ex` | `lightc/lifecycle.h` |
+| `LC_HAS_LIFECYCLE_SHUTDOWN_FD` | 20002 | `lc_lifecycle_shutdown_fd` | `lightc/lifecycle.h` |
+| `LC_HAS_MATH` | 20002 | `lc_ceil`, `lc_ceilf`, `lc_copysignf`, `lc_cosf`, `lc_double_from_bits`, `lc_double_isfinite`, `lc_double_isinf`, `lc_double_isnan`, `lc_double_signbit`, `lc_double_to_bits`, `lc_erff`, `lc_exp2f`, `lc_expf`, `lc_expm1f`, `lc_fabsf`, `lc_float_from_bits`, `lc_float_isfinite`, `lc_float_isinf`, `lc_float_isnan`, `lc_float_signbit`, `lc_float_to_bits`, `lc_floor`, `lc_floorf`, `lc_fma`, `lc_fmaf`, `lc_fmax`, `lc_fmaxf`, `lc_fmin`, `lc_fminf`, `lc_frexpf`, `lc_ldexpf`, `lc_log1pf`, `lc_log2f`, `lc_logf`, `lc_lrintf`, `lc_nearbyint`, `lc_nearbyintf`, `lc_powf`, `lc_rint`, `lc_rintf`, `lc_round`, `lc_roundf`, `lc_scalbnf`, `lc_sincosf`, `lc_sinf`, `lc_sqrt`, `lc_sqrtf`, `lc_tanhf`, `lc_trunc`, `lc_truncf` | `lightc/math.h` |
+| `LC_HAS_STARTUP_DATA` | 20002 | `lc_runtime_argc`, `lc_runtime_argv`, `lc_runtime_envp`, `lc_env_get`, `lc_auxv_get` | `lightc/memory.h` |
+| `LC_HAS_NETLINK` | 20002 | `lc_netlink_add_attr`, `lc_netlink_add_attr_string`, `lc_netlink_add_attr_u16`, `lc_netlink_add_attr_u32`, `lc_netlink_add_attr_u8`, `lc_netlink_add_data`, `lc_netlink_attr_string`, `lc_netlink_attr_u16`, `lc_netlink_attr_u32`, `lc_netlink_attr_u8`, `lc_netlink_begin`, `lc_netlink_find_attr`, `lc_netlink_finish`, `lc_netlink_messages`, `lc_netlink_nest_begin`, `lc_netlink_nest_end`, `lc_netlink_nested`, `lc_netlink_next_attr`, `lc_netlink_next_message`, `lc_netlink_read_header`, `lc_netlink_request`, `lc_ifaddrmsg`, `lc_ifinfomsg`, `lc_ifreq`, `lc_netlink_attr`, `lc_netlink_builder`, `lc_netlink_cursor`, `lc_netlink_handler`, `lc_netlink_message`, `lc_nlmsgerr`, `lc_nlmsghdr`, `lc_rtattr`, `lc_rtmsg`, `lc_sockaddr_nl` | `lightc/netlink.h` |
+| `LC_HAS_PARSE` | 20002 | `lc_parse_int64`, `lc_parse_uint64`, `lc_parse_duration_ms` | `lightc/parse.h` |
+| `LC_HAS_PATH` | 20002 | `lc_path_join`, `lc_path_normalize`, `lc_path_parent`, `lc_path_is_under` | `lightc/path.h` |
+| `LC_HAS_PROBE` | 20002 | `lc_probe_kernel` | `lightc/probe.h` |
+| `LC_HAS_PIDFD` | 20002 | `lc_kernel_pidfd_open`, `lc_kernel_pidfd_send_signal`, `lc_pidfd_open`, `lc_pidfd_send_signal`, `lc_queued_signal` | `lightc/process.h`, `lightc/syscall.h` |
+| `LC_HAS_PROCESS_WAIT` | 20002 | `lc_kernel_waitid`, `lc_process_wait`, `lc_process_wait_pid`, `lc_wait_status_exit_code`, `lc_wait_status`, `lc_child_info`, `lc_resource_usage` | `lightc/process.h`, `lightc/syscall.h` |
+| `LC_HAS_PROCESS_SPAWN` | 20002 | `lc_process_spawn`, `lc_spawn_action`, `lc_spawn_options`, `lc_spawn_result` | `lightc/process.h` |
+| `LC_HAS_CLOSE_RANGE` | 20002 | `lc_kernel_close_range`, `lc_close_range`, `lc_close_all_except` | `lightc/process.h`, `lightc/syscall.h` |
+| `LC_HAS_PROC_PATH` | 20002 | `lc_proc_path` | `lightc/process.h` |
+| `LC_HAS_PROCESS_START_TIME` | 20002 | `lc_process_start_time` | `lightc/process.h` |
+| `LC_HAS_RANDOM` | 20002 | `lc_kernel_get_random`, `lc_random_bytes`, `lc_random_hex` | `lightc/random.h`, `lightc/syscall.h` |
+| `LC_HAS_SIGNAL_ACTION` | 20002 | `lc_signal_action`, `lc_signal_action_handler` | `lightc/signal.h` |
+| `LC_HAS_SIGNAL_SET` | 20002 | `lc_signal_set_empty`, `lc_signal_set_full`, `lc_signal_set_add`, `lc_signal_set_remove`, `lc_signal_set_has`, `lc_signal_set` | `lightc/signal.h` |
+| `LC_HAS_SIGNAL_FD` | 20002 | `lc_signal_fd_create`, `lc_signal_fd_read` | `lightc/signal.h` |
+| `LC_HAS_ON_CRASH_INFO` | 20002 | `lc_on_crash_info` | `lightc/signal.h` |
+| `LC_HAS_STRING_COPY` | 20002 | `lc_string_copy` | `lightc/string.h` |
+| `LC_HAS_STRING_HAS_CONTROL` | 20002 | `lc_string_has_control` | `lightc/string.h` |
+| `LC_HAS_SEND_THREAD_SIGNAL` | 20002 | `lc_kernel_send_thread_signal` | `lightc/syscall.h` |
+| `LC_HAS_SET_SIGNAL_STACK` | 20002 | `lc_kernel_set_signal_stack`, `lc_signal_stack` | `lightc/syscall.h` |
+| `LC_HAS_WAIT_FOR_SIGNAL` | 20002 | `lc_kernel_wait_for_signal` | `lightc/syscall.h` |
+| `LC_HAS_FCHMOD` | 20002 | `lc_kernel_fchmod` | `lightc/syscall.h` |
+| `LC_HAS_FCHDIR` | 20002 | `lc_kernel_fchdir` | `lightc/syscall.h` |
+| `LC_HAS_CHROOT` | 20002 | `lc_kernel_chroot` | `lightc/syscall.h` |
+| `LC_HAS_LINKAT` | 20002 | `lc_kernel_linkat` | `lightc/syscall.h` |
+| `LC_HAS_UTIMENSAT` | 20002 | `lc_kernel_utimensat` | `lightc/syscall.h` |
+| `LC_HAS_UMASK` | 20002 | `lc_kernel_umask` | `lightc/syscall.h` |
+| `LC_HAS_FLOCK` | 20002 | `lc_kernel_flock` | `lightc/syscall.h` |
+| `LC_HAS_STATFS` | 20002 | `lc_kernel_statfs`, `lc_kernel_fstatfs`, `lc_statfs` | `lightc/syscall.h` |
+| `LC_HAS_MEMFD_CREATE` | 20002 | `lc_kernel_memfd_create` | `lightc/syscall.h` |
+| `LC_HAS_EXECVEAT` | 20002 | `lc_kernel_execveat` | `lightc/syscall.h` |
+| `LC_HAS_FCNTL` | 20002 | `lc_kernel_fcntl`, `lc_kernel_fcntl_pointer`, `lc_flock` | `lightc/syscall.h` |
+| `LC_HAS_SYNC_FILE` | 20002 | `lc_kernel_sync_file` | `lightc/syscall.h` |
+| `LC_HAS_RENAMEAT2` | 20002 | `lc_kernel_renameat2` | `lightc/syscall.h` |
+| `LC_HAS_OPENAT2` | 20002 | `lc_kernel_openat2`, `lc_open_how` | `lightc/syscall.h` |
+| `LC_HAS_MOUNT_API` | 20002 | `lc_kernel_open_tree`, `lc_kernel_move_mount`, `lc_kernel_mount_setattr`, `lc_mount_attr` | `lightc/syscall.h` |
+| `LC_HAS_SETRESUID` | 20002 | `lc_kernel_setresuid` | `lightc/syscall.h` |
+| `LC_HAS_SETRESGID` | 20002 | `lc_kernel_setresgid` | `lightc/syscall.h` |
+| `LC_HAS_THREAD_JOIN_RESULT` | 20002 | `lc_thread_join_result` | `lightc/thread.h` |
+| `LC_HAS_THREAD_MIN_STACK_SIZE` | 20002 | `lc_thread_min_stack_size` | `lightc/thread.h` |
+| `LC_HAS_TLS_KEY_CREATE_WITH_DESTRUCTOR` | 20002 | `lc_tls_key_create_with_destructor`, `lc_tls_destructor` | `lightc/thread.h` |
+| `LC_HAS_TIMER_FD` | 20002 | `lc_kernel_create_timer_fd`, `lc_kernel_set_timer_fd`, `lc_timer_fd_create`, `lc_timer_fd_set`, `lc_timer_fd_read`, `lc_timer_spec` | `lightc/syscall.h`, `lightc/time.h` |
+| `LC_HAS_TIME_MONOTONIC_MS` | 20002 | `lc_time_monotonic_ms` | `lightc/time.h` |
+| `LC_HAS_TIME_BOOTTIME_MS` | 20002 | `lc_time_boottime_ms` | `lightc/time.h` |
+| `LC_HAS_USERNS` | 20002 | `lc_userns_set_maps`, `lc_id_range` | `lightc/userns.h` |
+| `LC_HAS_LIO_LOOP_CREATE_EX` | 20002 | `lio_loop_create_ex` | `lightio/lightio.h` |
+
+The macros of 0.2.0-rc1, new in rc3's headers too:
+
+| Macro | Value | Functions and types | Header |
+|---|---|---|---|
+| `LC_HAS_ASYNC_FLUSH_EX` | 20001 | `lc_async_flush_ex` | `lightc/async.h` |
+| `LC_HAS_ASYNC_WAIT_EX` | 20001 | `lc_async_wait_ex` | `lightc/async.h` |
+| `LC_HAS_ASYNC_SUBMIT_SEND` | 20001 | `lc_async_submit_send` | `lightc/async.h` |
+| `LC_HAS_ASYNC_SUBMIT_RECEIVE` | 20001 | `lc_async_submit_receive` | `lightc/async.h` |
+| `LC_HAS_FORMAT_LENGTH` | 20001 | `lc_format_length` | `lightc/format.h` |
+| `LC_HAS_SOCKET_OPEN` | 20001 | `lc_socket_open` | `lightc/socket.h` |
+| `LC_HAS_SOCKET_ACCEPT_FLAGS` | 20001 | `lc_socket_accept_flags` | `lightc/socket.h` |
+| `LC_HAS_SOCKET_GET_OPTION` | 20001 | `lc_socket_get_option` | `lightc/socket.h` |
+| `LC_HAS_SOCKET_SET_OPTION` | 20001 | `lc_socket_set_option` | `lightc/socket.h` |
+| `LC_HAS_SOCKET_SEND_TO_SOCKADDR` | 20001 | `lc_socket_send_to_sockaddr` | `lightc/socket.h` |
+| `LC_HAS_SOCKET_RECEIVE_FROM_SOCKADDR` | 20001 | `lc_socket_receive_from_sockaddr` | `lightc/socket.h` |
+| `LC_HAS_GETSOCKNAME` | 20001 | `lc_kernel_getsockname` | `lightc/syscall.h` |
+| `LC_HAS_CLOCK_SLEEP` | 20001 | `lc_kernel_clock_sleep` | `lightc/syscall.h` |
+| `LC_HAS_TIME_NOW_NS` | 20001 | `lc_time_now_ns` | `lightc/time.h` |
+| `LC_HAS_TIME_SLEEP_UNTIL` | 20001 | `lc_time_sleep_until` | `lightc/time.h` |
+| `LC_HAS_LIO_LOOP_ERROR` | 20001 | `lio_loop_error` | `lightio/lightio.h` |
+
+## For programs with helpers of their own {#own-helpers}
+
+Where an addition does what a program carried itself before lightc had it, a checklist for moving to lightc's, with the macro that tells whether the lightc a program is built with has it:
+
+| The program's own | lightc 0.2.0-rc3 | Test |
+|---|---|---|
+| Its own capget and capset, with copies of `struct __user_cap_header_struct`, `struct __user_cap_data_struct` and the capability numbers | `lc_kernel_capget` and `lc_kernel_capset` on `lc_cap_header` and `lc_cap_data`, with `LC_CAPABILITY_VERSION_3`, `LC_CAPABILITY_U32S_3`, `CAP_TO_INDEX`, `CAP_TO_MASK` and `CAP_CHOWN` to `CAP_CHECKPOINT_RESTORE`. | `LC_HAS_CAPABILITIES` |
+| Its own geteuid, getgid and getegid | `lc_kernel_geteuid`, `lc_kernel_getgid` and `lc_kernel_getegid`, each a `uint32_t`. | `LC_HAS_GETEUID`, `LC_HAS_GETGID`, `LC_HAS_GETEGID` |
+| Copies of prctl's options and seccomp's modes | `PR_*` and `SECCOMP_MODE_*` under the kernel's names, for `lc_kernel_prctl`. | `#ifndef PR_CAP_AMBIENT` |
+| Signal numbers it named itself, such as SIGKILL, SIGCHLD or SIGWINCH | `LC_SIGKILL`, `LC_SIGCHLD`, `LC_SIGWINCH` and the rest of 1 to 31. | `#ifndef LC_SIGCHLD` |
+| Its own fsetxattr, fgetxattr, flistxattr and fremovexattr, and the `XATTR_*` flags | `lc_kernel_fsetxattr`, `lc_kernel_fgetxattr`, `lc_kernel_flistxattr` and `lc_kernel_fremovexattr`, `XATTR_CREATE` and `XATTR_REPLACE`. The path forms are not wrapped: open the file and use these. | `LC_HAS_FXATTR` |
+| A copy of the kernel's `struct termios` and `struct winsize`, and of the terminal requests and bits | `lc_termios` and `lc_winsize`, whose fields are named in full, as [Types](#types) gives, with `TCGETS`, `TCSETS`, `TIOCGWINSZ`, `TIOCSWINSZ`, `TIOCSCTTY`, `TIOCSPTLCK` and `TIOCGPTPEER` for `lc_kernel_device_control`. The C library's `struct termios`, of 60 bytes, is not the kernel's: the kernel reads and writes only its first 36. | `LC_HAS_TERMIOS` |
+| Its own count of the CPUs it may use, from sched_getaffinity, `/proc` or the online CPUs | `lc_cpu_count_available()`, which counts the affinity mask, as `taskset` and a cpuset narrow it, and `lc_kernel_sched_getaffinity`, `lc_kernel_sched_setaffinity` and `lc_kernel_getcpu`. | `LC_HAS_CPU_AFFINITY`, `LC_HAS_GETCPU` |
+| Its own sort, such as a top-down heapsort | `lc_sort(base, count, size, compare, context)`, with an `lc_sort_compare` that also takes the context: a top-down heapsort becomes one call of it, in the same order, ties included. For a stable order, compare indexes when the keys are equal. | `LC_HAS_SORT` |
+| Its own log rotation: open the new file, `lc_log_set_output`, close the old | `lc_log_reopen(path)`, which loses no line. | `LC_HAS_LOG_REOPEN` |
+| Its own bpf call, its parts of `union bpf_attr`, `struct bpf_insn` and the `BPF_*` names | `lc_kernel_bpf` with `lc_bpf_prog_load` and `lc_bpf_prog_attach`, each passed with its `sizeof`; `lc_bpf_insn`, whose `registers` byte `LC_BPF_REGISTERS(dst, src)` makes; and `lc_bpf_cgroup_dev_ctx`. | `LC_HAS_BPF` |
+| Its own tables of both arches' syscall numbers, for a seccomp filter | `<lightc/syscall_table.h>`, with `AUDIT_ARCH_*`. | `__has_include(<lightc/syscall_table.h>)` |
+| Its own definitions of libgcc's `__truncsfhf2`, `__popcountdi2` and the like, to link a conversion or a popcount | Nothing: remove them, as `liblightc.a` defines them. | none |
+| Its own `mm_malloc.h`, or flags of its own, to include `<immintrin.h>` without the C library | `lightc.pc`'s Cflags, which name `include/lightc/compat/`. | `pkg-config --variable=compatdir lightc` |
+| A wait for the heap to give memory back, or a restart to get it back | `lc_heap_collect()`, then `lc_heap_trim(0)`, on each thread that allocated. | `LC_HAS_HEAP_TRIM` |
+
+A program that never takes a spinlock or a heap lock from two threads at once makes no `futex` call for them, and one that never logs a control byte sees no change in its log.
+
+## Kernel {#kernel}
+
+lightc 0.2.0 still needs Linux 5.10 or later, and every call and constant rc3 adds is in 5.10: `TIOCGPTPEER` came in 4.13, cgroup device programs and the fields of `lc_bpf_prog_load` in 4.15, and `CAP_CHECKPOINT_RESTORE`, the last capability lightc names, in 5.9. A later kernel may know more capabilities, which `/proc/sys/kernel/cap_last_cap` gives, and `PR_CAPBSET_READ` answers `-EINVAL` past the last it knows. Loading a device program needs `CAP_BPF` or `CAP_SYS_ADMIN` in the initial user namespace, and qemu-user answers `bpf` with `ENOSYS`. `lc_probe_kernel` tests the same features as in rc2. [Cgroup device programs](contracts.html#bpf) in the contracts gives the rest.
+
+## Building and testing {#build}
+
+- **Run `./configure` again.** ninja does not regenerate `build.ninja`, and one written by rc2 makes a `liblightc.a` without `compiler_rt.o` and `sort.o`, so that `lc_sort` and the compiler's helpers do not link with it; it also has none of the new suites, `test_compiler_rt`, `test_sort` and `test_bpf`, and no `torture` target.
+- **Run `ninja install` again.** It installs `<lightc/sort.h>` and `<lightc/syscall_table.h>`, copies `include/compat/` to `include/lightc/compat/`, and writes a `lightc.pc` with the variable `compatdir` and Cflags that begin with `-I${compatdir}` ([above](#compat)).
+- **`test_bpf`'s six tests that need root skip as any other user**, with `SKIP: needs root:`; its four others run, so the suite does not fail the run. CI runs it again under `sudo` on the native jobs, where none may skip. `test_syscall`'s pty tests skip where there is no `/dev/ptmx`, and its extended-attribute test where the filesystem of `build/` keeps no `user.` attributes.
+- **`ninja regress` gates six more programs**, those of the heap defects fixed above, which were pending in rc2 and fail before their fixes. Under qemu-user, where VmRSS and page faults are the emulator's, some of their guards skip, as `ci/qemu-skips.txt` counts.
+- **`ninja torture`** runs the new torture programs for `LIGHTC_TORTURE_SECONDS`, by default 12 s of `tests/torture_sync.c`, which runs `lc_spinlock`, `lc_mutex`, `lc_condvar`, `lc_rwlock`, `lc_barrier` and `lc_once` from up to four threads under checks of what each promises, and one pass of each heap lifecycle program; neither `ninja test` nor `ninja stress` runs them. A nightly workflow runs `torture_sync` for an hour and each lifecycle program for ten minutes, on x86_64 and on a native arm64 runner, in release and debug builds, on the newest release candidate.
+- **`build/math-sweep` sweeps the compiler's helpers** after the math functions, bit for bit, and a nightly workflow runs the whole sweep on both arches.
+- **`tests/test.h` is unchanged since rc2**, so a program built on a copy of it needs no change for rc3.
+
+## How this page was made {#method}
+
+`sh tools/api-snapshot.sh -o api/v0.2.0-rc3` writes the snapshot of 0.2.0-rc3, and `diff -r api/v0.2.0-rc2 api/v0.2.0-rc3` gives 327 changed lines in the six files that both snapshots hold: 18 in `symbols.txt`, 27 in `decls.txt`, 44 in each of `layout-x86_64.txt` and `layout-aarch64.txt`, 108 in `index.md` and 86 in `syscalls.tsv`. Of them 45 are removed, all rows of `index.md`. Each removed line is on this page word for word, and each added one by name: the symbol, the declaration, the struct and each of its fields, the function of the row, and for a function its new system call on one line with it. A script checked it, and a `-dM` diff of every public header of both releases, on both arches, gave the macros; each new macro is on this page by name, and each `LC_SYS_*` by its call and its value. Each has an entry above: [the names](#clashes), [the layouts](#layouts), [the system calls](#syscalls), [the functions](#functions), [the types](#types), [the macros](#macros), [the SYS_ numbers](#sys-numbers), [both arches' numbers](#syscall-table) and [the LC_HAS_ macros](#feature-macros).
+
+## The rows of api/index.md that changed {#index-rows}
+
+These are the 45 rows of `api/index.md` of 0.2.0-rc2 that rc3 changed, as they were. `api/index.md` gives the rows of rc3, and [System calls](#syscalls) what changed in them.
+
+| Function | Header | Signature | Purpose | Errors | Layer | Syscalls | Clone-safe |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `lc_async_ring_create` | `lightc/async.h` | `[[nodiscard]] lc_result_ptr lc_async_ring_create(uint32_t queue_size);` | Create an async I/O ring with the given queue depth. | `.error` | module | x86_64: arch_prctl close exit_group getpid gettid io_uring_setup madvise mmap munmap write; aarch64: close exit_group getpid gettid io_uring_setup madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_async_ring_destroy` | `lightc/async.h` | `void lc_async_ring_destroy(lc_async_ring *ring);` | Destroy the ring and free all resources. | — | module | x86_64: arch_prctl close exit_group getpid gettid madvise mmap munmap write; aarch64: close exit_group getpid gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_coroutine_create` | `lightc/coroutine.h` | `lc_coroutine *lc_coroutine_create(lc_scheduler *sched, lc_coroutine_func func, void *arg);` | Create a new coroutine in the scheduler. | — | module | x86_64: arch_prctl gettid mmap mprotect munmap; aarch64: gettid mmap mprotect munmap, and what its callbacks make | no: takes the address of heap_local_table_lock, through lc_heap_tls_slots |
+| `lc_coroutine_yield` | `lightc/coroutine.h` | `void lc_coroutine_yield(void);` | Yield control to the next ready coroutine of the running scheduler. | — | module | x86_64: arch_prctl gettid mmap; aarch64: gettid mmap | no: takes the address of heap_local_table_lock, through lc_heap_tls_slots |
+| `lc_scheduler_create` | `lightc/coroutine.h` | `lc_scheduler lc_scheduler_create(void);` | Initialize a scheduler with default capacity (LC_MAX_COROUTINES). | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_scheduler_create_with_capacity |
+| `lc_scheduler_create_with_capacity` | `lightc/coroutine.h` | `lc_scheduler lc_scheduler_create_with_capacity(uint32_t max_coroutines);` | Initialize a scheduler with a custom coroutine capacity. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate_zeroed |
+| `lc_scheduler_destroy` | `lightc/coroutine.h` | `void lc_scheduler_destroy(lc_scheduler *sched);` | Destroy a scheduler and free all coroutine stacks. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_scheduler_run` | `lightc/coroutine.h` | `void lc_scheduler_run(lc_scheduler *sched);` | Run all coroutines until they all finish. | — | module | x86_64: arch_prctl gettid mmap; aarch64: gettid mmap | no: takes the address of heap_local_table_lock, through lc_heap_tls_slots |
+| `lc_heap_allocate` | `lightc/heap.h` | `[[nodiscard, gnu::hot]] lc_result_ptr lc_heap_allocate(size_t size);` | Allocate `size` bytes. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock |
+| `lc_heap_allocate_zeroed` | `lightc/heap.h` | `[[nodiscard, gnu::hot]] lc_result_ptr lc_heap_allocate_zeroed(size_t size);` | Allocate `size` bytes, zero-filled. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_heap_free` | `lightc/heap.h` | `[[gnu::hot]] void lc_heap_free(void *ptr);` | Free a heap allocation. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock |
+| `lc_heap_get_stats` | `lightc/heap.h` | `void lc_heap_get_stats(lc_heap_stats *stats);` | Collect current heap statistics (zeroes struct when LC_STATS=0). | — | module | none | no: takes the address of large_cache_lock |
+| `lc_heap_reallocate` | `lightc/heap.h` | `[[nodiscard, gnu::hot]] lc_result_ptr lc_heap_reallocate(void *ptr, size_t new_size);` | Resize an allocation. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_heap_tls_slots` | `lightc/heap.h` | `void **lc_heap_tls_slots(void);` | Return per-thread TLS slot array (used by lc_tls_get/set). | — | module | x86_64: arch_prctl gettid mmap; aarch64: gettid mmap | no: takes the address of heap_local_table_lock, in get_local |
+| `lc_directory_walk` | `lightc/io.h` | `[[nodiscard]] lc_result lc_directory_walk(int32_t dirfd, const char *path, int32_t flags, lc_directory_walk_fn visit, void *arg);` | Walk the tree at path, relative to dirfd, calling visit(entry, arg) for the directory and each entry below it, depth first, and never following a symlink. | `.error` | module | x86_64: arch_prctl close exit_group getdents64 gettid madvise mmap munmap openat statx write; aarch64: close exit_group getdents64 gettid madvise mmap munmap openat statx write, and what its callbacks make | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_file_read_all` | `lightc/io.h` | `[[nodiscard]] lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_size);` | Read an entire file into a heap-allocated buffer, up to EOF: the size the file reports is not trusted, so /proc and /sys files, and files that grow or shrink meanwhile, read whole. | `.error` | module | x86_64: arch_prctl close exit_group gettid lseek madvise mmap munmap openat read write; aarch64: close exit_group gettid lseek madvise mmap munmap openat read write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_reader_create` | `lightc/io.h` | `lc_reader lc_reader_create(int32_t fd, size_t buffer_size);` | Create a buffered reader for the given file descriptor. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_reader_destroy` | `lightc/io.h` | `void lc_reader_destroy(lc_reader *reader);` | Destroy a reader, freeing the buffer. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_writer_create` | `lightc/io.h` | `lc_writer lc_writer_create(int32_t fd, size_t buffer_size);` | Create a buffered writer for the given file descriptor. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_writer_destroy` | `lightc/io.h` | `[[nodiscard]] lc_result lc_writer_destroy(lc_writer *writer);` | Destroy a writer, flushing any remaining data and freeing the buffer. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_library_close` | `lightc/library.h` | `void lc_library_close(lc_library *lib);` | Unload the library and free resources. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write, and what its callbacks make | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_library_open` | `lightc/library.h` | `[[nodiscard]] lc_result_ptr lc_library_open(const char *path);` | Load a shared library (.so file). | `.error` | module | x86_64: arch_prctl close exit_group gettid lseek madvise mmap mprotect munmap openat read write; aarch64: close exit_group gettid lseek madvise mmap mprotect munmap openat read write, and what its callbacks make | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_log_commit` | `lightc/log.h` | `void lc_log_commit(lc_log_entry *entry);` | Write the log entry as one line, with one syscall (see above). | — | module | clock_gettime gettid write writev | yes |
+| `lc_kernel_clone` | `lightc/syscall.h` | `lc_sysret lc_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), void *arg);` | Clone a new process with the given flags and stack. | `-errno` | kernel | clone exit_group gettid madvise munmap rt_sigprocmask write, and what its callbacks make | no: takes the address of tls_null_sentinel, in lc_heap_tls_sentinel |
+| `lc_kernel_fork` | `lightc/syscall.h` | `lc_sysret lc_kernel_fork(void);` | Fork the current process. | `-errno` | kernel | clone exit_group gettid madvise munmap rt_sigprocmask write, and what its callbacks make | no: takes the address of atfork_published, in fork_prepare |
+| `lc_spinlock_acquire` | `lightc/thread.h` | `void lc_spinlock_acquire(lc_spinlock *lock);` | Wait until the lock is acquired. | — | module | none | yes |
+| `lc_spinlock_release` | `lightc/thread.h` | `void lc_spinlock_release(lc_spinlock *lock);` | Release the lock. | — | module | none | yes |
+| `lc_thread_create` | `lightc/thread.h` | `[[nodiscard]] lc_result lc_thread_create(lc_thread *thread, lc_thread_func func, void *arg);` | Create a new thread running func(arg), on a stack of LC_DEFAULT_STACK_SIZE, as lc_thread_create_with_stack makes one. | `.error` | module | x86_64: arch_prctl clone exit exit_group gettid madvise mmap mprotect munmap rt_sigprocmask sigaltstack write; aarch64: clone exit exit_group gettid madvise mmap mprotect munmap rt_sigprocmask sigaltstack write, and what its callbacks make | no: takes the address of thread_generation, through lc_thread_create_with_stack |
+| `lc_thread_create_with_stack` | `lightc/thread.h` | `[[nodiscard]] lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, void *arg, size_t stack_size);` | Create a new thread with a custom stack size. | `.error` | module | x86_64: arch_prctl clone exit exit_group gettid madvise mmap mprotect munmap rt_sigprocmask sigaltstack write; aarch64: clone exit exit_group gettid madvise mmap mprotect munmap rt_sigprocmask sigaltstack write, and what its callbacks make | no: takes the address of thread_generation |
+| `lc_tls_get` | `lightc/thread.h` | `void *lc_tls_get(lc_tls_key key);` | Get per-thread value for a key. | — | module | x86_64: arch_prctl gettid mmap; aarch64: gettid mmap | no: takes the address of heap_local_table_lock, through lc_heap_tls_slots |
+| `lc_tls_set` | `lightc/thread.h` | `void lc_tls_set(lc_tls_key key, void *value);` | Set per-thread value for a key. | — | module | x86_64: arch_prctl gettid mmap; aarch64: gettid mmap | no: takes the address of heap_local_table_lock, through lc_heap_tls_slots |
+| `lc_array_destroy` | `lightdata/array.h` | `void lc_array_destroy(lc_array *arr);` | Free the array's buffer. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_array_insert` | `lightdata/array.h` | `[[nodiscard]] lc_result_ptr lc_array_insert(lc_array *arr, size_t index, const void *element);` | Insert element at index, shifting others right. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_array_reserve |
+| `lc_array_push` | `lightdata/array.h` | `[[nodiscard]] lc_result_ptr lc_array_push(lc_array *arr, const void *element);` | Add element to the end. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_array_reserve |
+| `lc_array_reserve` | `lightdata/array.h` | `[[nodiscard]] lc_result lc_array_reserve(lc_array *arr, size_t min_capacity);` | Ensure capacity for at least `min_capacity` elements. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_reallocate |
+| `lc_hashmap_destroy` | `lightdata/hashmap.h` | `void lc_hashmap_destroy(lc_hashmap *map);` | Free the map's entries. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_hashmap_remove` | `lightdata/hashmap.h` | `void *lc_hashmap_remove(lc_hashmap *map, const char *key);` | Remove a key. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_hashmap_set` | `lightdata/hashmap.h` | `[[nodiscard]] lc_result lc_hashmap_set(lc_hashmap *map, const char *key, void *value);` | Set a key-value pair. | `.error` | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_ringbuf_create` | `lightdata/ringbuf.h` | `lc_ringbuf lc_ringbuf_create(size_t element_size, size_t min_capacity);` | Create ring buffer. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_ringbuf_destroy` | `lightdata/ringbuf.h` | `void lc_ringbuf_destroy(lc_ringbuf *ring);` | Free the buffer. | — | module | x86_64: arch_prctl exit_group gettid madvise mmap munmap write; aarch64: exit_group gettid madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lio_loop_create` | `lightio/lightio.h` | `lio_loop *lio_loop_create(void);` | Create an event loop with its own io_uring ring, and an eventfd by which lio_loop_stop wakes it. | — | module | x86_64: arch_prctl close eventfd2 exit_group getpid gettid io_uring_setup madvise mmap munmap write; aarch64: close eventfd2 exit_group getpid gettid io_uring_setup madvise mmap munmap write | no: takes the address of large_cache_lock, through lio_loop_create_ex |
+| `lio_loop_create_ex` | `lightio/lightio.h` | `[[nodiscard]] lc_result_ptr lio_loop_create_ex(void);` | Create an event loop as lio_loop_create does, and say why one cannot be made, where lio_loop_create returns NULL. | `.error` | module | x86_64: arch_prctl close eventfd2 exit_group getpid gettid io_uring_setup madvise mmap munmap write; aarch64: close eventfd2 exit_group getpid gettid io_uring_setup madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lio_loop_destroy` | `lightio/lightio.h` | `void lio_loop_destroy(lio_loop *loop);` | Destroy the loop and free what it holds. | — | module | x86_64: arch_prctl clock_gettime close exit_group getpid gettid io_uring_enter madvise mmap munmap shutdown write; aarch64: clock_gettime close exit_group getpid gettid io_uring_enter madvise mmap munmap shutdown write | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lio_loop_run` | `lightio/lightio.h` | `void lio_loop_run(lio_loop *loop);` | Run the loop until lio_loop_stop, or until io_uring fails with an error it cannot wait out, such as EBADF; lio_loop_error then gives the errno. | — | module | x86_64: arch_prctl close gettid io_uring_enter mmap mprotect munmap write; aarch64: close gettid io_uring_enter mmap mprotect munmap write, and what its callbacks make | no: takes the address of heap_local_table_lock, through lc_heap_tls_slots |
+| `lio_loop_run_threaded` | `lightio/lightio.h` | `[[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);` | Run the loop's listener on thread_count worker threads until lio_loop_stop, and return how many started. | `.error` | module | x86_64: arch_prctl clock_gettime clone close eventfd2 exit exit_group futex getpid gettid io_uring_enter io_uring_setup madvise mmap mprotect munmap read rt_sigprocmask shutdown sigaltstack write; aarch64: clock_gettime clone close eventfd2 exit exit_group futex getpid gettid io_uring_enter io_uring_setup madvise mmap mprotect munmap read rt_sigprocmask shutdown sigaltstack write, and what its callbacks make | no: takes the address of large_cache_lock, through lio_loop_create_ex |
+
+{.source}
+`CHANGELOG.md` gives every change and fix of 0.2.0-rc3. [Migrating to 0.2.0-rc2](migration-0.2.0-rc2.html) gives the changes from 0.2.0-rc1, and [Migrating to 0.2.0-rc1](migration-0.2.0-rc1.html) those from 0.1.1. [Contracts](contracts.html) gives what a program can count on.
