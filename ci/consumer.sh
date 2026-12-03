@@ -21,7 +21,7 @@
 #   - a call to a deprecated function, lc_socket_create, must warn, with the
 #     message that names its replacement, and still build;
 #   - a program that tests #if LC_HAS_SOCKET_OPEN and keeps its own copy
-#     of the call otherwise, as lightbox does, must see the macro through
+#     of the call otherwise, for an older lightc, must see the macro through
 #     <lightc/socket.h> alone, as 20001, the number of 0.2.0-rc1 that it
 #     keeps for good, and build with -Wundef -Werror, take the branch that
 #     calls lc_socket_open, and run; one that includes <lightc/version.h>
@@ -37,12 +37,12 @@
 #     the heap's TLS sentinel as a weak reference (nm type w),
 #     and on aarch64, where _start needs no heap.o, the program's link map
 #     must have neither heap.o nor thread.o. It must run and exit 0.
-#   - a program that forks, clones and execs but never uses the lifecycle,
-#     as lightbox does, must link no lifecycle.o, on every arch: process.o
-#     must name the lifecycle's fork hook and the signals its shutdown
-#     setup blocked as weak references (nm type w). lifecycle.o must name
-#     the thread module's count of live threads as one too, so that on
-#     aarch64 a program that uses lc_atexit, lc_lifecycle_shutdown_fd and
+#   - a program that forks, clones and execs but never uses the lifecycle
+#     must link no lifecycle.o, on every arch: process.o must name the
+#     lifecycle's fork hook and the signals its shutdown setup blocked as
+#     weak references (nm type w). lifecycle.o must name the thread
+#     module's count of live threads as one too, so that on aarch64 a
+#     program that uses lc_atexit, lc_lifecycle_shutdown_fd and
 #     lc_exit_by_signal but no thread links no thread.o; it must run its
 #     exit handler and end by the SIGTERM it reads from its fd.
 #   - the intrinsics headers, <immintrin.h>, <x86intrin.h> and <cpuid.h> on
@@ -329,8 +329,9 @@ echo "ok: a call to lc_socket_create warns that it is deprecated, and builds"
 
 # --- A feature macro: LC_HAS_SOCKET_OPEN picks lightc's call over a copy ---
 
-# The copy stands for lightbox's own: the branch is taken by the macro, so
-# a lightc without lc_socket_open would build the copy instead.
+# The copy stands for a program's own, kept for an older lightc: the branch
+# is taken by the macro, so a lightc without lc_socket_open would build the
+# copy instead.
 cat > "$work/feature.c" << 'EOF'
 #include <lightc/socket.h>
 

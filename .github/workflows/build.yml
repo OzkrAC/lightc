@@ -707,10 +707,10 @@ jobs:
             echo "::warning title=Tiny hello size::build/ holds no aarch64 tiny build/hello"
           fi
           exit 0
-      # lightbox still configures lightc with ARCH set. ARCH must equal CC's
-      # target arch: lightbox's line builds, and an ARCH that names another
-      # arch stops configure.
-      - name: Configure with ARCH, as lightbox does
+      # configure still takes ARCH, which a build may set beside CC and AR.
+      # ARCH must equal CC's target arch: such a line for aarch64 builds,
+      # and an ARCH that names another arch stops configure.
+      - name: Configure with ARCH equal to CC's arch, and refuse another
         run: |
           ./configure clean
           ARCH=aarch64 CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar ./configure release

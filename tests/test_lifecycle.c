@@ -1664,7 +1664,7 @@ static void test_fork_and_clone_children_start_with_the_signals_unblocked(void) 
     TEST_ASSERT_EQ(atomic_load(&shut->masks[2]) & (SHUTDOWN_BITS | usr1), sig_bit(LC_SIGTERM) | usr1);
 }
 
-/* Without the setup, as in lightbox, which never calls it, a fork's and a
+/* Without the setup, as in a program that never calls it, a fork's and a
  * clone's child keep the caller's mask, the shutdown signals blocked by
  * the program among it. */
 static void test_without_the_setup_children_keep_the_mask(void) {

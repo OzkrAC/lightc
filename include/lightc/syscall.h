@@ -1564,8 +1564,8 @@ typedef struct {
  * not leave. It needs CAP_SYS_CHROOT in the caller's user namespace, so the
  * first process of a new user namespace may, and others get -EPERM. The
  * current directory stays where it was, outside the new root too, so a
- * container's setup does as lightbox does: lc_kernel_fchdir to the new
- * root, lc_kernel_chroot("."), then lc_kernel_chdir("/"). The threads that
+ * container's setup makes three calls: lc_kernel_fchdir to the new root,
+ * lc_kernel_chroot("."), then lc_kernel_chdir("/"). The threads that
  * lc_thread_create starts share the root, so it changes theirs too.
  */
 [[nodiscard]] static inline lc_sysret lc_kernel_chroot(const char *path) {

@@ -793,8 +793,8 @@ static void test_ifreq_reads_flags(void) {
 /* --- In a network namespace of the sandbox's --- */
 
 /* RTM_NEWLINK of a veth pair, name and peer; with peer_pid > 0, the peer
- * goes to that process's network namespace, as lightbox's does to the
- * container's. */
+ * goes to that process's network namespace, as a container runtime's goes
+ * to the container's. */
 static lc_result veth_add(int32_t fd, const char *name, const char *peer, int32_t peer_pid) {
     lc_netlink_builder b;
     lc_ifinfomsg ifi = { 0 };
@@ -901,7 +901,7 @@ static lc_result address_find(int32_t fd, int32_t index, address_info *a) {
 }
 
 /* What on_route finds: the interface and gateway of the main table's
- * default route, as lightbox's rtnl_default_route_index reads it. */
+ * default route. */
 typedef struct {
     int32_t index;
     uint8_t gateway[4];
@@ -937,8 +937,8 @@ static lc_result default_route_find(int32_t fd, route_info *route) {
 }
 
 /* Gives an interface its address and its default route through gateway,
- * once it is up, as lightbox's container_interface_up does, and checks
- * each by reading it back. */
+ * once it is up, as a container runtime sets up a container's interface,
+ * and checks each by reading it back. */
 static void configure_interface(int32_t fd, const char *name, const uint8_t address[4], const uint8_t gateway[4]) {
     link_info l;
     TEST_REQUIRE_OK(link_get(fd, name, &l));
@@ -1024,10 +1024,10 @@ static void test_veth_pair_up_with_an_address(void) {
     SANDBOX_RUN(veth_body, NULL, SANDBOX_DENY_SETGROUPS);
 }
 
-/* lightbox's way: the host's end in this namespace, the peer moved into a
- * child's by IFLA_NET_NS_PID, and the child, in its own namespace, sets
- * its end up and gives it an address and a default route. Each side
- * waits for what the other has done, through two pipes. */
+/* A container runtime's way: the host's end in this namespace, the peer
+ * moved into a child's by IFLA_NET_NS_PID, and the child, in its own
+ * namespace, sets its end up and gives it an address and a default route.
+ * Each side waits for what the other has done, through two pipes. */
 static int32_t read_byte(int32_t fd) {
     char c = 0;
     return lc_kernel_read_retry(fd, &c, 1) == 1 ? c : -1;
@@ -1134,9 +1134,9 @@ static lc_result port_get(int32_t fd, const char *name, port_info *p) {
     return lc_netlink_request(fd, &b, reply, sizeof reply, on_port, p);
 }
 
-/* lightbox's bridge: a bridge made, a veth end given an alias and the
- * bridge as its master in one request, then isolated as the bridge's
- * port, each read back from the kernel's RTM_GETLINK. */
+/* A container runtime's bridge: a bridge made, a veth end given an alias
+ * and the bridge as its master in one request, then isolated as the
+ * bridge's port, each read back from the kernel's RTM_GETLINK. */
 static void bridge_body(void *arg) {
     (void)arg;
     int32_t fd = own_network();

@@ -687,7 +687,7 @@ static void test_duration_overflows_in_its_unit(void) {
 }
 
 static void test_duration_range(void) {
-    /* lightbox's: above 0, and at most 365 days. */
+    /* A caller's range: above 0, and at most 365 days. */
     int64_t year = (int64_t)365 * 86400 * 1000;
     TEST_ASSERT(duration_gives(T("1ms"), 1, year, 0, 1));
     TEST_ASSERT(duration_gives(T("0"), 1, year, LC_ERR_RANGE, 0));
@@ -856,8 +856,8 @@ static void test_has_control_every_byte(void) {
     TEST_ASSERT_EQ(wrong, (size_t)0);
 }
 
-/* As lightbox's has_control_chars: tab and newline count, and so does a
- * NUL, which text with a length can hold. */
+/* Tab and newline count as control characters, and so does a NUL, which
+ * text with a length can hold. */
 static void test_has_control_tab_newline_and_nul(void) {
     TEST_ASSERT(has_control(T("\t")));
     TEST_ASSERT(has_control(T("\n")));

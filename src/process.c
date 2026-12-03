@@ -22,10 +22,10 @@
  * never allocates links no heap.o for them, and then none runs: a fork or
  * clone then touches no state of the library but the program's hooks. On
  * x86_64 _start links heap.o in every program, so there the heap's hooks
- * always run; on aarch64 a program that allocates nothing, such as
- * lightbox there, links neither heap.o nor thread.o. lc_atfork references
- * nothing outside this file but inline system calls, so it links nothing
- * more into a program that forks.
+ * always run; on aarch64 a program that allocates nothing links neither
+ * heap.o nor thread.o. lc_atfork references nothing outside this file but
+ * inline system calls, so it links nothing more into a program that
+ * forks.
  *
  * The child's hook of the library has a third part, the lifecycle's
  * (src/lifecycle.c), after the heap's and the thread module's: it hands an
@@ -34,9 +34,9 @@
  * lc_lifecycle_shutdown_fd blocked, so that the child starts with the mask
  * from before that block. lc_kernel_execute unblocks those too, before the
  * execve. Both reach the lifecycle through weak references, so a program
- * that never uses it, as lightbox does not, links no lifecycle.o, and its
- * forks and execs make no system call more and leave its mask alone. None
- * of this takes a slot of lc_atfork.
+ * that never uses it links no lifecycle.o, and its forks and execs make no
+ * system call more and leave its mask alone. None of this takes a slot of
+ * lc_atfork.
  *
  * lc_syscall5(SYS_clone, ...) stays the raw clone, which runs no hook: its
  * child may call only the clone-safe functions of api/index.md.
@@ -58,8 +58,8 @@
 
 /* The lifecycle's fork hook and the signals its shutdown setup blocked, in
  * lifecycle.c: src/lifecycle_internal.h. A program that never uses the
- * lifecycle, such as lightbox, links no lifecycle.o for them: its forks
- * run no such hook, and lc_kernel_execute makes the execve alone. */
+ * lifecycle links no lifecycle.o for them: its forks run no such hook, and
+ * lc_kernel_execute makes the execve alone. */
 [[gnu::weak]] void lc_lifecycle_fork_child(void);
 [[gnu::weak]] uint64_t lc_lifecycle_blocked_signals(void);
 

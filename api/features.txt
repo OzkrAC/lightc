@@ -1,7 +1,7 @@
 # api/features.txt: the LC_HAS_ feature macros of <lightc/version.h>, and
 # what each covers. A program tests one, as #ifdef LC_HAS_PIDFD, to know that
 # the lightc it is built with has every function and type on the macro's
-# line, as lightbox does before it deletes its own copy of a call.
+# line, as one that keeps its own copy of a call does before it deletes it.
 #
 # This file is a source, written by hand. tools/api-snapshot.sh reads it,
 # fails when it does not hold, as below, and writes from it api/ADDED.md,

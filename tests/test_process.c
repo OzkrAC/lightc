@@ -578,7 +578,7 @@ static void test_sigterm_through_the_pidfd_stops_a_child_gracefully(void) {
 }
 
 /* lc_kernel_pidfd_send_signal with an lc_queued_signal sends a value with
- * the signal, as lightbox's stop sends init the seconds it may take: the
+ * the signal, as a container's stop can send init the seconds it may take: the
  * child's handler sees SI_QUEUE, the sender's pid and uid, and the value,
  * and exits with the value if all three are as sent. */
 static int32_t sender_pid;
@@ -882,7 +882,7 @@ static void test_wait_fd_on_a_childs_pidfd(void) {
 }
 
 /*
- * lightbox's stop is not the parent of the container's init, so it can
+ * A process that stops a container but is not the parent of its init can
  * neither reap init nor wait for it with lc_process_wait: it waits on
  * init's pidfd with lc_wait_fd. Here the test's process stops a
  * grandchild so. A child forks the grandchild, which waits on a pipe that

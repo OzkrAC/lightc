@@ -358,8 +358,8 @@ static void test_read_write_retry_eintr(void) {
 /* ===== Terminals: a pseudo-terminal from /dev/ptmx =====
  *
  * Each test opens a pty's master from /dev/ptmx, unlocks its peer with
- * TIOCSPTLCK and opens the peer from the master with TIOCGPTPEER, as
- * lightbox gives a command its terminal. A new peer has the kernel's
+ * TIOCSPTLCK and opens the peer from the master with TIOCGPTPEER, as a
+ * container runtime gives a command its terminal. A new peer has the kernel's
  * modes for one: canonical, with echo. Where there is no /dev/ptmx, or no
  * devpts at /dev/pts beside it, as in some containers, the open gives
  * -ENOENT or -ENODEV and the test skips. GitHub's runners are virtual
@@ -374,7 +374,7 @@ static void test_read_write_retry_eintr(void) {
 #define PTMX_PATH         "/dev/ptmx"
 #define PTY_WAIT_SECONDS  2
 
-/* The flags lightbox opens a peer with, as TIOCGPTPEER takes them. */
+/* The flags of a peer opened for a command, as TIOCGPTPEER takes them. */
 #define PTY_PEER_FLAGS  ((void *)(uintptr_t)(O_RDWR | O_NOCTTY | O_CLOEXEC))
 
 /* Open a pty's master, or give the open's error. */
@@ -559,7 +559,7 @@ static void test_pty_echo_and_window_size(void) {
     TEST_ASSERT_EQ(lowest_free_fd(), free_before);
 }
 
-/* ===== A raw mode, as lightbox's make_raw sets it =====
+/* ===== A raw mode, as cfmakeraw sets it =====
  *
  * The bits that cfmakeraw clears, cleared, CS8 set, and VMIN 1 and VTIME
  * 0: TCGETS gives back what TCSETS set. The peer then reads what the
@@ -994,8 +994,8 @@ static void test_memfd_exec_flags(void) {
 /* ===== lc_kernel_execveat: run a copy of this suite from a memfd =====
  *
  * The test copies the suite's own binary, a static program, which it opens
- * as /proc/self/exe, into a memfd of MFD_EXEC, seals it as lightbox seals
- * the copy of itself that it runs, and has a forked child run it with
+ * as /proc/self/exe, into a memfd of MFD_EXEC, seals it as a program seals
+ * a copy of itself that it runs, and has a forked child run it with
  * execveat and AT_EMPTY_PATH. main runs nothing but checks argv[1] and the
  * environment the copy was given, and exits with MEMFD_EXEC_STATUS when
  * both are those of the call. The memfd stays open across the exec, without
@@ -1162,7 +1162,7 @@ static void test_chroot_needs_privilege(void) {
 /* ===== lc_kernel_chroot in a user namespace =====
  *
  * The first process of a new user namespace has CAP_SYS_CHROOT there. It
- * does what lightbox does: lc_kernel_fchdir to the new root,
+ * does what a container's setup does: lc_kernel_fchdir to the new root,
  * lc_kernel_chroot("."), then lc_kernel_chdir("/"). Then "/" is the
  * directory, ".." does not leave it, and what is outside it is not found.
  * Where a user namespace cannot be made, as under qemu-user, whose threads
@@ -1560,8 +1560,8 @@ static void test_xattr_user_attributes(void) {
 /* ===== lc_statfs's flags, of tmpfs mounts in a user namespace =====
  *
  * The first process of new user and mount namespaces mounts a tmpfs with
- * each set of mount flags lightbox reads back, and statfs gives the ST_*
- * bits of each: MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC and MS_NOATIME;
+ * each of these sets of mount flags, and statfs gives the ST_* bits of
+ * each: MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC and MS_NOATIME;
  * MS_NODIRATIME with MS_STRICTATIME, which drops the relatime a mount
  * gets by default; MS_RELATIME; and no flag. Where the namespaces cannot be
  * made, the test skips, as test_chroot_in_user_namespace does. */
@@ -1614,8 +1614,8 @@ static void test_statfs_flags_of_mounts(void) {
  * reduces its other sets with lc_kernel_capset and PR_CAP_AMBIENT. Where
  * no sandbox can be made, as under qemu-user, that test skips, and so does
  * the test of PR_SET_SECCOMP, which qemu-user refuses. Last, a signal
- * queued with a value, as lightbox's stop sends init the seconds it may
- * take, arrives in an lc_queued_signal with its value and SI_QUEUE.
+ * queued with a value, as a container's stop can send init the seconds it
+ * may take, arrives in an lc_queued_signal with its value and SI_QUEUE.
  */
 
 /* The bit of capability cap in a set of all 64. */
@@ -1991,7 +1991,7 @@ static void test_capabilities_in_a_sandbox(void) {
     SANDBOX_RUN(capabilities_body, NULL, SANDBOX_DENY_SETGROUPS);
 }
 
-/* A signal queued with a value, through a pidfd as lightbox's stop sends
+/* A signal queued with a value, through a pidfd as a container's stop sends
  * it, arrives in the child with its value, the sender's pid and uid, and
  * SI_QUEUE as its code: lc_kernel_wait_for_signal takes it into an
  * lc_queued_signal, the type that sent it. The value has bits in both

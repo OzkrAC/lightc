@@ -956,8 +956,8 @@ static void test_signal_raise_default(void) {
 
 /* ===== Without lifecycle.o, fork, clone and exec keep the mask =====
  *
- * This suite never uses the lifecycle, so it links no lifecycle.o, as
- * lightbox does not: process.c's weak references to it are 0, and
+ * This suite never uses the lifecycle, so it links no lifecycle.o, like
+ * any program that does not: process.c's weak references to it are 0, and
  * lc_kernel_fork, lc_kernel_clone and lc_kernel_execute leave the mask
  * alone, the shutdown signals blocked by the program among it. The image
  * is the suite itself, re-executed with REPORT_MASK_MODE, which writes its

@@ -7,8 +7,8 @@
  * comparison orders whole elements, every byte of them, there is one
  * sorted array, and lc_sort's must be the reference's byte for byte, so a
  * key moved without the rest of its element shows. Where it orders keys
- * only, lc_sort's must be in order and hold the same elements. A copy of
- * lightbox's top-down heapsort, which lc_sort replaces, is the second
+ * only, lc_sort's must be in order and hold the same elements. A top-down
+ * heapsort, as a program may have written before lc_sort, is the second
  * reference: lc_sort must leave ties where it does.
  *
  * Each array lies in a guarded area, between canary bytes that must be
@@ -124,9 +124,9 @@ static void insertion_sort(void *base, size_t count, size_t size, lc_sort_compar
     }
 }
 
-/* lightbox's heapsort, of lightbox_tar.c's write_dir and its sift, over
- * elements of any size: top-down, comparing the element sifted with the
- * greater child at each level. */
+/* A heapsort over elements of any size, as a program may have written one
+ * before lc_sort: top-down, comparing the element sifted with the greater
+ * child at each level. */
 static void top_down_sift(unsigned char *a, size_t size, size_t root, size_t end,
                           lc_sort_compare compare, void *context) {
     for (;;) {
@@ -288,7 +288,7 @@ static void test_sorts_elements_of_any_size_at_any_alignment(void) {
 /* By keys only, so that many elements tie: the result is in order, and
  * holds the elements it was given, whatever order the ties take. That it
  * holds them is checked by sorting it and the input again by whole
- * elements, with lightbox's heapsort below, which must then agree byte
+ * elements, with the top-down heapsort below, which must then agree byte
  * for byte. */
 static void test_ties_keep_every_element(void) {
     random_state = 0x7135u;
@@ -373,9 +373,9 @@ static void test_an_index_as_tiebreak_gives_the_stable_order(void) {
 }
 
 /* The bottom-up sift finds the place the top-down one does, ties
- * included, so lc_sort leaves elements that tie in the order lightbox's
+ * included, so lc_sort leaves elements that tie in the order a top-down
  * heapsort leaves them, which switching to it then does not change. */
-static void test_ties_fall_as_in_lightbox_heapsort(void) {
+static void test_ties_fall_as_in_a_top_down_heapsort(void) {
     random_state = 0x11b0u;
     for (size_t s = 1; s < sizeof sizes / sizeof sizes[0]; s++) {
         size_t size = sizes[s];
@@ -400,9 +400,8 @@ static void test_ties_fall_as_in_lightbox_heapsort(void) {
     }
 }
 
-/* lightbox_tar.c's use: offsets of names in one text, ordered by the
- * names' bytes, with the text as the context and lc_string_compare as
- * lightbox's text_compare. */
+/* Offsets of names in one text, ordered by the names' bytes, with the
+ * text as the context and lc_string_compare as the comparison. */
 typedef struct {
     const char *text;
     uint64_t    calls;
@@ -415,7 +414,7 @@ static int32_t compare_names(const void *a, const void *b, void *context) {
     return lc_string_compare(x, lc_string_length(x), y, lc_string_length(y));
 }
 
-static void test_sorts_offsets_of_names_as_lightbox_does(void) {
+static void test_sorts_offsets_of_names_in_one_text(void) {
     static char text[1000 * 14];
     random_state = 0x7a4u;
     size_t count = 1000, at = 0;
@@ -444,7 +443,7 @@ static void test_sorts_offsets_of_names_as_lightbox_does(void) {
     TEST_ASSERT(guards_intact(sorted_area, 0, count * sizeof(uint32_t)));
     _test_print_text("  1000 names: ");
     lc_print_unsigned(TEST_FD, calls);
-    _test_print_text(" comparisons; lightbox's heapsort made ");
+    _test_print_text(" comparisons; a top-down heapsort made ");
     lc_print_unsigned(TEST_FD, reference.calls);
     _test_print_text("\n");
 }
@@ -646,8 +645,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_sorts_elements_of_any_size_at_any_alignment);
     TEST_RUN(test_ties_keep_every_element);
     TEST_RUN(test_an_index_as_tiebreak_gives_the_stable_order);
-    TEST_RUN(test_ties_fall_as_in_lightbox_heapsort);
-    TEST_RUN(test_sorts_offsets_of_names_as_lightbox_does);
+    TEST_RUN(test_ties_fall_as_in_a_top_down_heapsort);
+    TEST_RUN(test_sorts_offsets_of_names_in_one_text);
     TEST_RUN(test_nothing_to_order_reads_nothing);
     TEST_RUN(test_a_count_and_size_that_overflow_do_nothing);
     TEST_RUN(test_comparisons_within_the_bound);

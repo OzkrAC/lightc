@@ -70,7 +70,7 @@
  * with: the caller's from before the block, less what the setup of the
  * shutdown signals blocked, which lc_lifecycle_blocked_signals gives
  * through a weak reference, so that a program that never uses the
- * lifecycle, as lightbox does not, links no lifecycle.o for it.
+ * lifecycle links no lifecycle.o for it.
  */
 
 #include <lightc/memory.h>

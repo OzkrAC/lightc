@@ -57,8 +57,8 @@
  * 'f', each of them 4 random bits from lc_random_bytes.
  *
  * It writes no NUL: a string of n digits needs n + 1 bytes, and the caller
- * ends it. lightbox's random_hex(out, n), which wrote 2n digits and a NUL,
- * is lc_random_hex(out, 2 * n) and then out[2 * n] = '\0'. size may be odd:
+ * ends it. A helper that writes n random bytes as 2n digits and a NUL is
+ * lc_random_hex(out, 2 * n) and then out[2 * n] = '\0'. size may be odd:
  * it draws (size + 1) / 2 bytes, into buf itself, then turns each into two
  * digits, high bits first, from the last byte down, dropping the low bits
  * of the last byte when size is odd.

@@ -158,8 +158,8 @@ syscall fsync              74      82       1
 syscall renameat2          316     276      5
 
 # files, paths and descriptors: the lc_kernel_* wrappers of the calls that
-# lightbox made itself (<lightc/syscall.h>); fcntl is above, with the
-# processes. memfd_create came in Linux 3.17 and execveat in 3.19.
+# a program had to make itself (<lightc/syscall.h>); fcntl is above, with
+# the processes. memfd_create came in Linux 3.17 and execveat in 3.19.
 syscall fchmod             91      52       2
 syscall fchdir             81      50       1
 syscall chroot             161     51       1
@@ -172,7 +172,7 @@ syscall fstatfs            138     44       2
 syscall memfd_create       319     279      2
 syscall execveat           322     281      5
 
-# extended attributes, the fd forms that lightbox made itself
+# extended attributes, the fd forms that a program had to make itself
 # (lc_kernel_fsetxattr, lc_kernel_fgetxattr, lc_kernel_flistxattr and
 # lc_kernel_fremovexattr, <lightc/syscall.h>); the path forms wait for a user
 syscall fsetxattr          190     7        5
@@ -196,7 +196,7 @@ syscall setresuid          117     147      3
 syscall setresgid          119     149      3
 
 # identity and capabilities (<lightc/syscall.h>): the ids beside getuid, and
-# a process's capability sets, which lightbox reads and reduces
+# a process's capability sets, which a container runtime reads and reduces
 syscall geteuid            107     175      0
 syscall getgid             104     176      0
 syscall getegid            108     177      0
@@ -255,9 +255,9 @@ syscall sched_yield        24      124      0
 # --- Syscall numbers only ---
 #
 # The syscalls that lightc makes no call of, numbered for seccomp filters
-# (<lightc/syscall_table.h>): each that lightbox's filters name
-# (lightbox_seccomp.h, and the numbers of its lightbox_sys.h) and that has
-# no syscall line above. By name.
+# (<lightc/syscall_table.h>): nearly every call that has no syscall line
+# above, but for slots never implemented, such as tuxcall, and some recent
+# or rare calls. By name.
 #
 #      name                     x86_64  aarch64
 

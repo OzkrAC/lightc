@@ -351,8 +351,9 @@ static inline lc_sysret futex_wake_private(int32_t *addr, int32_t count) {
  * long as its sleep costs before it sleeps. PAUSE takes about 140 cycles on
  * Intel cores since Skylake: about 50 ns on a laptop core of 2017, where a
  * futex call that wakes nobody costs 0.7 us, so 100 reads take 5 us there;
- * less on older or AMD cores, whose PAUSE is shorter. Many arm64 cores take YIELD as a
- * NOP, so a read there takes a few cycles, and 1000 take about 1 us.
+ * less on older or AMD cores, whose PAUSE is shorter. Many arm64 cores
+ * take YIELD as a NOP, so a read there takes a few cycles, and 1000 take
+ * about 1 us.
  *
  * The futex calls order themselves: the kernel compares the word under the
  * lock of the futex's queue as it queues a waiter, and a wake takes a full

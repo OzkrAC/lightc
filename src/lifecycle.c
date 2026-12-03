@@ -66,12 +66,12 @@
  * gets back: src/process.c's fork child hook calls
  * lc_lifecycle_fork_child, which unblocks them, and lc_kernel_execute
  * unblocks them before the execve, both through weak references, so that
- * a program that never sets the signals up, such as lightbox, which links
- * no lifecycle.o, sees no change to its mask. The setup refuses, with
- * LC_ERR_BUSY, while any lc_thread runs, as such a thread would not
- * inherit the block: lc_thread_live_count, which it reads through a weak
- * reference, so that a program that uses the lifecycle but makes no
- * thread links no thread.o, as without it no lc_thread can exist.
+ * a program that never sets the signals up sees no change to its mask,
+ * and one that never uses the lifecycle links no lifecycle.o. The setup
+ * refuses, with LC_ERR_BUSY, while any lc_thread runs, as such a thread
+ * would not inherit the block: lc_thread_live_count, which it reads
+ * through a weak reference, so that a program that uses the lifecycle but
+ * makes no thread links no thread.o, as without it no lc_thread can exist.
  */
 
 #include <lightc/lifecycle.h>

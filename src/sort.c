@@ -21,10 +21,10 @@
  * then moves the element there, each node of the path above it up one
  * level, by swaps from the top. An element sifted from the root came from
  * the end of the heap, and so is small and belongs near a leaf: the climb
- * back takes one or two comparisons, where a top-down sift, such as
- * lightbox's, compares it with a child at every level. So the sort makes
- * about n log2 n comparisons for most arrays where that one makes about
- * 2 n log2 n. The path, and the place found on it, are the top-down
+ * back takes one or two comparisons, where a top-down sift compares it
+ * with a child at every level. So the sort makes about n log2 n
+ * comparisons for most arrays where a heapsort of top-down sifts makes
+ * about 2 n log2 n. The path, and the place found on it, are the top-down
  * sift's, ties included, so the order made is the same.
  *
  * The bound: a sift from a node of height h makes at most two comparisons

@@ -436,22 +436,22 @@ Each arch's, in `lightc/arch/x86_64/syscall_nr.h` and `lightc/arch/aarch64/sysca
 | `SYS_utimensat` | 280 | 88 | `SYS_mount_setattr` | 442 | 442 |
 | `SYS_timerfd_create` | 283 | 85 | | | |
 
-## For lightbox {#lightbox}
+## For programs with helpers of their own {#own-helpers}
 
-Where an addition does what lightbox carries itself, a checklist for moving to lightc's:
+Where an addition does what a program carried itself before lightc had it, a checklist for moving to lightc's:
 
-| lightbox | lightc 0.2.0-rc2 |
+| The program's own | lightc 0.2.0-rc2 |
 |---|---|
-| `close_all_but(keep, count)` | `lc_close_all_except(keep, count, 0)`, which takes an unsorted list, with duplicates and -1. |
-| `random_hex(out, n)` | `lc_random_hex(out, 2 * n)`, then `out[2 * n] = '\0'`: it writes the digits it is asked for and no NUL. |
-| `monotonic_ms()`, `boottime_ms()` | `lc_time_monotonic_ms()`, `lc_time_boottime_ms()`. |
-| `proc_pid_path(buf, size, pid, "/stat")` | `lc_proc_path(buf, size, pid, "stat")`, which gives the same path for `"/stat"`, and a `.error` where lightbox's gives false. |
-| `proc_starttime(pid, buf, size)` | `lc_process_start_time(pid)`, with the number in `.value` instead of digits in a buffer. |
+| A helper that closes every fd but a list | `lc_close_all_except(keep, count, 0)`, which takes an unsorted list, with duplicates and -1. |
+| A helper that writes n random bytes as 2n hex digits and a NUL | `lc_random_hex(out, 2 * n)`, then `out[2 * n] = '\0'`: it writes the digits it is asked for and no NUL. |
+| Helpers that read the monotonic and the boot clock in milliseconds | `lc_time_monotonic_ms()`, `lc_time_boottime_ms()`. |
+| A helper that writes `/proc/<pid>` and a suffix such as `"/stat"` into a buffer, and gives false when the path does not fit | `lc_proc_path(buf, size, pid, "stat")`, which gives the same path for `"/stat"`, and a `.error` where such a helper gives false. |
+| A helper that copies a process's start time, field 22 of `/proc/<pid>/stat`, into a buffer as digits | `lc_process_start_time(pid)`, with the number in `.value` instead of digits in a buffer. |
 | Its own fchmod, fchdir, chroot, linkat, utimensat, umask, flock, statfs, fstatfs, memfd_create, execveat and fcntl calls | `lc_kernel_fchmod`, `lc_kernel_fchdir`, `lc_kernel_chroot`, `lc_kernel_linkat`, `lc_kernel_utimensat`, `lc_kernel_umask`, `lc_kernel_flock`, `lc_kernel_statfs`, `lc_kernel_fstatfs`, `lc_kernel_memfd_create`, `lc_kernel_execveat`, `lc_kernel_fcntl` and `lc_kernel_fcntl_pointer`, each with every argument the kernel takes. |
-| Its wait for a process it did not start, as its stop does | `lc_wait_fd` on a pidfd of `lc_pidfd_open`, which `lc_process_wait` cannot do for a process that is not the caller's child. |
-| `LB_` copies of the netlink constants, `LB_SYS_getrandom`, `LB_CLOCK_BOOTTIME` | `<lightc/netlink.h>`'s constants under the kernel's names, `SYS_getrandom` and `LC_CLOCK_BOOTTIME`. The `LB_` names do not clash, so lightbox builds as it is until it moves to them. |
+| Its wait for a process it did not start, as a container runtime's stop waits for a container's init | `lc_wait_fd` on a pidfd of `lc_pidfd_open`, which `lc_process_wait` cannot do for a process that is not the caller's child. |
+| Copies of the netlink constants, of getrandom's number and of `CLOCK_BOOTTIME` under names of its own | `<lightc/netlink.h>`'s constants under the kernel's names, `SYS_getrandom` and `LC_CLOCK_BOOTTIME`. Copies under other names do not clash, so the program builds as it is until it moves to them. |
 
-lightbox makes no ring, so its forks see no change from `MADV_DONTFORK`, and it links no `lifecycle.o`, so the shutdown mask changes nothing for it. `lightc.pc` now gives `-fno-math-errno`, which lightbox's build gets too ([Building and testing](#build)).
+A program that makes no ring sees no change in its forks from `MADV_DONTFORK`, and one that never uses the lifecycle links no `lifecycle.o`, so the shutdown mask changes nothing for it. `lightc.pc` now gives `-fno-math-errno`, which a program built with its Cflags gets too ([Building and testing](#build)).
 
 ## Kernel {#kernel}
 

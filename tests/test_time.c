@@ -267,7 +267,7 @@ static void expect_proc_path(int32_t pid, const char *name, const char *expected
 
 static void test_proc_path(void) {
     expect_proc_path(42, "stat", "/proc/42/stat");
-    expect_proc_path(42, "/stat", "/proc/42/stat");     /* lightbox's "/stat" */
+    expect_proc_path(42, "/stat", "/proc/42/stat");
     expect_proc_path(42, "//stat", "/proc/42/stat");
     expect_proc_path(42, "ns/user", "/proc/42/ns/user");
     expect_proc_path(42, NULL, "/proc/42");

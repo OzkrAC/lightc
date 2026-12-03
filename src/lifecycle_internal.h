@@ -8,10 +8,10 @@
  * api/index.md has no row for them; liblightc.a defines them. src/process.c
  * reaches lc_lifecycle_blocked_signals and lc_lifecycle_fork_child through
  * weak references, declared there, so that a program that forks or execs
- * but never uses the lifecycle links no lifecycle.o: lightbox is one. Any
- * other source that must not pull lifecycle.o into such a program, as
- * lc_process_spawn's will, names them the same way. A test reaches them
- * by including "../src/lifecycle_internal.h".
+ * but never uses the lifecycle links no lifecycle.o. Any other source
+ * that must not pull lifecycle.o into such a program, as lc_process_spawn's
+ * will, names them the same way. A test reaches them by including
+ * "../src/lifecycle_internal.h".
  */
 
 #ifndef LIGHTC_SRC_LIFECYCLE_INTERNAL_H

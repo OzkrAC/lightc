@@ -306,9 +306,10 @@ typedef struct {
  * finding each run with a pass over keep, so its cost grows with the
  * square of count. Where close_range is refused as lc_close_range says, it
  * does the same in one pass over /proc/self/fd, or one fd at a time below
- * RLIMIT_NOFILE where /proc cannot be opened. lightbox's close_all_but is
- * this with 0, 1 and 2 listed. It allocates nothing and touches no state
- * of lightc's, so the child of a raw clone may call it.
+ * RLIMIT_NOFILE where /proc cannot be opened. A helper that closes every
+ * fd above 2 but a list is this with 0, 1 and 2 listed. It allocates
+ * nothing and touches no state of lightc's, so the child of a raw clone
+ * may call it.
  */
 [[nodiscard]] lc_result lc_close_all_except(const int32_t *keep, size_t count, uint32_t flags);
 

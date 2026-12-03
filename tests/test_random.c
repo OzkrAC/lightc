@@ -397,9 +397,9 @@ static void test_hex_digits_are_uniform(void) {
     TEST_ASSERT_EQ(outside, 0u);
 }
 
-/* lightbox's random_hex(out, 6), a run box's name: 12 digits, which the
- * caller ends with a NUL. */
-static void test_hex_as_lightbox_draws_a_name(void) {
+/* A name of 12 digits, from 6 random bytes, which the caller ends with a
+ * NUL. */
+static void test_hex_draws_a_name_of_12_digits(void) {
     char name[13];
     lc_bytes_fill(name, 'x', sizeof name);
     TEST_REQUIRE_OK(lc_random_hex(name, 12));
@@ -602,7 +602,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_64_mib_under_sigalrm_every_ms);
     TEST_RUN(test_hex_each_size);
     TEST_RUN(test_hex_digits_are_uniform);
-    TEST_RUN(test_hex_as_lightbox_draws_a_name);
+    TEST_RUN(test_hex_draws_a_name_of_12_digits);
     TEST_RUN(test_refused_with_eperm);
     TEST_RUN(test_refused_with_enosys);
     TEST_RUN(test_refused_with_errno_0);

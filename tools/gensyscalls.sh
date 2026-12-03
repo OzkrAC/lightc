@@ -411,7 +411,7 @@ table_head() {
  * warns of.
  *
  * A filter checks the arch first, then the numbers of that arch, which a
- * table of rows can pick for the arch it is built for, as lightbox's do:
+ * table of rows can pick for the arch it is built for:
  *
  *   #if defined(TARGET_AARCH64)
  *   #define TARGET_ARCH AUDIT_ARCH_AARCH64
@@ -426,8 +426,8 @@ table_head() {
  *   static const struct { int32_t nr; uint16_t err; } deny[] = { DENY(ROW) };
  *
  * A row of a call the target lacks would hold -1, which is no call's
- * number, so a filter keeps such calls in a list of their own, as lightbox
- * keeps those of x86_64 alone, or checks that it has none:
+ * number, so a filter keeps such calls in a list of their own, such as one
+ * of the calls of x86_64 alone, or checks that it has none:
  *
  *   #define ON_TARGET(name, err) _Static_assert(NR(name) >= 0, #name);
  *   DENY(ON_TARGET)
