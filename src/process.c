@@ -20,10 +20,10 @@
  *
  * process.c names the heap's hooks as weak references. A program that
  * never allocates links no heap.o for them, and then none runs: a fork or
- * clone then touches no state of the library but the program's hooks. On
- * x86_64 _start links heap.o in every program, so there the heap's hooks
- * always run; on aarch64 a program that allocates nothing links neither
- * heap.o nor thread.o. lc_atfork references nothing outside this file but
+ * clone then touches no state of the library but the program's hooks. A
+ * program that allocates nothing links neither heap.o nor thread.o, on
+ * both arches, as _start too reaches the heap's setup through a weak
+ * reference. lc_atfork references nothing outside this file but
  * inline system calls, so it links nothing more into a program that
  * forks.
  *

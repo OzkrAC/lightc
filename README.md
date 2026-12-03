@@ -19,7 +19,7 @@ Requires GCC and ninja.
 
 ninja                # build the library and the examples, not the test suites
 ninja tests          # build the test suites without running them
-ninja test           # build and run the test suites (1075 tests in 52 suites)
+ninja test           # build and run the test suites (1083 tests in 54 suites)
 ninja regress        # run the regress programs of fixed defects (tests/regress/manifest)
 ninja smoke          # run the examples that check their own results
 ninja stress         # run the fork and spawn stress tests (tests/stress_fork.c, tests/stress_spawn.c)
@@ -89,6 +89,8 @@ The compilers' intrinsics headers work on lightc, `<immintrin.h>`, `<x86intrin.h
 `sh ci/headers.sh` compiles each public header alone, as C23 with `-Wpedantic -Werror` and as C17 with `-Werror`, so a header that uses something it does not include fails. The headers use C23's `[[attribute]]` syntax, so a program compiled as C17 needs a compiler that takes it there as an extension, GCC 14 or newer or clang; GCC 13 rejects it before C23, and the script then compiles as C23 only. CI runs it with GCC 13, GCC 14, the aarch64 cross compiler (GCC 13) and clang.
 
 `sh ci/elfcheck.sh build` reads the program headers of every ELF executable and shared object under `build/`, found by their ELF header, not their names. An executable fails on a writable and executable header, a missing or executable `PT_GNU_STACK` (kernels before 5.8 make every readable mapping executable when it is missing), a `PT_TLS` header, or an R E and an RW `PT_LOAD` that touch the same page: 64 KiB on aarch64, where kernels use 4, 16 or 64 KiB pages, and 4 KiB on x86_64. A shared object fails only on the first two, so it may have `PT_TLS`. Each failure names the file and the rule, and the script also fails on a file it cannot read and when it finds no binary. CI runs it on the binaries of every job that builds lightc and on the pkg-config consumer's hello, and `sh ci/elfcheck-test.sh gcc aarch64-linux-gnu-gcc` checks that it fails binaries that break each rule, for that rule, and passes good ones.
+
+Every source of the library compiles with `-ffunction-sections` and `-fdata-sections`, and each program links with `--gc-sections`, as `lightc.pc`'s Libs do, so a program keeps only the functions and data that `_start` reaches. `_start` calls the heap's setup of the main thread's thread pointer, `lc_heap_bootstrap_main_tls`, and the keeping of the startup data, `lc_runtime_init`, through weak references: a program that never allocates links no `heap.o` or `thread.o` and makes no system call before `main`, and one that also reads neither the startup data nor the page size and uses no arena links no `memory.o`. Each hook is in the one object that reads what it sets, so a program that needs it links it, and `arch/x86_64/start.S` says where a step that must run before `main` goes. The linker scripts `KEEP` what a program needs that nothing refers to: the build ID, the references to the ABI tag in `.lightc_abi`, and the TLS, constructor and destructor sections their `ASSERT`s check. `tests/test_start.c` is built as two suites, `test_start_data`, which reads the startup data and never allocates, and `test_start_heap`, which allocates, and `ci/consumer.sh` builds both, and other programs, with an install's flags and checks what each link keeps.
 
 ## Modules
 

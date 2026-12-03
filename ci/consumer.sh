@@ -35,16 +35,31 @@
 #     fork hooks through weak references: the installed process.o must name
 #     each hook, the thread module's lc_thread_fork_child among them, and
 #     the heap's TLS sentinel as a weak reference (nm type w),
-#     and on aarch64, where _start needs no heap.o, the program's link map
-#     must have neither heap.o nor thread.o. It must run and exit 0.
+#     and the program's link map must have neither heap.o nor thread.o.
+#     It must run and exit 0.
 #   - a program that forks, clones and execs but never uses the lifecycle
 #     must link no lifecycle.o, on every arch: process.o must name the
 #     lifecycle's fork hook and the signals its shutdown setup blocked as
 #     weak references (nm type w). lifecycle.o must name the thread
-#     module's count of live threads as one too, so that on aarch64 a
-#     program that uses lc_atexit, lc_lifecycle_shutdown_fd and
-#     lc_exit_by_signal but no thread links no thread.o; it must run its
-#     exit handler and end by the SIGTERM it reads from its fd.
+#     module's count of live threads as one too, so that a program that
+#     uses lc_atexit, lc_lifecycle_shutdown_fd and lc_exit_by_signal but
+#     no thread links no thread.o; it must run its exit handler and end by
+#     the SIGTERM it reads from its fd.
+#   - --gc-sections, which Libs pass: hello's link map must hold no
+#     heap.o, thread.o or memory.o of liblightc.a, and hello keep nothing
+#     of thread_asm.o, as _start reaches the heap's and the startup data's
+#     setup through weak references; hello must run under a seccomp filter
+#     that kills it on any system call but execve, write and exit_group,
+#     keep its .lightc_abi, and fail to link against the other minor
+#     version's liblightc.a with lightc-tiny.ld too; a program with a
+#     thread_local variable that nothing refers to must still fail to link
+#     with the linker script's message; one that reaches each function of
+#     the library's assembly objects must define each and run;
+#     tests/test_start.c, built as the suite that reads the startup data
+#     and never allocates and as the one that allocates, must pass, the
+#     first linking memory.o and no heap.o or thread.o, the second heap.o;
+#     and in each program built here, nm must show each startup hook
+#     defined where a symbol of its object is.
 #   - the intrinsics headers, <immintrin.h>, <x86intrin.h> and <cpuid.h> on
 #     x86_64 and <arm_neon.h> on aarch64, with each compiler of
 #     INTRINSICS_CC: ninja install must put lightc's mm_malloc.h in the
@@ -447,18 +462,13 @@ member() {
     grep "^[^ ]*liblightc\.a($1) " "$work/forker.members" || true
 }
 [ -n "$(member process.o)" ] || fail "the program that forks and clones links no process.o"
-# On x86_64 _start links heap.o into every program, so there the map
-# cannot show what process.o refers to: the check below of its symbols,
-# which runs on every arch, does.
-case "$($CC -dumpmachine)" in
-    aarch64*)
-        if [ -n "$(member heap.o)$(member thread.o)" ]; then
-            cat "$work/forker.members" >&2
-            fail "a program that forks and clones but never allocates links heap.o or thread.o"
-        fi
-        echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o"
-        ;;
-esac
+# _start reaches the heap's setup through a weak reference too, so on
+# every arch the map shows what process.o refers to.
+if [ -n "$(member heap.o)$(member thread.o)" ]; then
+    cat "$work/forker.members" >&2
+    fail "a program that forks and clones but never allocates links heap.o or thread.o"
+fi
+echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o"
 # process.o names the heap's fork hooks and its TLS sentinel as weak
 # references (nm type w), which pull in no heap.o; a strong one (U) would.
 # The same for the thread module's fork hook, which would pull in thread.o.
@@ -561,23 +571,311 @@ $CC $cflags "$work/stopper.c" $libs -Wl,-Map,"$work/stopper.map" -o "$work/stopp
     fail "the program that reads its shutdown fd did not build"
 link_members "$work/stopper.map" > "$work/stopper.members"
 has_member "$work/stopper.members" lifecycle.o || fail "the program that reads its shutdown fd links no lifecycle.o"
-# On x86_64 _start links heap.o, and heap.o thread.o for its spinlocks, in
-# every program: there the check of lifecycle.o's weak reference above
-# stands for this one.
-case "$($CC -dumpmachine)" in
-    aarch64*)
-        if has_member "$work/stopper.members" thread.o; then
-            cat "$work/stopper.members" >&2
-            fail "a program that uses the lifecycle but no thread links thread.o"
-        fi
-        echo "ok: a program that uses lc_atexit, lc_lifecycle_shutdown_fd and lc_exit_by_signal links no thread.o"
-        ;;
-esac
+if has_member "$work/stopper.members" thread.o; then
+    cat "$work/stopper.members" >&2
+    fail "a program that uses the lifecycle but no thread links thread.o"
+fi
+echo "ok: a program that uses lc_atexit, lc_lifecycle_shutdown_fd and lc_exit_by_signal links no thread.o"
 status=0
 out=$("$work/stopper") || status=$?
 [ "$status" -eq 143 ] || fail "the program that reads its shutdown fd ended with status $status, not 143 (SIGTERM)"
 [ "$out" = handled ] || fail "the program that reads its shutdown fd printed '$out', not its exit handler's 'handled'"
 echo "ok: it runs its exit handler and ends by the SIGTERM it read"
+
+# --- --gc-sections: what a program keeps, and what it drops ---
+
+# Libs link with --gc-sections, and liblightc.a puts each function and each
+# variable in a section of its own, so a program keeps what _start reaches
+# and nothing else. _start reaches the heap's setup of the thread pointer
+# and the keeping of the startup data through weak references
+# (arch/x86_64/start.S), so hello, which only writes, links neither: no
+# heap.o, so no thread.o, and no memory.o; and it keeps nothing of
+# thread_asm.o. The link map lists the archive members the link took,
+# before --gc-sections dropped what nothing reached: in the faultinject
+# build fault.o, which defines lc_syscallN there, names thread_asm.o's and
+# clone_asm.o's entry points, so the link takes both and then keeps none
+# of their code. So for thread_asm.o the check is of what hello defines.
+case " $libs " in
+    *" -Wl,--gc-sections "*) ;;
+    *) fail "the Libs lack -Wl,--gc-sections" ;;
+esac
+
+# The global symbols that the installed object $1 defines, one a line.
+object_symbols() {
+    awk -v object="$1:" '$0 == object { on = 1; next }
+                         /^[^ ].*:$/ { on = 0 }
+                         on && NF == 3 && $2 ~ /^[A-Z]$/ && $2 != "U" { print $3 }' "$work/lib.nm" | sort -u
+}
+# The symbols that the program $1 defines, one a line.
+program_symbols() {
+    "$nm_tool" "$1" | awk 'NF == 3 && $2 != "U" && $2 != "w" && $2 != "v" { print $3 }' | sort -u
+}
+# The global symbols of the installed object $1 that the program $2 keeps.
+kept_of() {
+    object_symbols "$1" > "$work/kept.object"
+    program_symbols "$2" > "$work/kept.program"
+    comm -12 "$work/kept.object" "$work/kept.program"
+}
+
+$CC $cflags examples/hello.c $libs -Wl,-Map,"$work/hello.map" -o "$work/hello-map" ||
+    fail "hello did not build with a link map"
+link_members "$work/hello.map" > "$work/hello.members"
+for object in heap.o thread.o memory.o; do
+    if has_member "$work/hello.members" "$object"; then
+        cat "$work/hello.members" >&2
+        fail "hello links $object"
+    fi
+done
+[ -z "$(kept_of thread_asm.o "$work/hello-map")" ] || fail "hello keeps $(kept_of thread_asm.o "$work/hello-map") of thread_asm.o"
+echo "ok: hello links no heap.o, thread.o or memory.o and keeps nothing of thread_asm.o; its members:" \
+    $(sed 's/^[^(]*(\([^)]*\)).*/\1/' "$work/hello.members")
+
+# Nor does hello make a system call before main, as the heap's setup did
+# (arch_prctl, on x86_64): under a seccomp filter that allows the execve
+# that starts it, write and exit_group, and kills the process on any other
+# call, it must print and exit 0.
+cat > "$work/only.c" << 'EOF'
+#include <lightc/syscall.h>
+
+/* <linux/seccomp.h>, <linux/filter.h> and <linux/audit.h> */
+#define ONLY_SET_MODE_FILTER  1
+#define ONLY_RET_KILL_PROCESS 0x80000000u
+#define ONLY_RET_ALLOW        0x7fff0000u
+#define ONLY_LD_W_ABS         0x20      /* BPF_LD | BPF_W | BPF_ABS */
+#define ONLY_JEQ_K            0x15      /* BPF_JMP | BPF_JEQ | BPF_K */
+#define ONLY_RET_K            0x06      /* BPF_RET | BPF_K */
+#if defined(__x86_64__)
+#define ONLY_AUDIT_ARCH 0xc000003eu
+#else
+#define ONLY_AUDIT_ARCH 0xc00000b7u
+#endif
+
+typedef struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } only_insn;
+typedef struct { uint16_t length; const only_insn *filter; } only_program;
+
+/* Executes argv[1] under a filter that allows execve, write and exit_group,
+ * by the offsets of struct seccomp_data: nr at 0, arch at 4. */
+int main(int argc, char **argv, char **envp) {
+    if (argc < 2) return 2;
+    static const only_insn filter[] = {
+        { ONLY_LD_W_ABS, 0, 0, 4 },
+        { ONLY_JEQ_K, 1, 0, ONLY_AUDIT_ARCH },
+        { ONLY_RET_K, 0, 0, ONLY_RET_KILL_PROCESS },
+        { ONLY_LD_W_ABS, 0, 0, 0 },
+        { ONLY_JEQ_K, 3, 0, SYS_execve },
+        { ONLY_JEQ_K, 2, 0, SYS_write },
+        { ONLY_JEQ_K, 1, 0, SYS_exit_group },
+        { ONLY_RET_K, 0, 0, ONLY_RET_KILL_PROCESS },
+        { ONLY_RET_K, 0, 0, ONLY_RET_ALLOW },
+    };
+    only_program program = { (uint16_t)(sizeof filter / sizeof filter[0]), filter };
+    if (lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;
+    if (lc_kernel_seccomp(ONLY_SET_MODE_FILTER, 0, &program) != 0) return 4;
+    (void)lc_syscall3(SYS_execve, (int64_t)argv[1], (int64_t)(argv + 1), (int64_t)envp);
+    return 5;
+}
+EOF
+$CC $cstd $cflags "$work/only.c" $libs -o "$work/only" || fail "the seccomp launcher did not build"
+status=0
+out=$("$work/only" "$work/hello-map") || status=$?
+case $status in
+    0) ;;
+    3|4) fail "the seccomp launcher could not install its filter (status $status)" ;;
+    159) fail "hello made a system call other than write and exit_group, which killed it with SIGSYS" ;;
+    *) fail "hello under a filter of execve, write and exit_group ended with status $status" ;;
+esac
+case $out in
+    "hello from lightc"*) ;;
+    *) fail "hello under a filter of execve, write and exit_group printed '$out'" ;;
+esac
+echo "ok: hello makes no system call but write and exit_group"
+
+# What a program needs and nothing refers to, which the linker scripts
+# KEEP. The build ID check_hello checks above. The references to the ABI
+# tag: hello keeps its .lightc_abi, and fails to link against the library
+# of another minor version with lightc-tiny.ld too, as with lightc.ld
+# above; with its own library it links and runs.
+readelf -SW "$work/hello-map" | grep -q ' \.lightc_abi ' ||
+    fail "hello, linked with Libs, has no .lightc_abi section"
+tiny=$(pkg-config --define-variable=prefix="$prefix" --variable=ldscript_tiny lightc)
+[ -f "$tiny" ] || fail "lightc.pc's ldscript_tiny, '$tiny', is no file"
+tiny_libs=$(printf '%s\n' $libs | sed "s|^-T.*/lightc\.ld\$|-T$tiny|")
+tiny_other_libs=$(printf '%s\n' $other_libs | sed "s|^-T.*/lightc\.ld\$|-T$tiny|")
+case " $(echo $tiny_libs) " in
+    *" -T$tiny "*) ;;
+    *) fail "the Libs name no -T with lightc.ld to swap for $tiny" ;;
+esac
+if $CC "$work/hello-split.o" $tiny_other_libs -o "$work/hello-other-tiny" 2> "$work/other-tiny.log"; then
+    fail "hello linked with lightc-tiny.ld against a liblightc.a of another minor version"
+fi
+grep -q "undefined reference to .$tag'" "$work/other-tiny.log" || {
+    cat "$work/other-tiny.log" >&2
+    fail "the link with lightc-tiny.ld against another minor version failed without naming $tag"
+}
+$CC "$work/hello-split.o" $tiny_libs -o "$work/hello-tiny" || fail "hello did not link with lightc-tiny.ld"
+out=$("$work/hello-tiny") || fail "hello linked with lightc-tiny.ld exited with status $?"
+echo "ok: hello keeps .lightc_abi, and with lightc-tiny.ld too does not link against minor version 999 ($tag missing)"
+
+# The TLS sections, which the linker scripts' ASSERT checks: a
+# thread_local variable that nothing refers to still fails the link, as
+# one that the program uses does above. Not static, so the compiler keeps
+# it.
+cat > "$work/tls_unused.c" << 'EOF'
+#include <lightc/syscall.h>
+
+thread_local int unused_counter = 5;
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv; (void)envp;
+    return 0;
+}
+EOF
+$CC $cstd $cflags -c "$work/tls_unused.c" -o "$work/tls_unused.o" ||
+    fail "the program with an unused thread_local did not compile"
+if $CC "$work/tls_unused.o" $libs -o "$work/tls_unused" 2> "$work/tls_unused.log"; then
+    fail "the program with a thread_local that nothing refers to linked"
+fi
+grep -q 'lightc: thread_local is not supported' "$work/tls_unused.log" || {
+    cat "$work/tls_unused.log" >&2
+    fail "the link of a thread_local that nothing refers to failed without lightc's message"
+}
+echo "ok: a thread_local that nothing refers to fails to link too"
+
+# The functions of the library's assembly objects, which a program keeps
+# by its calls, as it keeps those of the C sources: one that reaches each
+# defines each global symbol of those objects, and runs. In the
+# faultinject build, the C functions of src/fault.c call the assembly ones,
+# which are named lc_fault_raw_*.
+cat > "$work/asm.c" << 'EOF'
+#include <lightc/coroutine.h>
+#include <lightc/syscall.h>
+#include <lightc/thread.h>
+
+static int clone_child(void *arg) {
+    (void)arg;
+    return 3;
+}
+
+static int32_t thread_body(void *arg) {
+    *(int *)arg = 7;
+    return 0;
+}
+
+static int coroutine_steps;
+
+static void coroutine_body(void *arg) {
+    (void)arg;
+    coroutine_steps++;
+    lc_coroutine_yield();
+    coroutine_steps++;
+}
+
+static unsigned char stack[16384];
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv; (void)envp;
+    /* Each wrapper, with arguments that getpid ignores. */
+    lc_sysret pid = lc_syscall0(SYS_getpid);
+    if (pid <= 0) return 1;
+    if (lc_syscall1(SYS_getpid, 1) != pid || lc_syscall2(SYS_getpid, 1, 2) != pid ||
+        lc_syscall3(SYS_getpid, 1, 2, 3) != pid || lc_syscall4(SYS_getpid, 1, 2, 3, 4) != pid ||
+        lc_syscall5(SYS_getpid, 1, 2, 3, 4, 5) != pid ||
+        lc_syscall6(SYS_getpid, 1, 2, 3, 4, 5, 6) != pid)
+        return 2;
+    int32_t status = 0;
+    lc_sysret child = lc_kernel_clone(SIGCHLD, stack + sizeof stack, clone_child, 0);
+    if (child < 0 || lc_kernel_wait_for_child((int32_t)child, &status, 0) != child || status != 3 << 8)
+        return 3;
+    int value = 0;
+    lc_thread thread;
+    if (lc_thread_create(&thread, thread_body, &value).error) return 4;
+    lc_thread_join(&thread);
+    if (value != 7) return 5;
+    lc_scheduler scheduler = lc_scheduler_create();
+    if (lc_coroutine_create(&scheduler, coroutine_body, 0) == 0) return 6;
+    lc_scheduler_run(&scheduler);
+    lc_scheduler_destroy(&scheduler);
+    return coroutine_steps == 2 ? 0 : 7;
+}
+EOF
+$CC $cstd $cflags "$work/asm.c" $libs -o "$work/asm" || fail "the program that reaches the assembly did not build"
+"$nm_tool" "$work/asm" > "$work/asm.nm" || fail "$nm_tool cannot read $work/asm"
+asm_symbols=0
+for object in start.o syscall.o thread_asm.o clone_asm.o coroutine_asm.o; do
+    symbols=$(awk -v object="$object:" '$0 == object { on = 1; next }
+                                        /^[^ ].*:$/ { on = 0 }
+                                        on && NF == 3 && $2 == "T" { print $3 }' "$work/lib.nm")
+    [ -n "$symbols" ] || fail "the installed $object defines no function"
+    for symbol in $symbols; do
+        awk -v symbol="$symbol" '$NF == symbol && $(NF - 1) == "T" { found = 1 } END { exit !found }' "$work/asm.nm" ||
+            fail "the program that reaches $symbol of $object does not define it"
+        asm_symbols=$((asm_symbols + 1))
+    done
+done
+status=0
+"$work/asm" || status=$?
+[ "$status" -eq 0 ] || fail "the program that reaches the assembly exited with status $status"
+echo "ok: a program that reaches the $asm_symbols functions of the assembly objects defines each and runs"
+
+# The startup hooks: tests/test_start.c, built as the suite that reads the
+# startup data and never allocates, and as the one that allocates. Each
+# must pass. The first links memory.o, whose lc_runtime_init _start called,
+# and no heap.o or thread.o, and keeps nothing of thread_asm.o (see hello
+# above); the second heap.o, whose lc_heap_bootstrap_main_tls _start
+# called, and memory.o.
+for suite in data heap; do
+    case $suite in
+        data) define= ;;
+        heap) define=-DTEST_START_HEAP=1 ;;
+    esac
+    exe="$work/test_start_$suite"
+    $CC $cstd $cflags -Itests $define tests/test_start.c $libs -Wl,-Map,"$exe.map" -o "$exe" ||
+        fail "test_start_$suite did not build against the install"
+    "$exe" > "$exe.log" 2>&1 || {
+        cat "$exe.log" >&2
+        fail "test_start_$suite failed against the install"
+    }
+    link_members "$exe.map" > "$exe.members"
+    has_member "$exe.members" memory.o || fail "test_start_$suite links no memory.o"
+    case $suite in
+        data)
+            for object in heap.o thread.o; do
+                if has_member "$exe.members" "$object"; then
+                    cat "$exe.members" >&2
+                    fail "test_start_data, which never allocates, links $object"
+                fi
+            done
+            [ -z "$(kept_of thread_asm.o "$exe")" ] || fail "test_start_data, which never allocates, keeps code of thread_asm.o"
+            ;;
+        heap)
+            has_member "$exe.members" heap.o || fail "test_start_heap links no heap.o"
+            ;;
+    esac
+done
+echo "ok: test_start_data passes with memory.o and no heap.o, and test_start_heap with heap.o"
+
+# Each startup hook is a weak reference of _start, which is 0 where the
+# program does not link the hook's object: then nothing the hook sets up
+# may be read. Only the hook's own object reads it, so wherever nm shows a
+# symbol of that object in a program, it must show the hook defined too.
+# The objects' global symbols come from the installed library.
+object_symbols heap.o > "$work/heap.syms"
+object_symbols memory.o > "$work/memory.syms"
+[ -s "$work/heap.syms" ] && [ -s "$work/memory.syms" ] || fail "the installed heap.o or memory.o defines no symbol"
+hook_programs=0
+for exe in "$work/hello-map" "$work/forker" "$work/execer" "$work/stopper" "$work/asm" \
+           "$work/test_start_data" "$work/test_start_heap" "$work/host" "$work/arena"; do
+    program_symbols "$exe" > "$work/exe.syms"
+    for pair in heap:lc_heap_bootstrap_main_tls memory:lc_runtime_init; do
+        object=${pair%%:*}
+        hook=${pair#*:}
+        if [ -n "$(comm -12 "$work/$object.syms" "$work/exe.syms")" ] && ! grep -qx "$hook" "$work/exe.syms"; then
+            fail "$exe links $object.o but not its startup hook $hook, which _start would skip"
+        fi
+    done
+    hook_programs=$((hook_programs + 1))
+done
+echo "ok: in each of the $hook_programs programs checked, nm shows each startup hook defined where a symbol of its object is"
 
 # --- The intrinsics headers under -nostdinc, with lightc's <mm_malloc.h> ---
 

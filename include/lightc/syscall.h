@@ -279,7 +279,7 @@ lc_sysret lc_kernel_fork(void);
  *     it allocates is the caller's, and stays allocated unless it frees it.
  * lc_kernel_clone has no TLS argument: with CLONE_SETTLS in flags, the
  * child's TLS register is the heap's sentinel, or 0 in a program that
- * links no heap.o, as on aarch64 one that never allocates does.
+ * links no heap.o, as one that never allocates does.
  *
  * Without CLONE_VM, the hooks that lc_atfork registers run as for
  * lc_kernel_fork, the child's on the child's stack before fn, which must

@@ -30,8 +30,14 @@
 #define lc_syscall6 lc_fault_raw_syscall6
 #endif
 
-.section .text
+/*
+ * Each function is in a section of its own, .text and its name, as
+ * -ffunction-sections puts each function of the C sources, so that a link
+ * with --gc-sections keeps only those the program calls: the relocations
+ * of its calls keep each.
+ */
 
+.section .text.lc_syscall0,"ax",@progbits
 .global lc_syscall0
 .type lc_syscall0, @function
 lc_syscall0:
@@ -40,6 +46,7 @@ lc_syscall0:
     ret
 .size lc_syscall0, . - lc_syscall0
 
+.section .text.lc_syscall1,"ax",@progbits
 .global lc_syscall1
 .type lc_syscall1, @function
 lc_syscall1:
@@ -49,6 +56,7 @@ lc_syscall1:
     ret
 .size lc_syscall1, . - lc_syscall1
 
+.section .text.lc_syscall2,"ax",@progbits
 .global lc_syscall2
 .type lc_syscall2, @function
 lc_syscall2:
@@ -59,6 +67,7 @@ lc_syscall2:
     ret
 .size lc_syscall2, . - lc_syscall2
 
+.section .text.lc_syscall3,"ax",@progbits
 .global lc_syscall3
 .type lc_syscall3, @function
 lc_syscall3:
@@ -70,6 +79,7 @@ lc_syscall3:
     ret
 .size lc_syscall3, . - lc_syscall3
 
+.section .text.lc_syscall4,"ax",@progbits
 .global lc_syscall4
 .type lc_syscall4, @function
 lc_syscall4:
@@ -82,6 +92,7 @@ lc_syscall4:
     ret
 .size lc_syscall4, . - lc_syscall4
 
+.section .text.lc_syscall5,"ax",@progbits
 .global lc_syscall5
 .type lc_syscall5, @function
 lc_syscall5:
@@ -95,6 +106,7 @@ lc_syscall5:
     ret
 .size lc_syscall5, . - lc_syscall5
 
+.section .text.lc_syscall6,"ax",@progbits
 .global lc_syscall6
 .type lc_syscall6, @function
 lc_syscall6:

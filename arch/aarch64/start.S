@@ -3,22 +3,41 @@
  *
  * Same stack layout as x86_64:
  *   sp -> argc, argv[0], ..., argv[argc]=NULL, envp[0], ..., envp[n]=NULL, auxv[]
+ *
+ * The startup hooks are those of arch/x86_64/start.S, which says what each
+ * does, why each is a weak reference and why it is never 0 where the
+ * program needs it, and where what comes later attaches. Each gets the
+ * stack as the kernel left it, at argc, in x0. lc_heap_bootstrap_main_tls
+ * has nothing to do here yet: TPIDR_EL0 starts at 0, which the heap's read
+ * of it takes for a thread with no heap state, so it never faults. It is
+ * called so that both arches start the same way, and a main thread's setup
+ * of the thread pointer has its place on both.
  */
 
 .section .text
 .global _start
 .type _start, %function
 
+/* Call the weak hook `hook` with the initial stack in x0, or nothing when
+ * the program does not link it. sp is still the kernel's, 16-byte aligned,
+ * and the call preserves it, so argc, argv and envp are read correctly
+ * afterwards. A hook clobbers the caller-saved registers and x30 only. */
+.macro START_HOOK hook
+    adrp    x1, :got:\hook
+    ldr     x1, [x1, :got_lo12:\hook]
+    cbz     x1, .Lno_hook_\@
+    mov     x0, sp
+    blr     x1
+.Lno_hook_\@:
+.endm
+
 _start:
     /* Clear frame pointer */
     mov     x29, #0
     mov     x30, #0
 
-    /* Capture the kernel's real page size (AT_PAGESZ) from the auxv while the
-     * initial stack is still intact. sp points at argc; the call preserves sp,
-     * so the argument setup below is unaffected. */
-    mov     x0, sp
-    bl      lc_runtime_init
+    START_HOOK lc_heap_bootstrap_main_tls
+    START_HOOK lc_runtime_init
 
     /* argc = *sp */
     ldr     x0, [sp]
@@ -55,6 +74,10 @@ _start:
     brk     #0
 
 .size _start, . - _start
+
+/* The startup hooks, in heap.o and memory.o when the program links them. */
+.weak lc_heap_bootstrap_main_tls
+.weak lc_runtime_init
 
 /* In lifecycle.o, when the program links it. */
 .weak lc_lifecycle_on_main_return

@@ -20,8 +20,10 @@
 #     lc_crc32_add, must list no symbol of SHA-256, and nm of
 #     build/digest/only-sha256, which calls only lc_sha256 and
 #     lc_sha256_hex, none of CRC-32, so a program that calls one links none
-#     of the other's code or tables. Each must list its own, and print its
-#     digest of "abc".
+#     of the other's code or tables. Each must list the functions it
+#     calls, and print its digest of "abc". Only those: the library links
+#     with --gc-sections, so lc_sha256_start and the others that lc_sha256
+#     inlines are gone from a release build that calls only lc_sha256.
 #
 # Usage, from any directory: sh ci/digest-check.sh [BUILDDIR]
 # BUILDDIR is the build directory of the tree, build by default. Build the
@@ -159,7 +161,7 @@ symbols "$build/digest/only-sha256" only-sha256
 for symbol in lc_crc32_add crc32_table; do
     grep -q " $symbol\$" "$dir/only-crc32.nm" || fail "nm lists no $symbol in build/digest/only-crc32: is it stripped?"
 done
-for symbol in lc_sha256 lc_sha256_start lc_sha256_add lc_sha256_finish lc_sha256_hex; do
+for symbol in lc_sha256 lc_sha256_hex; do
     grep -q " $symbol\$" "$dir/only-sha256.nm" || fail "nm lists no $symbol in build/digest/only-sha256: is it stripped?"
 done
 if grep -i sha256 "$dir/only-crc32.nm" >&2; then

@@ -178,6 +178,21 @@ esac
 # another kind or length, and one that does not would leave it out.
 MODE_LDFLAGS="$MODE_LDFLAGS -Wl,--build-id=sha1"
 
+# Every program links with --gc-sections, as lightc.pc's Libs ask too: the
+# library's objects put each function and each variable in a section of
+# its own (COMMON_FLAGS below), and the link keeps only the sections that
+# _start reaches, through main and what main calls. _start reaches the
+# heap's and the startup data's setup through weak references, so a
+# program that never allocates links no heap.o or thread.o, and one that
+# also uses neither the startup data nor an arena links no memory.o
+# (arch/x86_64/start.S says why the setup is never left out where it is
+# needed). The linker scripts
+# KEEP what a program needs that nothing refers to: the build ID, the ABI
+# tag's references in .lightc_abi, which the link checks only if it keeps
+# them, and the TLS, constructor and destructor sections that their
+# ASSERTs look at.
+MODE_LDFLAGS="$MODE_LDFLAGS -Wl,--gc-sections"
+
 # --- Target arch: the first field of CC's target triple ---
 
 if ! TARGET=$($CC -dumpmachine 2>/dev/null) || [ -z "$TARGET" ]; then
@@ -219,6 +234,15 @@ COMMON_FLAGS="-ffreestanding -nostdlib -nostartfiles -nodefaultlibs -fno-stack-p
 # tools/api-snapshot.sh reads the library's objects from cc edges that set
 # no variable; neither changes the code of any other source.
 COMMON_FLAGS="$COMMON_FLAGS -fno-math-errno -ffp-contract=off"
+
+# Each function and each variable in a section of its own, .text.NAME,
+# .rodata.NAME, .data.NAME or .bss.NAME, so that the --gc-sections of every
+# link (MODE_LDFLAGS above) drops those a program does not reach, not only
+# whole objects. The library's objects are what a program built with
+# lightc.pc links, so these matter there; the tests and examples take them
+# too, as every compile takes these flags. The .S files put each function
+# in a section of their own by hand, where they hold more than one.
+COMMON_FLAGS="$COMMON_FLAGS -ffunction-sections -fdata-sections"
 
 # --- The version, and the config.h that ninja install writes ---
 
@@ -894,8 +918,18 @@ build \$builddir/test_bpf: link \$builddir/test_bpf.o \$builddir/liblightc.a | \
 # ci/digest-check.sh checks them against sha256sum and gzip.
 build \$builddir/test_digest.o: cc_test tests/test_digest.c
 build \$builddir/test_digest: link \$builddir/test_digest.o \$builddir/liblightc.a | \$ldscript
+# test_start_data and test_start_heap are tests/test_start.c built twice,
+# for the startup hooks that _start reaches through weak references: the
+# first reads the startup data and never allocates, so it links memory.o and
+# no heap.o or thread.o, and the second allocates, so it links heap.o, whose
+# setup of the thread pointer _start must have run before main.
+build \$builddir/test_start_data.o: cc_test tests/test_start.c
+build \$builddir/test_start_data: link \$builddir/test_start_data.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_start_heap.o: cc_test tests/test_start.c
+  cflags = \$cflags -DTEST_START_HEAP=1
+build \$builddir/test_start_heap: link \$builddir/test_start_heap.o \$builddir/liblightc.a | \$ldscript
 ${FAULT_SUITE_EDGES}
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest${FAULT_SUITES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -906,7 +940,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 

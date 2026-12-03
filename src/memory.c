@@ -71,6 +71,13 @@ lc_result_ptr lc_env_get(const char *name, size_t length) {
     return lc_err_ptr(LC_ERR_NOENT);
 }
 
+/* _start calls this through a weak reference, so a program that uses
+ * nothing of this file, neither the startup data, the page size, an arena
+ * nor lc_allocate_pages, links no memory.o and skips the call.
+ * What it sets is static to this file and read only by the functions above,
+ * so a program that links any of them links this one too, and _start calls
+ * it: each reader of these variables stays in this file (see
+ * arch/x86_64/start.S). */
 void lc_runtime_init(void *stack_top) {
     if (stack_top == NULL) return;
 

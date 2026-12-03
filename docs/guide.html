@@ -78,10 +78,12 @@ Allocating functions are `[[nodiscard]]`: the compiler warns if the result is dr
 The kernel loads the static ELF and enters `_start` (hand-written assembly, `arch/<arch>/start.S`) with `argc`, `argv`, `envp` and the auxiliary vector on the stack. Before `main`, `_start`:
 
 1. clears the frame pointer for a clean backtrace base;
-2. on x86_64, points the thread pointer at a heap TLS sentinel so the first `%fs:0` read in the allocator cannot fault;
-3. calls `lc_runtime_init(stack_top)`, which keeps pointers to `argc`, `argv`, `envp` and the auxiliary vector, for [the startup data functions](#startup-data), and records the kernel's real page size from `AT_PAGESZ`;
+2. if the program allocates, and so links `heap.o`, calls `lc_heap_bootstrap_main_tls`, which on x86_64 points the thread pointer at a heap TLS sentinel so the first `%fs:0` read in the allocator cannot fault;
+3. if the program reads the startup data or the page size, and so links `memory.o`, calls `lc_runtime_init(stack_top)`, which keeps pointers to `argc`, `argv`, `envp` and the auxiliary vector, for [the startup data functions](#startup-data), and records the kernel's real page size from `AT_PAGESZ`;
 4. reads `argc`, `argv`, `envp` and calls `main(argc, argv, envp)`;
 5. passes `main`'s return value to `lc_exit`, which runs the [exit handlers](#exit) and then the `exit_group` syscall; a program that never calls `lc_atexit` or `lc_exit` goes straight to `exit_group`.
+
+`_start` reaches the two calls of steps 2 and 3 through weak references, which take no object out of `liblightc.a`: a program that needs neither, such as one that only writes, links neither object and makes no system call before `main`. What each call sets up is read only by functions of its own object, so a program that needs it always links it.
 
 There is no C runtime, so nothing runs the program's own constructors or destructors and there is no static TLS (a library loaded with `lc_library_open` does get its `DT_INIT` and `.init_array` run, and `lc_library_close` runs its `.fini_array` and `DT_FINI`, but one with thread-local storage fails to load, with `LC_ERR_UNSUPPORTED`, as does one linked with its own `liblightc.a`). A program that uses `thread_local`, or defines a function with `__attribute__((constructor))` or `__attribute__((destructor))`, fails to link with a `lightc:` message from the linker script (`lightc.ld` or `lightc-tiny.ld`; the pkg-config flags pass `lightc.ld`). Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. `main`'s signature is `int main(int argc, char **argv, char **envp)` because there is no global `environ`.
 

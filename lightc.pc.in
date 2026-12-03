@@ -13,4 +13,8 @@ Name: lightc
 Description: Freestanding C runtime for Linux
 Version: @VERSION@
 Cflags: -I${compatdir} -I${includedir} -ffreestanding -fno-stack-protector -fno-math-errno @ARCH_CFLAGS@
-Libs: -static -nostdlib -nostartfiles -Wl,--build-id=sha1 -L${libdir} -T${libdir}/lightc/lightc.ld -llightc
+# Libs link with --gc-sections, which keeps only what the program reaches
+# from _start: liblightc.a puts each function and each variable in a
+# section of its own, and the linker scripts KEEP what a program needs that
+# nothing refers to, the build ID and the ABI tag's references among them.
+Libs: -static -nostdlib -nostartfiles -Wl,--build-id=sha1 -Wl,--gc-sections -L${libdir} -T${libdir}/lightc/lightc.ld -llightc

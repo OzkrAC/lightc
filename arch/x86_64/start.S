@@ -15,31 +15,69 @@
  *   envp[n]         (NULL)
  *   auxv[]          (ELF auxiliary vector)
  *
- * We extract argc, argv, envp and call main(argc, argv, envp).
- * Then we run the lc_atexit handlers, if the program links lifecycle.o,
- * and call exit_group(retval), which ends every thread in the process.
+ * We run the startup hooks that the program links, extract argc, argv and
+ * envp, and call main(argc, argv, envp). Then we run the lc_atexit
+ * handlers, if the program links lifecycle.o, and call exit_group(retval),
+ * which ends every thread in the process.
+ *
+ * The startup hooks. Before main, _start calls each of these that the
+ * program links, in this order, with the stack as the kernel left it, at
+ * argc, in %rdi:
+ *
+ *   lc_heap_bootstrap_main_tls  heap.o: points FS at the heap's TLS null
+ *                               sentinel while the process has one thread,
+ *                               so that the heap's first %fs:0 read never
+ *                               faults on FS base 0 (see src/heap.c)
+ *   lc_runtime_init             memory.o: keeps argc, argv, envp and the
+ *                               auxiliary vector for the startup data
+ *                               functions, and the page size of AT_PAGESZ
+ *
+ * Each is a weak reference, which takes no object out of liblightc.a: a
+ * program that never allocates links no heap.o, and so no thread.o, and
+ * makes no arch_prctl before main, and one that also reads neither the
+ * startup data nor the page size, and uses no arena and no
+ * lc_allocate_pages, links no memory.o. The hook's address is then 0, and
+ * _start skips the call. It is never 0 where the program needs the
+ * hook: what a hook sets is read only by functions of the object that
+ * defines it, the thread pointer by heap.c's and the startup data by
+ * memory.c's, so a program that links any of them links that object, and
+ * the hook with it, and the relocation of _start's reference keeps the
+ * hook's section through --gc-sections. A hook stays in the object whose
+ * state it sets up, for this to hold.
+ *
+ * What comes later attaches here. A step that must run before every hook,
+ * as a static PIE's relocation of itself, goes first, as a direct call:
+ * the hooks read their addresses from the GOT. A hook that needs the
+ * thread pointer, as a stack protector's canary at %fs:0x28 does, goes
+ * after lc_heap_bootstrap_main_tls, or is part of it, and before any hook
+ * built with the stack protector; one that reads the auxiliary vector
+ * walks it from the stack in %rdi.
  */
 
 .section .text
 .global _start
 .type _start, @function
 
+/* Call the weak hook `hook` with the initial stack in %rdi, or nothing when
+ * the program does not link it. %rsp is still the kernel's, 16-byte
+ * aligned, so the hook gets the alignment of a call. A hook clobbers the
+ * caller-saved registers only; %rsp is preserved, so argc, argv and envp
+ * are read correctly afterwards. */
+.macro START_HOOK hook
+    movq    \hook\()@GOTPCREL(%rip), %rax
+    testq   %rax, %rax
+    jz      .Lno_hook_\@
+    movq    %rsp, %rdi
+    call    *%rax
+.Lno_hook_\@:
+.endm
+
 _start:
     /* Clear frame pointer for clean backtraces */
     xorl    %ebp, %ebp
 
-    /* Point the main thread's FS at the heap TLS null sentinel while the
-     * process is still single-threaded, so the first %fs:0 read never faults
-     * on FS base 0. Done here (not lazily in the allocator) to avoid a race
-     * with a child thread's first allocation. Clobbers caller-saved regs only;
-     * %rsp is preserved, so argc/argv/envp are read correctly afterwards. */
-    call    lc_heap_bootstrap_main_tls
-
-    /* Capture the kernel's real page size (AT_PAGESZ) from the auxv while the
-     * initial stack is still intact. %rsp points at argc; it is callee-saved
-     * across the call, so the argument setup below is unaffected. */
-    movq    %rsp, %rdi
-    call    lc_runtime_init
+    START_HOOK lc_heap_bootstrap_main_tls
+    START_HOOK lc_runtime_init
 
     /* argc = *rsp */
     movq    (%rsp), %rdi
@@ -78,6 +116,10 @@ _start:
     hlt
 
 .size _start, . - _start
+
+/* The startup hooks, in heap.o and memory.o when the program links them. */
+.weak lc_heap_bootstrap_main_tls
+.weak lc_runtime_init
 
 /* In lifecycle.o, when the program links it. */
 .weak lc_lifecycle_on_main_return

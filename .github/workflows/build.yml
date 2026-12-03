@@ -173,6 +173,20 @@ jobs:
         run: |
           ninja digest-check
           sh ci/digest-check.sh
+      # ci/consumer.sh, which the pkg-config consumer job runs on a release
+      # install, here on this cell's mode: an install's flags link with
+      # --gc-sections, so in every mode hello must keep its .lightc_abi and
+      # fail to link against another minor version's library, with
+      # lightc.ld and lightc-tiny.ld, link no heap.o or memory.o, and make
+      # no system call but write and exit_group; and the startup hooks of
+      # _start must be linked wherever what they set is read. The
+      # intrinsics job checks the other compilers. This also runs when a
+      # step above failed.
+      - name: Install and build consumers with pkg-config
+        if: ${{ !cancelled() }}
+        run: |
+          command -v pkg-config >/dev/null || sudo apt-get install -y pkg-config
+          INTRINSICS_CC="$CC" sh ci/consumer.sh
       # Every ELF executable and shared object in build/, which by now holds
       # the default target, the suites and the regress programs: no RWX
       # header and a GNU_STACK RW header, and in an executable no PT_TLS
@@ -304,6 +318,14 @@ jobs:
         run: |
           set -o pipefail
           ninja smoke 2>&1 | tee build/smoke.log
+      # As in the x86_64 cells, on the faultinject library, whose
+      # lc_syscallN call the fault rules before the assembly's
+      # lc_fault_raw_syscallN.
+      - name: Install and build consumers with pkg-config
+        if: ${{ !cancelled() }}
+        run: |
+          command -v pkg-config >/dev/null || sudo apt-get install -y pkg-config
+          INTRINSICS_CC="$CC" sh ci/consumer.sh
       - name: Check the program headers of every binary
         if: ${{ !cancelled() }}
         run: sh ci/elfcheck.sh build

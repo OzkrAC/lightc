@@ -1198,14 +1198,20 @@ void **lc_heap_tls_slots(void) {
 
 /*
  * Point the main thread's TLS register at the null sentinel. Called once from
- * _start (x86_64), before main() and therefore before any other thread can
- * exist. This is what makes the very first `%fs:0` read on the main thread
- * safe. It replaces a former lazy, process-global "ready" flag whose fatal flaw
- * was that ANY thread's first allocation flipped it: a child that allocated
+ * _start, before main() and therefore before any other thread can exist.
+ * This is what makes the very first `%fs:0` read on the main thread safe. It
+ * replaces a former lazy, process-global "ready" flag whose fatal flaw was
+ * that ANY thread's first allocation flipped it: a child that allocated
  * before main did would set the flag, so main's first read then skipped its own
  * FS setup and faulted on FS base 0. Doing it eagerly while single-threaded
  * removes the race entirely — every thread that ever calls get_local() now has
  * a valid TLS register (main via this call, children via CLONE_SETTLS).
+ *
+ * _start calls it through a weak reference, on both arches, so a program
+ * that never allocates links no heap.o and makes no arch_prctl at startup.
+ * The reference is set wherever it is needed: only this file reads the TLS
+ * register (tls_read), so a program that links any of its functions links
+ * this one, which must stay in this file (arch/x86_64/start.S).
  *
  * On aarch64 TPIDR_EL0 starts at 0 and tls_read() already treats 0 as
  * "uninitialized" without faulting, so no eager setup is required there.
