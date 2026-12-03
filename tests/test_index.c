@@ -1244,6 +1244,26 @@ static void case_lc_async_ring_fd(void) {
     (void)fd;
 }
 
+/* lightc/heap.h: only lc_heap_collect and lc_heap_trim have cases, so the
+ * header is not in covered below. Each case gives its call something to
+ * give back first, with the heap calls that make it: an empty page for
+ * lc_heap_collect, which it madvises; for lc_heap_trim, two reserve pages,
+ * which four pages of a class freed in order leave, and a large block in
+ * the large-block cache, which it madvises and unmaps. */
+static void case_lc_heap_collect(void) {
+    lc_heap_free(lc_heap_allocate(2000).value);
+    enter();
+    (void)lc_heap_collect();
+}
+static void case_lc_heap_trim(void) {
+    void *blocks[4 * 18];   /* 3500 bytes take the 3584-byte class, 18 a page */
+    for (size_t i = 0; i < 4 * 18; i++) blocks[i] = lc_heap_allocate(3500).value;
+    for (size_t i = 0; i < 4 * 18; i++) lc_heap_free(blocks[i]);
+    lc_heap_free(lc_heap_allocate(20000).value);
+    enter();
+    (void)lc_heap_trim(0);
+}
+
 /* --- The table --- */
 
 typedef struct {
@@ -1385,6 +1405,8 @@ static const index_case cases[] = {
     CASE(lc_cpu_count_available),
 
     CASE(lc_async_ring_fd),
+
+    CASE(lc_heap_collect), CASE(lc_heap_trim),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -1585,6 +1607,9 @@ static void test_cpu_h(void)      { check_header("lightc/cpu.h"); }
 static void test_sort_h(void)     { check_header("lightc/sort.h"); }
 /* async.h, which is not in covered, has one case: lc_async_ring_fd's. */
 static void test_async_h(void)    { check_header("lightc/async.h"); }
+/* heap.h, which is not in covered either, has two: lc_heap_collect's and
+ * lc_heap_trim's. */
+static void test_heap_h(void)     { check_header("lightc/heap.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1653,5 +1678,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_cpu_h);
     TEST_RUN(test_sort_h);
     TEST_RUN(test_async_h);
+    TEST_RUN(test_heap_h);
     return test_main();
 }

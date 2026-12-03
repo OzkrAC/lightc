@@ -288,7 +288,12 @@ typedef struct lc_free_node {
  *   -> FREE             delay has passed (heap_purge), of a page that the
  *                       free above empties when the reserve is full, and, at
  *                       its exit, of each reserve page and each page that is
- *                       empty once its remote frees are drained. The owner
+ *                       empty once its remote frees are drained. So too, on
+ *                       the owner's demand, lc_heap_collect's release of each
+ *                       page of its lists that is empty once its collect list
+ *                       is applied and its remote frees drained, the head
+ *                       too, and lc_heap_trim's of each reserve page (see
+ *                       Giving memory back on demand). The owner
  *                       madvises the page while it is its own still, then
  *                       page_free_mark gives it back to its segment under
  *                       heap_global_lock.
@@ -593,8 +598,9 @@ static lc_heap_segment *heap_unmapping;
 static _Atomic(uint32_t) heap_segments_in_flight;
 
 /* Every holder of heap_global_lock releases it with this, which applies
- * the orphan frees first (see Orphan frees). */
-static void heap_global_unlock(void);
+ * the orphan frees first (see Orphan frees), and returns the pages it gave
+ * back once it had released the lock. */
+static size_t heap_global_unlock(void);
 
 /* The abandoned pages of each size class (see Page states), doubly linked
  * through their `next` and `prev`: those with at least a quarter of their
@@ -1090,11 +1096,16 @@ static uint32_t large_cache_evict(uint32_t entries, size_t bytes, lc_large_cache
 }
 
 /* Unmaps the `count` mappings of `list`, which large_cache_evict took out
- * of the cache. With no heap lock held. A munmap that fails leaves its
- * mapping, which nothing points to any more, as lc_heap_free always has
- * for a large block. */
-static void large_cache_unmap(const lc_large_cache_entry *list, uint32_t count) {
-    for (uint32_t i = 0; i < count; i++) (void)heap_unmap(list[i].ptr, list[i].pages * LC_PAGE_SIZE);
+ * of the cache, and returns the bytes of those it unmapped. With no heap
+ * lock held. A munmap that fails leaves its mapping, which nothing points
+ * to any more, as lc_heap_free always has for a large block. */
+static size_t large_cache_unmap(const lc_large_cache_entry *list, uint32_t count) {
+    size_t unmapped = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        size_t bytes = list[i].pages * LC_PAGE_SIZE;
+        if (heap_unmap(list[i].ptr, bytes) == 0) unmapped += bytes;
+    }
+    return unmapped;
 }
 
 /* Puts the mapping `block`, of `pages` pages and at most
@@ -1111,7 +1122,7 @@ static void large_cache_put_evicting(uint8_t *block, size_t pages) {
     large_cache[large_cache_count++] = (lc_large_cache_entry){ .ptr = block, .pages = pages };
     large_cache_bytes += bytes;
     heap_lock_release(&large_cache_lock);
-    large_cache_unmap(evicted, count);
+    (void)large_cache_unmap(evicted, count);
 }
 
 /* --- Thread-local heap lookup --- */
@@ -1782,7 +1793,8 @@ static void orphan_collect(void) {
  * and to put back a segment whose munmap failed, and goes round again,
  * until a release leaves nothing to do. So a page that a holder of the lock
  * gives back is back, and its segment unmapped, by the time the holder
- * returns from this, and no system call is made under the lock.
+ * returns from this, and no system call is made under the lock. Returns
+ * how many pages it gave back so, for lc_heap_collect to count.
  *
  * The check after the release and the retry after a push in orphan_free
  * are the two halves of a store-buffer pattern: a pusher stores to
@@ -1801,7 +1813,8 @@ static void orphan_collect(void) {
  * between the fence and the read does not change that: when it takes the
  * lock again, the next round applies what was pushed.
  */
-static void heap_global_unlock(void) {
+static size_t heap_global_unlock(void) {
+    size_t released = 0;
     for (;;) {
         orphan_collect();
         lc_heap_page *pages = heap_releasing;
@@ -1824,12 +1837,13 @@ static void heap_global_unlock(void) {
             while (pages != NULL) {
                 lc_heap_page *next = pages->next;
                 page_free_mark(pages);   /* may retire its segment, for the next round */
+                released++;
                 pages = next;
             }
             continue;
         }
-        if (atomic_load_explicit(&orphan_frees, memory_order_relaxed) == NULL) return;
-        if (!heap_lock_try(&heap_global_lock)) return;
+        if (atomic_load_explicit(&orphan_frees, memory_order_relaxed) == NULL) return released;
+        if (!heap_lock_try(&heap_global_lock)) return released;
     }
 }
 
@@ -2687,4 +2701,165 @@ void lc_heap_reset_stats(void) {
     atomic_store_explicit(&stat_large_cache_hits, 0, memory_order_relaxed);
     atomic_store_explicit(&stat_pages_reclaimed, 0, memory_order_relaxed);
 #endif
+}
+
+/* --- Giving memory back on demand: lc_heap_collect and lc_heap_trim ---
+ *
+ * The heap holds memory it could give back, each kind for a reason:
+ *
+ *   - pages of a thread's whose blocks other threads have freed, which the
+ *     owner learns of only when an allocation of its walks the page's list,
+ *     or applies its collect list as it needs a new page: a thread that
+ *     stops allocating, or allocates only from pages that have room, keeps
+ *     those pages resident;
+ *   - the empty head page of each class, kept so that a loop of pairs does
+ *     not fault its page in again at every pair;
+ *   - the reserve, at most two empty pages per class, which only the
+ *     owner's own operations count down;
+ *   - the large-block cache, at most 16 mappings and 64 MiB of freed large
+ *     blocks, shared by every thread.
+ *
+ * lc_heap_collect gives back the first two: on the calling thread, it
+ * applies its collect list, drains the remote frees of every page on the
+ * lists the allocation walk looks at, and gives back each page that is
+ * then empty, the head too; under heap_global_lock, it applies the orphan
+ * frees that wait (orphan_collect, which heap_global_unlock runs first),
+ * and gives back the abandoned pages that they empty, and puts a segment
+ * that has no page in use, as one whose munmap failed is put back, to be
+ * unmapped once more. lc_heap_trim gives back the other two: every reserve
+ * page of the calling thread, and the oldest mappings of the cache until
+ * it holds at most the bytes the caller keeps. Each page is madvised with
+ * no lock held, while it is still the caller's, or after the lock is
+ * released when the holder found it (heap_global_unlock), and each mapping
+ * is unmapped after large_cache_lock is released, as everywhere else in
+ * the heap (see No system call under a heap lock). Neither waits for a
+ * free that another thread is making at the same time.
+ *
+ * Neither makes a local for a thread that has none: such a thread holds no
+ * page, so only the parts under the heap's locks have work. Each thread's
+ * pages and reserve are its own, so a program gives back what each of its
+ * threads holds by calling them on that thread, or lets the thread's exit
+ * do it.
+ */
+
+/*
+ * For lc_heap_collect: apply `local`'s collect list as heap_collect does,
+ * but put each page that was full at the head of its class's list without
+ * taking the head it displaces off the list, as the walk of
+ * collect_own_pages then gives back every page of the list that is empty.
+ * Owner only; no lock.
+ */
+static void collect_list_apply(lc_heap_local *local) {
+    lc_free_node *list = atomic_exchange_explicit(&local->collect, NULL, memory_order_acquire);
+    while (list != NULL) {
+        lc_free_node *next = list->next;   /* the bitmap free may reuse the block */
+        lc_heap_page *page = page_from_pointer(list);
+        HEAP_COUNT_VISIT();
+        HEAP_CHECK_STATE((page->state == PAGE_FULL || page->state == PAGE_OWNED) && page->owner == local,
+                         "lightc: heap block queued on a collect list not its page's owner's\n");
+        collect_page(page);
+        bitmap_free_block(page, list);
+        if (page->state == PAGE_FULL) {
+            uint32_t bucket = page->bucket;
+            page_list_unlink(&local->full[bucket], page);
+            atomic_fetch_and_explicit(&page->remote_free_list, ~REMOTE_FULL, memory_order_relaxed);
+            page->state = PAGE_OWNED;
+            page_list_push(&local->pages[bucket], page);
+        }
+        list = next;
+    }
+}
+
+/*
+ * For lc_heap_collect: the pages of `local` that are empty once its
+ * collect list is applied and the remote frees of each page on the lists
+ * the allocation walk looks at are drained, the head of a class too, each
+ * taken off its list, linked through `next`, in state PAGE_RESERVE out of
+ * the reserve, on their way back; their count in *count. A page on the full
+ * list is full but for frees that are on their way to the collect list, and
+ * stays there. Owner only; no lock.
+ */
+static lc_heap_page *collect_own_pages(lc_heap_local *local, size_t *count) {
+    collect_list_apply(local);
+    lc_heap_page *empty = NULL;
+    for (uint32_t bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+        lc_heap_page *page = local->pages[bucket];
+        while (page != NULL) {
+            lc_heap_page *next = page->next;
+            HEAP_COUNT_VISIT();
+            drain_remote_frees(page);
+            if (page->used_count == 0) {
+                HEAP_CHECK_STATE(page->state == PAGE_OWNED, "lightc: heap page emptied on its full list\n");
+                page_list_unlink(&local->pages[bucket], page);
+                page->state = PAGE_RESERVE;   /* on its way back, out of the reserve */
+                page->next = empty;
+                empty = page;
+                (*count)++;
+            }
+            page = next;
+        }
+    }
+    return empty;
+}
+
+/* For lc_heap_collect: each segment of all_segments with no page in use,
+ * as one whose munmap failed is put back, goes to heap_unmapping again,
+ * for heap_global_unlock to unmap once it has released the lock. Caller
+ * holds heap_global_lock. */
+static void segments_retire_empty(void) {
+    lc_heap_segment **link = &all_segments;
+    while (*link != NULL) {
+        lc_heap_segment *seg = *link;
+        if (seg->used_page_count != 0) {
+            link = &seg->next;
+            continue;
+        }
+        *link = seg->next;
+        seg->next = heap_unmapping;
+        heap_unmapping = seg;
+        atomic_fetch_add_explicit(&heap_segments_in_flight, 1, memory_order_relaxed);
+    }
+}
+
+size_t lc_heap_collect(void) {
+    lc_heap_local *local = tls_read();
+    size_t pages = 0;
+    lc_heap_page *empty = local != NULL ? collect_own_pages(local, &pages) : NULL;
+    for (lc_heap_page *page = empty; page != NULL; page = page->next) heap_advise(page);
+
+    heap_lock_acquire(&heap_global_lock);
+    while (empty != NULL) {
+        lc_heap_page *next = empty->next;
+        page_free_mark(empty);   /* may retire its segment */
+        empty = next;
+    }
+    segments_retire_empty();
+    pages += heap_global_unlock();   /* applies the orphan frees first */
+    return pages * ALLOC_PAGE_SIZE;
+}
+
+size_t lc_heap_trim(size_t keep_bytes) {
+    size_t given = 0;
+    lc_heap_local *local = tls_read();
+    if (local != NULL) {
+        lc_heap_page *reserve = NULL;
+        for (uint32_t bucket = 0; bucket < BUCKET_COUNT; bucket++) {
+            for (uint32_t i = 0; i < HEAP_RESERVE_MAX; i++) {
+                lc_heap_page *page = local->reserve[bucket][i].page;
+                if (page == NULL) continue;
+                local->reserve[bucket][i].page = NULL;
+                page->next = reserve;
+                reserve = page;
+                given += ALLOC_PAGE_SIZE;
+            }
+        }
+        local->purge_at = UINT64_MAX;   /* no reserve page */
+        if (reserve != NULL) pages_release(reserve);
+    }
+
+    lc_large_cache_entry evicted[LARGE_CACHE_SIZE];
+    heap_lock_acquire(&large_cache_lock);
+    uint32_t count = large_cache_evict(LARGE_CACHE_SIZE, keep_bytes, evicted);
+    heap_lock_release(&large_cache_lock);
+    return given + large_cache_unmap(evicted, count);
 }

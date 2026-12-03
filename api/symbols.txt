@@ -148,6 +148,7 @@ T lc_hashmap_set
 T lc_heap_allocate
 T lc_heap_allocate_zeroed
 T lc_heap_bootstrap_main_tls
+T lc_heap_collect
 B lc_heap_debug_pages_in_use # only without NDEBUG
 B lc_heap_debug_pages_visited # only without NDEBUG
 T lc_heap_fork_child
@@ -160,6 +161,7 @@ T lc_heap_reset_stats
 T lc_heap_thread_exit
 T lc_heap_tls_sentinel
 T lc_heap_tls_slots
+T lc_heap_trim
 T lc_kernel_clone
 T lc_kernel_execute
 T lc_kernel_fork

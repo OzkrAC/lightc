@@ -49,6 +49,33 @@ lc_result_ptr lc_heap_reallocate(void *ptr, size_t new_size);
 [[gnu::hot]]
 void lc_heap_free(void *ptr);
 
+/* --- Giving memory back on demand ---
+ *
+ * The heap keeps some free memory resident, for speed: the pages of a
+ * thread that other threads' frees emptied, which the thread learns of only
+ * as it goes on allocating, if it does; the empty head page of each
+ * class; up to two empty reserve pages per class; and up to 64 MiB of freed
+ * large blocks in the large-block cache. Most of it goes back by itself, as
+ * the thread goes on allocating and freeing or exits. A program that goes
+ * idle, as a daemon after a burst or once its workers have exited, gives it
+ * back at once with these two calls, on each thread that has allocated:
+ * lc_heap_collect, then lc_heap_trim(0). Both are safe while other threads
+ * allocate and free. Neither may be called from a signal handler or the
+ * child of a raw clone, as no heap call may. docs/heap.html says more.
+ */
+
+/* Give back the calling thread's slab pages that hold no block once the
+ * frees of other threads into them are applied, and the pages of exited
+ * threads that such frees emptied. Returns the bytes given back, 64 KiB a
+ * page. Pages of other live threads are theirs to give back. */
+size_t lc_heap_collect(void);
+
+/* Give back the calling thread's reserve pages, and unmap the oldest
+ * mappings of the large-block cache until it keeps at most `keep_bytes` of
+ * them. Returns the bytes given back: the reserve pages', 64 KiB each, and
+ * the unmapped mappings'. lc_heap_trim(0) empties the cache. */
+size_t lc_heap_trim(size_t keep_bytes);
+
 /* --- Statistics ---
  *
  * Controlled by LC_STATS. Default: on in debug (no NDEBUG), off in release.

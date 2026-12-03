@@ -235,6 +235,11 @@ lc_heap_allocate_zeroed	madvise	x86_64 aarch64
 lc_heap_allocate_zeroed	mmap	x86_64 aarch64
 lc_heap_allocate_zeroed	munmap	x86_64 aarch64
 lc_heap_allocate_zeroed	write	x86_64 aarch64
+lc_heap_collect	exit_group	x86_64 aarch64
+lc_heap_collect	futex	x86_64 aarch64
+lc_heap_collect	madvise	x86_64 aarch64
+lc_heap_collect	munmap	x86_64 aarch64
+lc_heap_collect	write	x86_64 aarch64
 lc_heap_free	arch_prctl	x86_64
 lc_heap_free	exit_group	x86_64 aarch64
 lc_heap_free	futex	x86_64 aarch64
@@ -258,6 +263,11 @@ lc_heap_tls_slots	futex	x86_64 aarch64
 lc_heap_tls_slots	gettid	x86_64 aarch64
 lc_heap_tls_slots	mmap	x86_64 aarch64
 lc_heap_tls_slots	write	x86_64 aarch64
+lc_heap_trim	exit_group	x86_64 aarch64
+lc_heap_trim	futex	x86_64 aarch64
+lc_heap_trim	madvise	x86_64 aarch64
+lc_heap_trim	munmap	x86_64 aarch64
+lc_heap_trim	write	x86_64 aarch64
 lc_kernel_advise_memory	madvise	x86_64 aarch64
 lc_kernel_bpf	bpf	x86_64 aarch64
 lc_kernel_capget	capget	x86_64 aarch64

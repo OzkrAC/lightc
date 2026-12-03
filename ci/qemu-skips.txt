@@ -27,14 +27,15 @@ test_lightio    13
 test_syscall    6
 
 # qemu-user does not run a guest's seccomp filter, and test_index runs each
-# function under one, so its twenty-one tests that do skip, one for each
-# header it covers and one for async.h's lc_async_ring_fd: string.h,
+# function under one, so its twenty-two tests that do skip, one for each
+# header it covers, one for async.h's lc_async_ring_fd and one for heap.h's
+# lc_heap_collect and lc_heap_trim: string.h,
 # path.h, parse.h, assert.h and sort.h, whose functions make no system
 # call or only end the process, are among them, and so is cpu.h, whose
 # calls are lc_cpu_count_available's sched_getaffinity, mmap and munmap.
-# The twenty-second, that every covered function has a case, needs no
+# The twenty-third, that every covered function has a case, needs no
 # filter and runs.
-test_index      21
+test_index      22
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'
@@ -178,8 +179,11 @@ regress/HEAP-fork-locks          2
 regress/HEAP-thread-exit-leak    3
 
 # qemu-user makes CLONE_VFORK a fork, whose child shares no memory and does
-# not hold its parent, so test_heap's three tests of a vfork skip.
-test_heap                        3
+# not hold its parent, so test_heap's three tests of a vfork skip. Its test
+# that lc_heap_collect and lc_heap_trim bring VmRSS back after 100 exited
+# threads skips too, as VmRSS is the emulator's there (see
+# HEAP-thread-exit-leak above): 4. Its other tests of the two run.
+test_heap                        4
 
 # Under qemu-user the minor faults of /proc/self/stat are the emulator's,
 # all 0, so a gating guard of tests/heap_policy.h that counts them measures

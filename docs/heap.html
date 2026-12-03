@@ -65,11 +65,22 @@ A free that would take the cache past 16 entries or 64 MiB evicts the cache's ol
 
 ### Reclamation {#reclaim}
 
-When the last block in a slab page is freed on its owning thread, the page is kept or returned to its segment (`madvise(MADV_DONTNEED)`), and a fully empty segment is unmapped. The head page of each bucket, where the next allocation of the bucket looks first, is kept even when it is empty, so that a loop that allocates and frees a block beside full pages of its bucket does not give its page back and fault it in again at every iteration. A page that empties while it is not the head, or an empty head that a page moved to the head displaces, joins the bucket's reserve, at most two pages per bucket, where it stays resident for the next allocation of the bucket that finds every page of its list full: so a batch that spills onto a second page reuses it at every batch instead of faulting in a fresh one. A reserve page that 4096 allocations and frees of its thread (the purge delay) have passed without reusing goes back to its segment then, and a page that empties while the reserve holds two goes back at once. The footprint tracks live usage rather than growing monotonically: at most two empty pages per bucket, besides the head, stay with a thread, 128 KiB per bucket and at most 3.4 MiB in all (27 of the 29 buckets are distinct sizes), and only while the thread keeps allocating and freeing, as only its own operations count the delay down. A thread that stops calling the heap keeps its reserve until it exits.
+When the last block in a slab page is freed on its owning thread, the page is kept or returned to its segment (`madvise(MADV_DONTNEED)`), and a fully empty segment is unmapped. The head page of each bucket, where the next allocation of the bucket looks first, is kept even when it is empty, so that a loop that allocates and frees a block beside full pages of its bucket does not give its page back and fault it in again at every iteration. A page that empties while it is not the head, or an empty head that a page moved to the head displaces, joins the bucket's reserve, at most two pages per bucket, where it stays resident for the next allocation of the bucket that finds every page of its list full: so a batch that spills onto a second page reuses it at every batch instead of faulting in a fresh one. A reserve page that 4096 allocations and frees of its thread (the purge delay) have passed without reusing goes back to its segment then, and a page that empties while the reserve holds two goes back at once. The footprint tracks live usage rather than growing monotonically: at most two empty pages per bucket, besides the head, stay with a thread, 128 KiB per bucket and at most 3.4 MiB in all (27 of the 29 buckets are distinct sizes), and only while the thread keeps allocating and freeing, as only its own operations count the delay down. A thread that stops calling the heap keeps its reserve until it exits, or until it calls `lc_heap_trim` ([Giving memory back](#give-back)).
 
 :::note
 The TLS register must be valid before the first `%fs:0` read; `_start` establishes it for the main thread and `CLONE_SETTLS` for children (see [Threads](threads.html#detail)). This is why the heap and thread modules are intertwined.
 :::
+
+### Giving memory back on demand {#give-back}
+
+The heap keeps some free memory resident, so that the next allocations need no system call and fault no page in, and most of it goes back by itself as a thread goes on allocating and freeing, or exits. A program about to go idle gives it back at once instead, with two calls on each thread that has allocated: `lc_heap_collect()`, then `lc_heap_trim(0)`. A daemon calls them after a burst of requests, or before a long idle; a program that starts workers calls them once the workers have exited and it has freed what they left it. Each returns the bytes it gave back.
+
+- **`lc_heap_collect`** is for the frees the thread has not learned of yet. Another thread's free into a page of the thread waits on the page, or on the thread's collect list, until an allocation of the thread walks past the page or needs a new page; a thread that stopped allocating, or allocates only from pages that have room, keeps those pages resident, however many of their blocks are free. It applies the collect list, drains the remote frees of every page on its lists, and gives back each page that is then empty, the empty head page of each size class too. It also applies, under the global lock, the frees into exited threads' pages that wait for a holder of the lock, and gives back a page that such a free empties, though each holder of the lock applies those as it releases it anyway; and it unmaps a segment with no page in use that an earlier `munmap` failed to unmap. Free pages in segments were madvised when they went back, and a segment is unmapped when its last page goes back, so there is nothing more to give back there.
+- **`lc_heap_trim(keep_bytes)`** is for what the heap keeps on purpose. It gives back every reserve page of the thread, and unmaps the oldest mappings of the large-block cache until the cache holds at most `keep_bytes` bytes of mappings. `keep_bytes` bounds the cache alone: the reserve always goes. `lc_heap_trim(0)` empties the cache, and `lc_heap_trim(SIZE_MAX)` gives back the reserve alone.
+
+Neither makes a system call with one of the heap's locks held, as no heap call does: each madvises a page while it is the thread's own, or once the global lock is released when it found the page empty under it, and unmaps a mapping once the cache's lock is released. So they are safe, and cheap for the others, while other threads allocate and free; a free that another thread makes at the same time may land after the call has looked at its page, and waits for the next. A thread's pages and reserve are its own: the calls give back the calling thread's, and those of exited threads, but not those of another live thread, which calls them itself, or gives them back as it goes on or exits. A thread that has made no heap call has no page and no reserve, and the calls set up no heap state for it: only their parts under the heap's locks run. They work in the child of a fork as in any thread. As every heap call, neither may be called from a signal handler or in the child of a raw clone.
+
+After 100 threads have each allocated 1 MiB in 64-byte blocks and exited, and main has freed every block, the pages of the threads are back already, as main's frees emptied them. What stays is main's own: the pages of blocks that main allocated and the threads freed, which `lc_heap_collect` gives back, and the large blocks main freed into the cache, which `lc_heap_trim(0)` gives back. `test_heap`'s `test_heap_collect_and_trim_after_exited_threads` prints the VmRSS after each step.
 
 ### Thread exit {#thread-exit}
 
@@ -113,8 +124,8 @@ The transitions:
 - **full to owned:** a free makes room in it: the owner's own free, or the collect of a block that another thread's free queued. It goes to the head of its class's list.
 - **owned to reserve:** the owner's free empties a page that is not the head of its class's list, or moves a full page to the head in place of an empty head, while the class's reserve holds fewer than two pages. A full page that empties so has left the full list first, and follows the same rules.
 - **reserve to owned:** an allocation that finds no free block in its own pages of the class takes the newest reserve page of the class, before it looks for an abandoned page or a fresh one.
-- **owned to free:** as owned to reserve, but with two pages in the class's reserve already; or the owner exits and the page is empty once its remote frees are drained.
-- **reserve to free:** the purge delay passes without an allocation reusing the page, or the owner exits.
+- **owned to free:** as owned to reserve, but with two pages in the class's reserve already; or the owner exits, or calls `lc_heap_collect`, and the page is empty once its remote frees are drained.
+- **reserve to free:** the purge delay passes without an allocation reusing the page, or the owner exits, or calls `lc_heap_trim`.
 - **owned or full to abandoned:** the owner exits while the page still holds a block. From then on a free into the page is applied under the global lock, or waits on its orphan list for a holder of the lock, as above.
 - **abandoned to owned:** an allocation that finds no free block in its own pages of the class adopts an abandoned page of the class with at least a quarter of its blocks free, before it takes a fresh one. A page with fewer is left: it would give the adopter a few blocks, then sit full in its list.
 - **abandoned to free:** the free of the page's last block is applied.
@@ -185,6 +196,28 @@ Resize an allocation, preserving contents up to the smaller of the old and new s
 void lc_heap_free(void *ptr);
 ```
 Free a block returned by one of the allocate calls. `NULL` is a no-op. Safe to call from a thread other than the one that allocated the block (the free is routed to the owner).
+:::
+
+:::member{#lc_heap_collect}
+```c
+size_t lc_heap_collect(void);
+```
+Give back the calling thread's slab pages that hold no block once the frees of other threads into them are applied, the empty head page of each size class too, and the pages of exited threads that waiting frees empty ([Giving memory back](#give-back)).
+
+**Returns** — `size_t`: the bytes given back, 64 KiB a page, or 0. It cannot fail: a page whose `madvise` fails is back in its segment all the same, as at any other reclaim.
+:::
+
+:::member{#lc_heap_trim}
+```c
+size_t lc_heap_trim(size_t keep_bytes);
+```
+Give back the calling thread's reserve pages, and unmap the oldest mappings of the large-block cache until it holds at most `keep_bytes` bytes of them ([Giving memory back](#give-back)).
+
+| Parameter | |
+|---|---|
+| `keep_bytes` | the bytes of cached large mappings to keep, at most: `0` empties the cache, `SIZE_MAX` leaves it as it is and gives back the reserve alone |
+
+**Returns** — `size_t`: the bytes given back, 64 KiB for each reserve page and the size of each mapping it unmapped, or 0. It cannot fail: a mapping whose `munmap` fails is left, as at any other eviction, and not counted.
 :::
 
 :::member{#lc_heap_get_stats}

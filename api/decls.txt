@@ -86,12 +86,14 @@ lightc/format.h: [[gnu::nonnull(2)]] lc_result lc_format_print_line(int32_t fd, 
 lightc/format.h: [[gnu::const]] lc_format lc_format_start(char *buffer, size_t capacity);
 lightc/heap.h: [[nodiscard, gnu::hot]] lc_result_ptr lc_heap_allocate(size_t size);
 lightc/heap.h: [[nodiscard, gnu::hot]] lc_result_ptr lc_heap_allocate_zeroed(size_t size);
+lightc/heap.h: size_t lc_heap_collect(void);
 lightc/heap.h: [[gnu::hot]] void lc_heap_free(void *ptr);
 lightc/heap.h: void lc_heap_get_stats(lc_heap_stats *stats);
 lightc/heap.h: [[nodiscard, gnu::hot]] lc_result_ptr lc_heap_reallocate(void *ptr, size_t new_size);
 lightc/heap.h: void lc_heap_reset_stats(void);
 lightc/heap.h: typedef struct { ... } lc_heap_stats;
 lightc/heap.h: void **lc_heap_tls_slots(void);
+lightc/heap.h: size_t lc_heap_trim(size_t keep_bytes);
 lightc/io.h: typedef struct { ... } lc_directory;
 lightc/io.h: void lc_directory_close(lc_directory *dir);
 lightc/io.h: [[nodiscard]] lc_result lc_directory_create_all(const char *path, int32_t mode);

@@ -2717,6 +2717,571 @@ static void test_heap_large_cache_threads_at_once(void) {
     TEST_ASSERT(cache_count() <= (uint64_t)CACHE_ENTRIES);
 }
 
+/* ===== lc_heap_collect and lc_heap_trim: giving memory back on demand =====
+ *
+ * lc_heap_collect gives back the calling thread's pages that hold no block
+ * once the frees other threads made into them are applied, its empty head
+ * pages too, and the pages of exited threads that waiting frees empty;
+ * lc_heap_trim gives back the calling thread's reserve pages and the
+ * large-block cache's mappings beyond the bytes it is told to keep. Each
+ * returns the bytes it gave back. Each test starts by calling both, so
+ * that what it counts after is what it made itself; and its process is its
+ * own, so the cache holds only what it put there.
+ */
+
+/* Gives the thread a local, and gives back whatever the heap holds empty. */
+static void give_back_start(void) {
+    lc_heap_free(lc_heap_allocate(16).value);
+    (void)lc_heap_collect();
+    (void)lc_heap_trim(0);
+}
+
+/* 2000-byte requests take the 2048-byte class, 32 blocks a page. */
+#define CO_SIZE   2000
+#define CO_BLOCKS 32
+#define CO_PAGES  8
+#define CO_PAGE   ((size_t)65536)
+
+static void *co_blocks[CO_PAGES * CO_BLOCKS];
+
+/*
+ * A thread that allocated pages of a class, and stopped allocating in it,
+ * keeps them while other threads free their blocks: the frees wait on the
+ * pages' lists, and on the thread's collect list for the pages that were
+ * full, for an allocation of the class that does not come. lc_heap_collect
+ * applies them, and gives back each page that is then empty, the head of
+ * the class too; with half the blocks of each page freed, it gives back
+ * none, and the next allocations of the class find the room in those pages.
+ */
+static void test_heap_collect_gives_back_pages_that_remote_frees_emptied(void) {
+    give_back_start();
+    TEST_REQUIRE(full_fill(co_blocks, CO_SIZE, CO_BLOCKS, CO_PAGES));
+    int64_t in_use = full_in_use();
+    uint64_t reclaimed = pages_reclaimed();
+
+    /* Half of each page's blocks, from another thread: no page empties. */
+    static void *half[CO_PAGES * CO_BLOCKS / 2];
+    for (uint32_t i = 0; i < CO_PAGES * CO_BLOCKS / 2; i++) half[i] = co_blocks[2 * i];
+    TEST_REQUIRE(full_free_from_a_thread(half, CO_PAGES * CO_BLOCKS / 2));
+    TEST_ASSERT_EQ(lc_heap_collect(), (size_t)0);
+    TEST_ASSERT_EQ(full_in_use(), in_use);
+    for (uint32_t i = 0; i < CO_PAGES * CO_BLOCKS / 2; i++) {
+        lc_result_ptr r = lc_heap_allocate(CO_SIZE);
+        TEST_REQUIRE_PTR_OK(r);
+        co_blocks[2 * i] = r.value;
+        bool on_a_page_of_them = false;
+        for (uint32_t p = 0; p < CO_PAGES; p++)
+            if (same_page(r.value, co_blocks[p * CO_BLOCKS + 1])) on_a_page_of_them = true;
+        TEST_ASSERT(on_a_page_of_them);
+    }
+    TEST_ASSERT_EQ(full_in_use(), in_use);
+
+    /* Every block, from another thread: every page empties. */
+    TEST_REQUIRE(full_free_from_a_thread(co_blocks, CO_PAGES * CO_BLOCKS));
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), reclaimed);
+#else
+    (void)reclaimed;
+#endif
+    size_t given = lc_heap_collect();
+    _test_print_text("  lc_heap_collect gave back ");
+    lc_print_unsigned(TEST_FD, given);
+    _test_print_text(" bytes\n");
+    TEST_ASSERT_EQ(given, CO_PAGES * CO_PAGE);
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), reclaimed + CO_PAGES);
+#endif
+    if (full_counted()) TEST_ASSERT_EQ(full_in_use(), in_use - CO_PAGES);
+    TEST_ASSERT_EQ(lc_heap_collect(), (size_t)0);
+
+    /* The class works as before. */
+    TEST_REQUIRE(full_fill(co_blocks, CO_SIZE, CO_BLOCKS, CO_PAGES));
+    for (uint32_t i = 0; i < CO_PAGES * CO_BLOCKS; i++) lc_heap_free(co_blocks[i]);
+}
+
+/* The empty head page of a class, which the heap keeps so that pairs of an
+ * allocation and a free do not fault it in again, goes back at
+ * lc_heap_collect, and the next allocation of the class takes a page
+ * again. */
+static void test_heap_collect_gives_back_an_empty_head_page(void) {
+    give_back_start();
+    lc_result_ptr r = lc_heap_allocate(CO_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    uint64_t reclaimed = pages_reclaimed();
+    lc_heap_free(r.value);
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), reclaimed);
+#else
+    (void)reclaimed;
+#endif
+    TEST_ASSERT_EQ(lc_heap_collect(), CO_PAGE);
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), reclaimed + 1);
+#endif
+    r = lc_heap_allocate(CO_SIZE);
+    TEST_REQUIRE_PTR_OK(r);
+    ((uint8_t *)r.value)[CO_SIZE - 1] = 1;
+    lc_heap_free(r.value);
+}
+
+/*
+ * lc_heap_trim gives back every reserve page of the calling thread, and
+ * unmaps the oldest mappings of the large-block cache until it keeps at
+ * most the bytes it is told to: with SIZE_MAX, the reserve alone; with the
+ * newest mapping's bytes, all but that one; with 0, the rest. Four full
+ * pages of a class freed in order leave two of them in the reserve (see
+ * test_heap_reserve_keeps_two_displaced_heads).
+ */
+static void test_heap_trim_gives_back_the_reserve_and_the_cache(void) {
+    give_back_start();
+    TEST_REQUIRE(cache_start());
+    TEST_REQUIRE(reserve_fill(4));
+    reserve_free(4);
+    uint8_t *nine = cache_block(9);
+    uint8_t *seventeen = cache_block(17);
+    uint8_t *thirty_three = cache_block(33);
+    TEST_REQUIRE(nine != NULL && seventeen != NULL && thirty_three != NULL);
+    lc_heap_free(nine);
+    lc_heap_free(seventeen);
+    lc_heap_free(thirty_three);
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)3);
+
+    uint64_t reclaimed = pages_reclaimed();
+    TEST_ASSERT_EQ(lc_heap_trim(SIZE_MAX), RESERVE_PAGES * CO_PAGE);
+#if LC_STATS
+    TEST_ASSERT_EQ(pages_reclaimed(), reclaimed + RESERVE_PAGES);
+#else
+    (void)reclaimed;
+#endif
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)3);
+    TEST_ASSERT_EQ(lc_heap_trim(SIZE_MAX), (size_t)0);
+
+    TEST_ASSERT_EQ(lc_heap_trim(33 * LC_PAGE_SIZE), (size_t)(9 + 17) * LC_PAGE_SIZE);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+    uint8_t *again = cache_block(33);   /* the newest stayed */
+    TEST_ASSERT(again == thirty_three);
+    lc_heap_free(again);
+    TEST_ASSERT_EQ(lc_heap_trim(0), (size_t)33 * LC_PAGE_SIZE);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    TEST_ASSERT_EQ(lc_heap_trim(0), (size_t)0);
+
+    /* The class takes pages again, the reserve fills again. */
+    TEST_REQUIRE(reserve_fill(4));
+    reserve_free(4);
+    TEST_ASSERT_EQ(lc_heap_trim(0), RESERVE_PAGES * CO_PAGE);
+}
+
+/* Calls both on a thread that has made no heap call, which has no heap
+ * state of its own, and gives back the cache that main filled. */
+static int32_t give_back_fresh_thread(void *arg) {
+    size_t *given = arg;
+    given[0] = lc_heap_collect();
+    given[1] = lc_heap_trim(0);
+    return 0;
+}
+
+static void test_heap_collect_and_trim_on_a_thread_with_no_heap_state(void) {
+    give_back_start();
+    TEST_REQUIRE(cache_start());
+    uint8_t *block = cache_block(5);
+    TEST_REQUIRE_NOT_NULL(block);
+    lc_heap_free(block);
+    size_t given[2] = { 1, 0 };
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, give_back_fresh_thread, given));
+    lc_thread_join(&t);
+    TEST_ASSERT_EQ(given[0], (size_t)0);
+    TEST_ASSERT_EQ(given[1], (size_t)5 * LC_PAGE_SIZE);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+}
+
+/*
+ * In the child of a fork, both give back what the forking thread held, as
+ * in the parent: the pages that another thread's frees emptied before the
+ * fork, and the empty head of the reserve's class, to lc_heap_collect; the
+ * reserve and the cache to lc_heap_trim. The child's exit status says
+ * which step went wrong.
+ */
+static int32_t give_back_fork_child(void) {
+    if (lc_heap_collect() != (CO_PAGES + 1) * CO_PAGE) return 1;
+    if (lc_heap_trim(0) != RESERVE_PAGES * CO_PAGE + 9 * LC_PAGE_SIZE) return 2;
+    if (cache_count() != 0) return 3;
+    if (lc_heap_collect() != 0 || lc_heap_trim(0) != 0) return 4;
+    if (!full_fill(co_blocks, CO_SIZE, CO_BLOCKS, CO_PAGES)) return 5;
+    for (uint32_t i = 0; i < CO_PAGES * CO_BLOCKS; i++) lc_heap_free(co_blocks[i]);
+    return 0;
+}
+
+static void test_heap_collect_and_trim_in_the_child_of_a_fork(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    TEST_REQUIRE(reserve_fill(4));
+    reserve_free(4);   /* two pages in the reserve, and the head empty */
+    TEST_REQUIRE(full_fill(co_blocks, CO_SIZE, CO_BLOCKS, CO_PAGES));
+    /* From here on no allocation takes a small page, which would apply the
+     * frees that wait on the collect list first. */
+    TEST_REQUIRE(full_free_from_a_thread(co_blocks, CO_PAGES * CO_BLOCKS));
+    uint8_t *nine = cache_block(9);
+    TEST_REQUIRE_NOT_NULL(nine);
+    lc_heap_free(nine);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(give_back_fork_child());
+    int32_t status = fork_exit_status(pid);
+    if (status != 0) {
+        _test_print_text("  the child ended with wait status ");
+        lc_print_signed(TEST_FD, status);
+        _test_print_text(" (exit N: step N of give_back_fork_child went wrong)\n");
+    }
+    TEST_ASSERT_EQ(status, 0);
+    /* The parent's heap is its own: it still holds all of it. */
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+    TEST_ASSERT_EQ(lc_heap_collect(), (CO_PAGES + 1) * CO_PAGE);
+    TEST_ASSERT_EQ(lc_heap_trim(0), RESERVE_PAGES * CO_PAGE + 9 * LC_PAGE_SIZE);
+}
+
+/*
+ * The roadmap's case for both (item 3.8): 100 threads allocate 1 MiB each
+ * in 64-byte blocks, and exit; main frees every block; then lc_heap_collect
+ * and lc_heap_trim(0) bring VmRSS within 2 MiB of what it was before the
+ * threads ran. As a program would, each thread keeps the addresses of its
+ * blocks in an array of its own from the heap, 128 KiB, which is a large
+ * block, and main frees the arrays too; and main hands each thread work to
+ * do first, 512 blocks of 64 bytes that main allocated, which the thread
+ * frees. What is left after main's frees is then what the two calls are
+ * for: main's pages of those work blocks, which the threads' frees emptied
+ * and which main, making no more allocations of 64 bytes, would keep
+ * resident, about 4 MiB, for lc_heap_collect; and the arrays in the
+ * large-block cache, 16 of them, about 2 MiB, for lc_heap_trim. The pages
+ * of the exited threads go back as main frees their last blocks, with no
+ * call. Each line says the VmRSS after a step. The 100 threads run at once.
+ */
+#define DW_THREADS  100
+#define DW_SIZE     64
+#define DW_BLOCKS   ((1u << 20) / DW_SIZE)   /* 1 MiB a thread */
+#define DW_WORK     512                      /* work blocks a thread frees */
+#define DW_SLACK_KB 2048
+
+typedef struct {
+    uint64_t  id;
+    void     *work;     /* main's blocks for it to free, linked through their first word */
+    void    **blocks;   /* its blocks, in an array of its own from the heap */
+    bool      ok;
+} dw_thread;
+
+static dw_thread dw_threads[DW_THREADS];
+static lc_thread dw_handles[DW_THREADS];
+
+static int32_t dw_producer(void *arg) {
+    dw_thread *w = arg;
+    for (void *block = w->work; block != NULL; ) {
+        void *next = *(void **)block;
+        lc_heap_free(block);
+        block = next;
+    }
+    lc_result_ptr array = lc_heap_allocate(DW_BLOCKS * sizeof(void *));
+    if (lc_ptr_is_err(array)) return 0;
+    w->blocks = array.value;
+    for (uint32_t i = 0; i < DW_BLOCKS; i++) {
+        lc_result_ptr r = lc_heap_allocate(DW_SIZE);
+        if (lc_ptr_is_err(r)) return 0;
+        *(uint64_t *)r.value = w->id << 32 | i;
+        w->blocks[i] = r.value;
+    }
+    w->ok = true;
+    return 0;
+}
+
+/* VmRSS, and whether it is the program's alone: not under qemu-user, whose
+ * own memory VmRSS counts, and which VmSize tells, as it is then more than
+ * 64 MiB above the mappings of /proc/self/maps (as tests/heap_policy.h
+ * tells). */
+static char dw_proc[64 * 1024];
+
+static int64_t dw_read(const char *path) {
+    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, dw_proc, sizeof(dw_proc) - 1);
+    lc_kernel_close_file((int32_t)fd);
+    if (n < 0 || (size_t)n >= sizeof(dw_proc) - 1) return -1;
+    dw_proc[n] = '\0';
+    return n;
+}
+
+static int64_t dw_field(const char *name) {
+    size_t length = lc_string_length(name);
+    for (const char *line = dw_proc; *line != '\0'; ) {
+        if (lc_bytes_compare(line, name, length) == 0 && line[length] == ':') {
+            const char *c = line + length + 1;
+            while (*c == ' ' || *c == '\t') c++;
+            if (*c < '0' || *c > '9') return -1;
+            int64_t value = 0;
+            for (; *c >= '0' && *c <= '9'; c++) value = value * 10 + (*c - '0');
+            return value;
+        }
+        while (*line != '\0' && *line != '\n') line++;
+        if (*line == '\n') line++;
+    }
+    return -1;
+}
+
+static uint64_t dw_hex(const char **text) {
+    uint64_t value = 0;
+    for (const char *c = *text; ; c++) {
+        int digit = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : -1;
+        if (digit < 0) {
+            *text = c;
+            return value;
+        }
+        value = value * 16 + (uint64_t)digit;
+    }
+}
+
+/* VmRSS in kB, or -1 when it cannot be read or is not the program's. */
+static int64_t dw_rss_kb(void) {
+    if (dw_read("/proc/self/status") < 0) return -1;
+    int64_t rss = dw_field("VmRSS"), size = dw_field("VmSize");
+    if (rss < 0 || size < 0 || dw_read("/proc/self/maps") < 0) return -1;
+    uint64_t mapped = 0;
+    for (const char *line = dw_proc; *line != '\0'; ) {
+        const char *c = line;
+        uint64_t start = dw_hex(&c);
+        if (*c == '-') {
+            c++;
+            uint64_t end = dw_hex(&c);
+            if (end > start) mapped += end - start;
+        }
+        while (*line != '\0' && *line != '\n') line++;
+        if (*line == '\n') line++;
+    }
+    return size <= (int64_t)(mapped / 1024) + 64 * 1024 ? rss : -1;
+}
+
+static void dw_line(const char *when, int64_t kb, int64_t baseline) {
+    _test_print_text("  VmRSS ");
+    _test_print_text(when);
+    _test_print_text(": ");
+    lc_print_signed(TEST_FD, kb);
+    _test_print_text(" kB, ");
+    lc_print_signed(TEST_FD, kb - baseline);
+    _test_print_text(" kB above the start\n");
+}
+
+static void dw_given(const char *call, size_t bytes) {
+    _test_print_text("  ");
+    _test_print_text(call);
+    _test_print_text(" gave back ");
+    lc_print_unsigned(TEST_FD, bytes);
+    _test_print_text(" bytes\n");
+}
+
+static void test_heap_collect_and_trim_after_exited_threads(void) {
+#ifdef LC_FAULTINJECT
+    /* This test measures, and its races are other tests': collect and trim
+     * beside threads that allocate and free are the last test's, exits
+     * beside frees into the exiting threads' pages test_thread's. With
+     * LC_CHAOS set, the chaos points of its 51200 remote frees and its
+     * threads' locks made its threads take 9 s on 4 CPUs, and those of
+     * main's 1.6 million frees into the exited threads' pages, each under
+     * the heap's lock, 36 s more, so it turns them off. */
+    lc_chaos_seed(0);
+#endif
+    give_back_start();
+    {
+        exit_work warm = { .size = DW_SIZE, .count = 1, .free_them = true };
+        TEST_REQUIRE(run_exit_worker(&warm));   /* what a first thread sets up */
+    }
+    lc_bytes_fill(dw_threads, 0, sizeof(dw_threads));   /* resident at the start too */
+    lc_bytes_fill(dw_handles, 0, sizeof(dw_handles));
+    int64_t start = dw_rss_kb();
+    if (start < 0) TEST_SKIP("VmRSS is not this program's alone: VmSize is more than 64 MiB above"
+                             " the mappings of /proc/self/maps, as under qemu-user");
+    dw_line("at the start", start, start);
+
+    for (uint32_t t = 0; t < DW_THREADS; t++) {
+        dw_threads[t].id = t + 1;
+        for (uint32_t i = 0; i < DW_WORK; i++) {
+            lc_result_ptr r = lc_heap_allocate(DW_SIZE);
+            TEST_REQUIRE_PTR_OK(r);
+            *(void **)r.value = dw_threads[t].work;
+            dw_threads[t].work = r.value;
+        }
+    }
+    uint32_t started = 0;
+    for (uint32_t t = 0; t < DW_THREADS; t++) {
+        lc_result r = lc_thread_create(&dw_handles[t], dw_producer, &dw_threads[t]);
+        TEST_ASSERT_OK(r);
+        if (lc_is_err(r)) break;
+        started++;
+    }
+    for (uint32_t t = 0; t < started; t++) lc_thread_join(&dw_handles[t]);
+    TEST_REQUIRE_EQ(started, (uint32_t)DW_THREADS);
+    dw_line("once the threads had exited", dw_rss_kb(), start);
+
+    uint32_t wrong = 0;
+    for (uint32_t t = 0; t < DW_THREADS; t++) {
+        dw_thread *w = &dw_threads[t];
+        TEST_REQUIRE(w->ok);
+        for (uint32_t i = 0; i < DW_BLOCKS; i++) {
+            if (*(uint64_t *)w->blocks[i] != (w->id << 32 | i)) wrong++;
+            lc_heap_free(w->blocks[i]);
+        }
+        lc_heap_free(w->blocks);
+    }
+    TEST_ASSERT_EQ(wrong, (uint32_t)0);
+    int64_t freed = dw_rss_kb();
+    dw_line("once main had freed every block", freed, start);
+
+    size_t collected = lc_heap_collect();
+    int64_t after_collect = dw_rss_kb();
+    dw_given("lc_heap_collect", collected);
+    dw_line("after lc_heap_collect", after_collect, start);
+    size_t trimmed = lc_heap_trim(0);
+    int64_t after_trim = dw_rss_kb();
+    dw_given("lc_heap_trim(0)", trimmed);
+    dw_line("after lc_heap_trim(0)", after_trim, start);
+
+    /* main's pages of the work blocks, 819 blocks of 80 bytes a page; the
+     * arrays the cache keeps, the newest 16, of 33 pages of 4 KiB each. */
+    size_t work_pages = (DW_THREADS * DW_WORK + 818) / 819;
+    TEST_ASSERT(collected >= work_pages * CO_PAGE);
+    TEST_ASSERT(trimmed >= 16 * 33 * (size_t)LC_PAGE_SIZE);
+    TEST_ASSERT(after_trim >= 0 && after_trim - start <= DW_SLACK_KB);
+}
+
+/*
+ * Both are safe while other threads allocate and free: 4 threads allocate
+ * blocks of small and large classes, tag both ends of each, and swap them
+ * into slots that every thread shares, freeing what they swap out, which
+ * another thread may have allocated, once they have checked its tags; each
+ * calls lc_heap_collect and lc_heap_trim now and then too. A fifth thread
+ * calls both in a loop, from before its first allocation, and puts blocks
+ * of its own in the slots, for the others to free into its pages. A block
+ * given to two threads, or a page or mapping given back while a block of
+ * it was in use, would fail a tag or kill the test; in a build with
+ * LC_HEAP_DEBUG, a madvise or munmap made with a heap lock held stops it.
+ * Then main frees what the slots hold, and both calls on main give back
+ * every page the threads used and the whole cache: the debug heap's count
+ * of pages in use is what it was at the start.
+ *
+ * A worker does 20000 rounds, which take a tenth of a second natively, or
+ * as many as it does in 2.5 s: in the faultinject build with LC_CHAOS set,
+ * whose chaos points spin with the heap's locks held, 20000 took 5.5 s on
+ * 4 CPUs and more than 10 s on 2.
+ */
+#define GB_WORKERS 4
+#define GB_SLOTS   256
+#define GB_ROUNDS  20000
+#define GB_BUDGET_MS 2500
+#define GB_LIMIT_MS 8000
+
+static const size_t gb_sizes[] = { 16, 48, 100, 250, 700, 1500, 3000, 4000,
+                                   5000, 20000, 70000, (size_t)1 << 20 };
+#define GB_SIZE_COUNT (sizeof(gb_sizes) / sizeof(gb_sizes[0]))
+
+static _Atomic(uint8_t *) gb_slots[GB_SLOTS];
+static _Atomic(int32_t) gb_workers_done;
+static _Atomic(uint64_t) gb_bad, gb_calls, gb_rounds;
+
+/* A block's size is in its first word and its tag in its second and last. */
+static uint8_t *gb_make(size_t size, uint64_t tag) {
+    lc_result_ptr r = lc_heap_allocate(size);
+    if (lc_ptr_is_err(r)) return NULL;
+    uint8_t *p = r.value;
+    lc_bytes_copy(p, &size, sizeof(size));
+    lc_bytes_copy(p + 8, &tag, sizeof(tag));
+    lc_bytes_copy(p + size - sizeof(tag), &tag, sizeof(tag));
+    return p;
+}
+
+static void gb_check_and_free(uint8_t *p) {
+    if (p == NULL) return;
+    size_t size;
+    uint64_t head, tail;
+    lc_bytes_copy(&size, p, sizeof(size));
+    bool sized = false;
+    for (size_t i = 0; i < GB_SIZE_COUNT; i++) if (gb_sizes[i] == size) sized = true;
+    if (!sized) {
+        atomic_fetch_add(&gb_bad, 1);
+        return;
+    }
+    lc_bytes_copy(&head, p + 8, sizeof(head));
+    lc_bytes_copy(&tail, p + size - sizeof(tail), sizeof(tail));
+    if (head != tail) atomic_fetch_add(&gb_bad, 1);
+    lc_heap_free(p);
+}
+
+static uint64_t gb_next(uint64_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state;
+}
+
+static int32_t gb_worker(void *arg) {
+    uint64_t id = (uint64_t)(uintptr_t)arg;
+    uint64_t state = UINT64_C(0x9E3779B97F4A7C15) * id;
+    int64_t start = lc_time_start_timer();
+    uint32_t round = 0;
+    for (; round < GB_ROUNDS; round++) {
+        if (round % 64 == 0 && lc_time_elapsed_milliseconds(start) > GB_BUDGET_MS) break;
+        uint64_t random = gb_next(&state);
+        size_t size = gb_sizes[random % GB_SIZE_COUNT];
+        uint8_t *p = gb_make(size, id << 32 | round);
+        if (p == NULL) atomic_fetch_add(&gb_bad, 1);
+        gb_check_and_free(atomic_exchange(&gb_slots[(random >> 8) % GB_SLOTS], p));
+        if (round % 512 == 0) (void)lc_heap_collect();
+        if (round % 1024 == 0) (void)lc_heap_trim((random >> 20) % 2 ? 0 : (size_t)8 << 20);
+    }
+    atomic_fetch_add(&gb_rounds, round);
+    atomic_fetch_add(&gb_workers_done, 1);
+    return 0;
+}
+
+static int32_t gb_giver(void *arg) {
+    (void)arg;
+    uint64_t state = 77;
+    int64_t start = lc_time_start_timer();
+    while (atomic_load(&gb_workers_done) < GB_WORKERS) {
+        (void)lc_heap_collect();
+        (void)lc_heap_trim(gb_next(&state) % 2 ? 0 : (size_t)1 << 20);
+        atomic_fetch_add(&gb_calls, 1);
+        for (int i = 0; i < 4; i++) {
+            uint64_t random = gb_next(&state);
+            uint8_t *p = gb_make(gb_sizes[random % 8], UINT64_C(0xFF) << 32 | (random & 0xFFFF));
+            if (p == NULL) atomic_fetch_add(&gb_bad, 1);
+            gb_check_and_free(atomic_exchange(&gb_slots[(random >> 8) % GB_SLOTS], p));
+        }
+        if (lc_time_elapsed_milliseconds(start) > GB_LIMIT_MS) {
+            atomic_fetch_add(&gb_bad, 1000000);
+            break;
+        }
+    }
+    return 0;
+}
+
+static void test_heap_collect_and_trim_while_threads_allocate_and_free(void) {
+    give_back_start();
+    int64_t in_use = full_in_use();
+    lc_thread workers[GB_WORKERS], giver;
+    TEST_REQUIRE_OK(lc_thread_create(&giver, gb_giver, NULL));
+    for (uint32_t i = 0; i < GB_WORKERS; i++)
+        TEST_REQUIRE_OK(lc_thread_create(&workers[i], gb_worker, (void *)(uintptr_t)(i + 1)));
+    for (uint32_t i = 0; i < GB_WORKERS; i++) lc_thread_join(&workers[i]);
+    lc_thread_join(&giver);
+    for (uint32_t i = 0; i < GB_SLOTS; i++) gb_check_and_free(atomic_exchange(&gb_slots[i], NULL));
+    (void)lc_heap_collect();
+    (void)lc_heap_trim(0);
+    _test_print_text("  the workers did ");
+    lc_print_unsigned(TEST_FD, atomic_load(&gb_rounds));
+    _test_print_text(" rounds, and the fifth thread called both ");
+    lc_print_unsigned(TEST_FD, atomic_load(&gb_calls));
+    _test_print_text(" times\n");
+    TEST_ASSERT_EQ(atomic_load(&gb_bad), (uint64_t)0);
+    TEST_ASSERT(atomic_load(&gb_calls) > 0);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    TEST_ASSERT_EQ(full_in_use(), in_use);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -2826,6 +3391,15 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_large_cache_keeps_64_mib_at_most);
     TEST_RUN(test_heap_fork_child_has_the_large_cache);
     TEST_RUN(test_heap_large_cache_threads_at_once);
+
+    /* lc_heap_collect and lc_heap_trim: giving memory back on demand */
+    TEST_RUN(test_heap_collect_gives_back_pages_that_remote_frees_emptied);
+    TEST_RUN(test_heap_collect_gives_back_an_empty_head_page);
+    TEST_RUN(test_heap_trim_gives_back_the_reserve_and_the_cache);
+    TEST_RUN(test_heap_collect_and_trim_on_a_thread_with_no_heap_state);
+    TEST_RUN(test_heap_collect_and_trim_in_the_child_of_a_fork);
+    TEST_RUN(test_heap_collect_and_trim_after_exited_threads);
+    TEST_RUN(test_heap_collect_and_trim_while_threads_allocate_and_free);
 
     return test_main();
 }
