@@ -9,11 +9,17 @@
  * SIGSEGV, and its test fails. test_the_guard_page_cannot_be_read shows
  * that it would.
  *
- * Beside the cases written out, two models check the functions on many
- * texts: every text of up to five bytes of a small alphabet, and numbers
+ * Beside the cases written out, models check the functions on many texts:
+ * every text of up to five bytes of a small alphabet, and numbers
  * generated about each limit. The models read the grammar of parse.h
  * another way than src/parse.c does, and work out values by comparing
- * decimal text, for the integers, and in 128 bits, for the durations.
+ * decimal text, for the integers, in 128 bits, for the durations, and for
+ * lc_parse_f64 and lc_parse_f32 by a binary search over the bits of the
+ * format, comparing the text's value with each halfway point exactly in
+ * big integers; they also get the halfway points themselves, written out.
+ * The hard cases of tests/data/parse_float_cases.h are checked in every
+ * rounding mode, and the powers of five that src/parse.c multiplies by
+ * against 5^q.
  *
  * test_index runs each function under a seccomp filter that allows no
  * system call, with the program's data read-only and no thread pointer:
@@ -21,6 +27,7 @@
  */
 
 #include "test.h"
+#include <lightc/math.h>
 #include <lightc/parse.h>
 
 #define PR_SET_DUMPABLE 4       /* <linux/prctl.h> */
@@ -878,6 +885,943 @@ static void test_has_control_tab_newline_and_nul(void) {
     TEST_ASSERT(!has_control(NULL, 8));
 }
 
+/* ===== lc_parse_f64 and lc_parse_f32 ===== */
+
+/* The magnitude's bits of a double or a float, and infinity's. */
+#define F64_MAGNITUDE UINT64_C(0x7fffffffffffffff)
+#define F64_INFINITY  UINT64_C(0x7ff0000000000000)
+#define F32_MAGNITUDE UINT64_C(0x7fffffff)
+#define F32_INFINITY  UINT64_C(0x7f800000)
+
+/* Each call writes the value, or 0 on an error, over this. */
+#define NOT_WRITTEN 1.5
+
+/* The error, or OK, and the value's bits. */
+static void show_float_result(int32_t error, uint64_t bits) {
+    _test_print_text(error ? lc_error_name(error) : "OK");
+    _test_print_text(" ");
+    lc_print_hex(TEST_FD, bits);
+}
+
+/* Is lc_parse_f64's result for text, when is_double, or else
+ * lc_parse_f32's, `error` with .value 0 and a value of the bits `bits`,
+ * or 0 on an error? Prints the call when it is not. */
+static bool float_gives(bool is_double, const char *text, size_t length, int32_t error, uint64_t bits) {
+    const char *copy = at_guard(text, length);
+    lc_result r;
+    uint64_t got;
+    if (is_double) {
+        double value = NOT_WRITTEN;
+        r = lc_parse_f64(copy, length, &value);
+        got = lc_double_to_bits(value);
+    } else {
+        float value = (float)NOT_WRITTEN;
+        r = lc_parse_f32(copy, length, &value);
+        got = lc_float_to_bits(value);
+    }
+    if (error) bits = 0;
+    bool good = r.error == error && r.value == 0 && got == bits;
+    if (!good && model_mismatches < MISMATCHES_PRINTED) {
+        _test_print_text(is_double ? "  lc_parse_f64(" : "  lc_parse_f32(");
+        show(text, length);
+        _test_print_text("): expected ");
+        show_float_result(error, bits);
+        _test_print_text(", got ");
+        show_float_result(r.error, got);
+        if (r.value != 0) _test_print_text(" with .value not 0");
+        _test_print_text("\n");
+    }
+    return good;
+}
+
+#define F64_OK(s, b)     TEST_ASSERT(float_gives(true, T(s), 0, (b)))
+#define F64_FAILS(s, e)  TEST_ASSERT(float_gives(true, T(s), (e), 0))
+#define F32_OK(s, b)     TEST_ASSERT(float_gives(false, T(s), 0, (b)))
+#define F32_FAILS(s, e)  TEST_ASSERT(float_gives(false, T(s), (e), 0))
+#define FLOATS_FAIL(s, e) \
+    do {                  \
+        F64_FAILS(s, e);  \
+        F32_FAILS(s, e);  \
+    } while (0)
+
+/* --- The hard cases of tests/data/parse_float_cases.h --- */
+
+typedef struct {
+    bool        is_double;
+    const char *text;
+    size_t      length;
+    uint64_t    bits;           /* infinity's for LC_ERR_RANGE */
+} float_case;
+
+#define F64(text, bits) { true, text, sizeof(text) - 1, bits },
+#define F32(text, bits) { false, text, sizeof(text) - 1, bits },
+static const float_case float_cases[] = {
+#include "data/parse_float_cases.h"
+};
+#undef F64
+#undef F32
+#define FLOAT_CASE_COUNT (sizeof float_cases / sizeof float_cases[0])
+
+/* Does a case give its bits, or LC_ERR_RANGE for infinity's? */
+static bool float_case_holds(const float_case *c) {
+    uint64_t magnitude = c->bits & (c->is_double ? F64_MAGNITUDE : F32_MAGNITUDE);
+    bool infinite = magnitude == (c->is_double ? F64_INFINITY : F32_INFINITY);
+    return float_gives(c->is_double, c->text, c->length, infinite ? LC_ERR_RANGE : 0, c->bits);
+}
+
+/* The cases of one format that do not hold, after a count that there are
+ * some. */
+static size_t float_cases_wrong(bool is_double) {
+    size_t wrong = 0, count = 0;
+    model_mismatches = 0;
+    for (size_t i = 0; i < FLOAT_CASE_COUNT; i++) {
+        if (float_cases[i].is_double != is_double) continue;
+        count++;
+        if (!float_case_holds(&float_cases[i])) {
+            wrong++;
+            model_mismatches++;
+        }
+    }
+    TEST_ASSERT(count >= 40);
+    return wrong;
+}
+
+static void test_f64_hard_cases(void) {
+    TEST_ASSERT_EQ(float_cases_wrong(true), (size_t)0);
+}
+
+static void test_f32_hard_cases(void) {
+    TEST_ASSERT_EQ(float_cases_wrong(false), (size_t)0);
+}
+
+/* --- The form --- */
+
+/* JSON's numbers, each part of it. */
+static void test_floats_read_json_numbers(void) {
+    F64_OK("0", 0);
+    F64_OK("-0", UINT64_C(0x8000000000000000));
+    F64_OK("42", UINT64_C(0x4045000000000000));
+    F64_OK("-42", UINT64_C(0xc045000000000000));
+    F64_OK("0.5", UINT64_C(0x3fe0000000000000));
+    F64_OK("-0.5", UINT64_C(0xbfe0000000000000));
+    F64_OK("10.25", UINT64_C(0x4024800000000000));
+    F64_OK("0.000001", UINT64_C(0x3eb0c6f7a0b5ed8d));
+    F64_OK("1e5", UINT64_C(0x40f86a0000000000));
+    F64_OK("1E5", UINT64_C(0x40f86a0000000000));
+    F64_OK("1e+5", UINT64_C(0x40f86a0000000000));
+    F64_OK("1e05", UINT64_C(0x40f86a0000000000));
+    F64_OK("1e+0005", UINT64_C(0x40f86a0000000000));
+    F64_OK("1e-5", UINT64_C(0x3ee4f8b588e368f1));
+    F64_OK("1.0e-05", UINT64_C(0x3ee4f8b588e368f1));
+    F64_OK("0e0", 0);
+    F64_OK("0.0e-0", 0);
+    F64_OK("123.456e-2", UINT64_C(0x3ff3c0c1fc8f3238));
+    F64_OK("1.000", UINT64_C(0x3ff0000000000000));
+    F64_OK("100", UINT64_C(0x4059000000000000));
+    F32_OK("0", 0);
+    F32_OK("-0", 0x80000000u);
+    F32_OK("0.5", 0x3f000000u);
+    F32_OK("1e5", 0x47c35000u);
+    F32_OK("1E+05", 0x47c35000u);
+    F32_OK("-1.5e-7", 0xb4210fb0u);
+}
+
+/* No '+' in front, and no point without a digit on each side. */
+static void test_floats_refuse_a_plus_and_a_bare_point(void) {
+    FLOATS_FAIL("+1", LC_ERR_INVAL);
+    FLOATS_FAIL("+0", LC_ERR_INVAL);
+    FLOATS_FAIL("+0.5", LC_ERR_INVAL);
+    FLOATS_FAIL("+", LC_ERR_INVAL);
+    FLOATS_FAIL("-", LC_ERR_INVAL);
+    FLOATS_FAIL(".5", LC_ERR_INVAL);
+    FLOATS_FAIL("-.5", LC_ERR_INVAL);
+    FLOATS_FAIL("+.5", LC_ERR_INVAL);
+    FLOATS_FAIL("5.", LC_ERR_INVAL);
+    FLOATS_FAIL("-5.", LC_ERR_INVAL);
+    FLOATS_FAIL(".", LC_ERR_INVAL);
+    FLOATS_FAIL("-.", LC_ERR_INVAL);
+    FLOATS_FAIL("5.e5", LC_ERR_INVAL);
+    FLOATS_FAIL(".5e5", LC_ERR_INVAL);
+    FLOATS_FAIL(".e5", LC_ERR_INVAL);
+    FLOATS_FAIL("-e5", LC_ERR_INVAL);
+    FLOATS_FAIL("1..5", LC_ERR_INVAL);
+    FLOATS_FAIL("1.2.3", LC_ERR_INVAL);
+}
+
+/* No zero in front of the whole part, but in "0" itself; the exponent
+ * may have some. */
+static void test_floats_refuse_leading_zeros(void) {
+    FLOATS_FAIL("00", LC_ERR_INVAL);
+    FLOATS_FAIL("01", LC_ERR_INVAL);
+    FLOATS_FAIL("-01", LC_ERR_INVAL);
+    FLOATS_FAIL("-00", LC_ERR_INVAL);
+    FLOATS_FAIL("00.5", LC_ERR_INVAL);
+    FLOATS_FAIL("-00.5", LC_ERR_INVAL);
+    FLOATS_FAIL("0123.4", LC_ERR_INVAL);
+    FLOATS_FAIL("00e5", LC_ERR_INVAL);
+    FLOATS_FAIL("01e5", LC_ERR_INVAL);
+    FLOATS_FAIL("09007199254740993", LC_ERR_INVAL);
+    F64_OK("0.05", UINT64_C(0x3fa999999999999a));
+    F64_OK("-0.05", UINT64_C(0xbfa999999999999a));
+    F64_OK("0e5", 0);
+    F64_OK("1e007", UINT64_C(0x416312d000000000));
+    F64_OK("1e-007", UINT64_C(0x3e7ad7f29abcaf48));
+    F32_OK("0.05", 0x3d4ccccdu);
+}
+
+static void test_floats_refuse_a_bad_exponent(void) {
+    FLOATS_FAIL("1e", LC_ERR_INVAL);
+    FLOATS_FAIL("1E", LC_ERR_INVAL);
+    FLOATS_FAIL("1e+", LC_ERR_INVAL);
+    FLOATS_FAIL("1e-", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5e", LC_ERR_INVAL);
+    FLOATS_FAIL("e5", LC_ERR_INVAL);
+    FLOATS_FAIL("E5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e+-5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e-+5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e--5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e++5", LC_ERR_INVAL);
+    FLOATS_FAIL("1ee5", LC_ERR_INVAL);
+    FLOATS_FAIL("1eE5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e5e5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e5.5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e.5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e5.", LC_ERR_INVAL);
+    FLOATS_FAIL("1d5", LC_ERR_INVAL);
+    FLOATS_FAIL("1p5", LC_ERR_INVAL);
+}
+
+/* No infinity, NaN, hexadecimal or suffix: a value read is finite. */
+static void test_floats_refuse_inf_nan_hex_and_suffixes(void) {
+    FLOATS_FAIL("inf", LC_ERR_INVAL);
+    FLOATS_FAIL("-inf", LC_ERR_INVAL);
+    FLOATS_FAIL("+inf", LC_ERR_INVAL);
+    FLOATS_FAIL("Inf", LC_ERR_INVAL);
+    FLOATS_FAIL("INF", LC_ERR_INVAL);
+    FLOATS_FAIL("infinity", LC_ERR_INVAL);
+    FLOATS_FAIL("Infinity", LC_ERR_INVAL);
+    FLOATS_FAIL("-Infinity", LC_ERR_INVAL);
+    FLOATS_FAIL("nan", LC_ERR_INVAL);
+    FLOATS_FAIL("NaN", LC_ERR_INVAL);
+    FLOATS_FAIL("-nan", LC_ERR_INVAL);
+    FLOATS_FAIL("NAN", LC_ERR_INVAL);
+    FLOATS_FAIL("nan(0x1)", LC_ERR_INVAL);
+    FLOATS_FAIL("0x1p3", LC_ERR_INVAL);
+    FLOATS_FAIL("0x1.8p1", LC_ERR_INVAL);
+    FLOATS_FAIL("0x10", LC_ERR_INVAL);
+    FLOATS_FAIL("0X10", LC_ERR_INVAL);
+    FLOATS_FAIL("-0x1p-2", LC_ERR_INVAL);
+    FLOATS_FAIL("0b101", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5f", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5F", LC_ERR_INVAL);
+    FLOATS_FAIL("1f", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5d", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5L", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5%", LC_ERR_INVAL);
+}
+
+static void test_floats_refuse_any_other_text(void) {
+    FLOATS_FAIL("", LC_ERR_INVAL);
+    FLOATS_FAIL(" 1", LC_ERR_INVAL);
+    FLOATS_FAIL("1 ", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5 ", LC_ERR_INVAL);
+    FLOATS_FAIL("- 1", LC_ERR_INVAL);
+    FLOATS_FAIL("1 .5", LC_ERR_INVAL);
+    FLOATS_FAIL("1. 5", LC_ERR_INVAL);
+    FLOATS_FAIL("1 e5", LC_ERR_INVAL);
+    FLOATS_FAIL("1e 5", LC_ERR_INVAL);
+    FLOATS_FAIL("\t1.5", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5\n", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5\r\n", LC_ERR_INVAL);
+    FLOATS_FAIL("1\0", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5\0", LC_ERR_INVAL);
+    FLOATS_FAIL("\0" "1", LC_ERR_INVAL);
+    FLOATS_FAIL("1_000.5", LC_ERR_INVAL);
+    FLOATS_FAIL("1,5", LC_ERR_INVAL);
+    FLOATS_FAIL("1,000.5", LC_ERR_INVAL);
+    FLOATS_FAIL("1'000.5", LC_ERR_INVAL);
+    FLOATS_FAIL("--1", LC_ERR_INVAL);
+    FLOATS_FAIL("-+1", LC_ERR_INVAL);
+    FLOATS_FAIL("1-", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5-", LC_ERR_INVAL);
+    FLOATS_FAIL("1e5-", LC_ERR_INVAL);
+    FLOATS_FAIL("x", LC_ERR_INVAL);
+    FLOATS_FAIL("1x", LC_ERR_INVAL);
+    FLOATS_FAIL("1.5x", LC_ERR_INVAL);
+    FLOATS_FAIL("/", LC_ERR_INVAL);                /* '0' - 1 */
+    FLOATS_FAIL(":", LC_ERR_INVAL);                /* '9' + 1 */
+    FLOATS_FAIL("1.:", LC_ERR_INVAL);
+    FLOATS_FAIL("1e:", LC_ERR_INVAL);
+    FLOATS_FAIL("\xd9\xa1", LC_ERR_INVAL);         /* U+0661, an Arabic-Indic one */
+    FLOATS_FAIL("\xef\xbc\x91.5", LC_ERR_INVAL);   /* U+FF11, a fullwidth one */
+    FLOATS_FAIL("\xe2\x88\x92" "1.5", LC_ERR_INVAL); /* U+2212, a minus sign */
+    FLOATS_FAIL("1\xc2\xb7" "5", LC_ERR_INVAL);    /* U+00B7, a middle dot */
+}
+
+/* NULL text, and NULL for the value, which the call cannot write. */
+static void test_floats_refuse_null(void) {
+    double d = NOT_WRITTEN;
+    float f = (float)NOT_WRITTEN;
+    TEST_ASSERT(float_gives(true, NULL, 0, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(true, NULL, 3, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(false, NULL, 0, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(false, NULL, 3, LC_ERR_INVAL, 0));
+    lc_result r = lc_parse_f64(at_guard(T("1.5")), 3, NULL);
+    TEST_ASSERT_EQ(r.error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(r.value, (int64_t)0);
+    r = lc_parse_f32(at_guard(T("1.5")), 3, NULL);
+    TEST_ASSERT_EQ(r.error, LC_ERR_INVAL);
+    r = lc_parse_f64(NULL, 0, NULL);
+    TEST_ASSERT_EQ(r.error, LC_ERR_INVAL);
+    /* And each error writes 0, as float_gives checks for every one. */
+    TEST_ASSERT_EQ(lc_parse_f64(at_guard(T("x")), 1, &d).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_double_to_bits(d), (uint64_t)0);
+    TEST_ASSERT_EQ(lc_parse_f32(at_guard(T("1e39")), 4, &f).error, LC_ERR_RANGE);
+    TEST_ASSERT_EQ(lc_float_to_bits(f), (uint32_t)0);
+}
+
+/* The form of the whole text first: what is no number gives LC_ERR_INVAL
+ * however large or small its digits say it is. */
+static void test_floats_check_the_form_before_the_value(void) {
+    FLOATS_FAIL("1e999x", LC_ERR_INVAL);
+    FLOATS_FAIL("-1e999 ", LC_ERR_INVAL);
+    FLOATS_FAIL("1e99999999999999999999999.", LC_ERR_INVAL);
+    FLOATS_FAIL("1e-999x", LC_ERR_INVAL);
+    FLOATS_FAIL("99999999999999999999999999999999999999999e999+", LC_ERR_INVAL);
+    char text[4096];
+    size_t n = long_number(text, false, '9', 4000, "x");
+    TEST_ASSERT(float_gives(true, text, n, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(false, text, n, LC_ERR_INVAL, 0));
+    n = long_number(text, false, '9', 4000, "");
+    TEST_ASSERT(float_gives(true, text, n, LC_ERR_RANGE, 0));
+    TEST_ASSERT(float_gives(false, text, n, LC_ERR_RANGE, 0));
+}
+
+/* -0 reads as -0, unlike the integers' "-0": a double has a zero of each
+ * sign. So does a negative number too small for the format. */
+static void test_floats_keep_the_sign_of_zero(void) {
+    F64_OK("-0", UINT64_C(0x8000000000000000));
+    F64_OK("-0.0", UINT64_C(0x8000000000000000));
+    F64_OK("-0.000", UINT64_C(0x8000000000000000));
+    F64_OK("-0e5", UINT64_C(0x8000000000000000));
+    F64_OK("-0e-99999999999999999999", UINT64_C(0x8000000000000000));
+    F64_OK("-1e-400", UINT64_C(0x8000000000000000));
+    F64_OK("-1e-99999999999999999999", UINT64_C(0x8000000000000000));
+    F64_OK("0", 0);
+    F64_OK("0.0", 0);
+    F64_OK("1e-400", 0);
+    F32_OK("-0", 0x80000000u);
+    F32_OK("-0.0e0", 0x80000000u);
+    F32_OK("-1e-46", 0x80000000u);
+    F32_OK("1e-46", 0);
+}
+
+/* LC_ERR_RANGE for a value that rounds to infinity, and for nothing
+ * smaller: a value too small rounds to a subnormal or to 0, with no error. */
+static void test_floats_overflow_is_an_error_and_underflow_is_not(void) {
+    FLOATS_FAIL("1e400", LC_ERR_RANGE);
+    FLOATS_FAIL("-1e400", LC_ERR_RANGE);
+    F64_FAILS("1e309", LC_ERR_RANGE);
+    F64_FAILS("-1.7976931348623159e308", LC_ERR_RANGE);
+    F64_OK("1.7976931348623157e308", UINT64_C(0x7fefffffffffffff));
+    F64_OK("-1.7976931348623158e308", UINT64_C(0xffefffffffffffff));
+    F64_OK("1e308", UINT64_C(0x7fe1ccf385ebc8a0));
+    F32_FAILS("1e39", LC_ERR_RANGE);
+    F32_FAILS("3.4028236e38", LC_ERR_RANGE);
+    F32_FAILS("-3.4028236e38", LC_ERR_RANGE);
+    F32_FAILS("1e308", LC_ERR_RANGE);
+    F32_OK("3.4028235e38", 0x7f7fffffu);
+    F64_OK("1e-310", UINT64_C(0x000012688b70e62b));
+    F64_OK("4.9406564584124654e-324", 1);
+    F64_OK("2.4703282292062328e-324", 1);
+    F64_OK("2.4703282292062327e-324", 0);
+    F64_OK("1e-324", 0);
+    F32_OK("1e-40", 0x000116c2u);
+    F32_OK("1.401298464324817e-45", 1);
+    F32_OK("7.006492321624086e-46", 1);
+    F32_OK("7.006492321624085e-46", 0);
+    /* Far out of range both ways, past what an exponent of 64 bits holds,
+     * and brought back by the digits. */
+    FLOATS_FAIL("1e99999999999999999999999999999999", LC_ERR_RANGE);
+    F64_OK("1e-99999999999999999999999999999999", 0);
+    F64_OK("0e99999999999999999999999999999999", 0);
+    F32_OK("0e99999999999999999999999999999999", 0);
+    char text[1024];
+    size_t n = 0;
+    text[n++] = '0';
+    text[n++] = '.';
+    for (int i = 0; i < 700; i++) text[n++] = '0';
+    lc_bytes_copy(text + n, "15e701", 6);
+    n += 6;
+    TEST_ASSERT(float_gives(true, text, n, 0, UINT64_C(0x3ff8000000000000)));   /* 1.5 */
+    TEST_ASSERT(float_gives(false, text, n, 0, 0x3fc00000u));
+    n = long_number(text, false, '2', 700, "e-699");
+    TEST_ASSERT(float_gives(true, text, n, 0, UINT64_C(0x4000000000000000)));   /* 2 */
+    TEST_ASSERT(float_gives(false, text, n, 0, 0x40000000u));
+}
+
+/* Each reads its length and no further. */
+static void test_floats_stop_at_their_length(void) {
+    TEST_ASSERT(float_gives(true, "1.5x", 3, 0, UINT64_C(0x3ff8000000000000)));
+    TEST_ASSERT(float_gives(true, "0.25", 3, 0, UINT64_C(0x3fc999999999999a)));
+    TEST_ASSERT(float_gives(true, "1e10", 3, 0, UINT64_C(0x4024000000000000)));
+    TEST_ASSERT(float_gives(true, "1e5", 2, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(true, "1.5", 2, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(true, "-1", 1, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(true, "7", 0, LC_ERR_INVAL, 0));
+    TEST_ASSERT(float_gives(true, "1e400", 4, 0, UINT64_C(0x483d6329f1c35ca5)));   /* 1e40 */
+    TEST_ASSERT(float_gives(false, "1e400", 4, LC_ERR_RANGE, 0));
+    TEST_ASSERT(float_gives(false, "3.25\n", 4, 0, 0x40500000u));
+}
+
+/* --- The rounding mode --- */
+
+/* The FP environment's rounding mode, as each arch keeps it: MXCSR's RC
+ * field on x86_64, FPCR's RMode on aarch64. No lightc header sets it yet. */
+enum { ROUND_NEAREST, ROUND_UP, ROUND_DOWN, ROUND_TO_ZERO };
+
+static void set_rounding(int mode) {
+#if defined(__x86_64__)
+    static const uint32_t rc[] = { 0, 2, 1, 3 };
+    uint32_t csr;
+    __asm__ volatile("stmxcsr %0" : "=m"(csr));
+    csr = (csr & ~(UINT32_C(3) << 13)) | (rc[mode] << 13);
+    __asm__ volatile("ldmxcsr %0" : : "m"(csr));
+#elif defined(__aarch64__)
+    static const uint64_t rmode[] = { 0, 1, 2, 3 };
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    fpcr = (fpcr & ~(UINT64_C(3) << 22)) | (rmode[mode] << 22);
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+#endif
+}
+
+/* 1 + 2^-60 and -(1 + 2^-60), as the mode rounds them: so that the test
+ * knows the mode is in force. */
+static void sum_in_mode(uint64_t *up, uint64_t *down) {
+    volatile double one = 1.0, tiny = 0x1p-60;
+    *up = lc_double_to_bits(one + tiny);
+    *down = lc_double_to_bits(-one - tiny);
+}
+
+/* Every hard case, in each rounding mode: the result is to nearest,
+ * whatever the mode. */
+static void test_floats_round_to_nearest_in_every_mode(void) {
+    static const char *const names[] = { "to nearest", "up", "down", "toward zero" };
+    static const uint64_t up[] = { UINT64_C(0x3ff0000000000000), UINT64_C(0x3ff0000000000001),
+                                   UINT64_C(0x3ff0000000000000), UINT64_C(0x3ff0000000000000) };
+    static const uint64_t down[] = { UINT64_C(0xbff0000000000000), UINT64_C(0xbff0000000000000),
+                                     UINT64_C(0xbff0000000000001), UINT64_C(0xbff0000000000000) };
+    for (int mode = ROUND_UP; mode <= ROUND_TO_ZERO; mode++) {
+        set_rounding(mode);
+        uint64_t u, d;
+        sum_in_mode(&u, &d);
+        TEST_ASSERT_EQ(u, up[mode]);
+        TEST_ASSERT_EQ(d, down[mode]);
+        size_t wrong = float_cases_wrong(true) + float_cases_wrong(false);
+        if (wrong) {
+            _test_print_text("  in the mode that rounds ");
+            _test_print_text(names[mode]);
+            _test_print_text("\n");
+        }
+        TEST_ASSERT_EQ(wrong, (size_t)0);
+    }
+    set_rounding(ROUND_NEAREST);
+}
+
+/* --- The float model --- */
+
+/*
+ * The model reads the form with a table of states, and finds the value
+ * by a binary search over the bits of the format: the bits b it gives are
+ * the least whose halfway point to b + 1 is above the text's value, or on
+ * it with b even, compared exactly in big integers built from powers of
+ * ten, where src/parse.c rounds from Eisel-Lemire's product and compares
+ * with powers of five only in its slow path. It tries the function's bits
+ * first, which two comparisons confirm when they are that least b, so
+ * that the search runs only when they are not: under qemu-user, a search
+ * of 64 steps for each text took the debug build past the limit of 10 s.
+ */
+
+#define MODEL_WORDS 128
+
+typedef struct {
+    size_t   used;
+    uint64_t word[MODEL_WORDS];
+} model_big;
+
+static void model_set(model_big *a, uint64_t v) {
+    a->used = v != 0;
+    a->word[0] = v;
+}
+
+static void model_multiply_add(model_big *a, uint64_t m, uint64_t add) {
+    uint64_t carry = add;
+    for (size_t i = 0; i < a->used; i++) {
+        u128 p = (u128)a->word[i] * m + carry;
+        a->word[i] = (uint64_t)p;
+        carry = (uint64_t)(p >> 64);
+    }
+    if (carry != 0) {
+        if (a->used == MODEL_WORDS) {
+            _test_print_text("  the model's big integer is too small\n");
+            lc_kernel_exit(3);
+        }
+        a->word[a->used++] = carry;
+    }
+}
+
+static void model_multiply_power_of_ten(model_big *a, uint64_t n) {
+    for (; n >= 19; n -= 19) model_multiply_add(a, UINT64_C(10000000000000000000), 0);
+    uint64_t rest = 1;
+    for (; n > 0; n--) rest *= 10;
+    model_multiply_add(a, rest, 0);
+}
+
+static void model_shift_left(model_big *a, size_t n) {
+    if (a->used == 0) return;
+    size_t words = n / 64, bits = n % 64;
+    if (a->used + words + 1 > MODEL_WORDS) {
+        _test_print_text("  the model's big integer is too small\n");
+        lc_kernel_exit(3);
+    }
+    a->word[a->used + words] = 0;
+    for (size_t i = a->used; i-- > 0;) {
+        a->word[i + words + 1] |= bits ? a->word[i] >> (64 - bits) : 0;
+        a->word[i + words] = a->word[i] << bits;
+    }
+    for (size_t i = 0; i < words; i++) a->word[i] = 0;
+    a->used += words + 1;
+    while (a->used > 0 && a->word[a->used - 1] == 0) a->used--;
+}
+
+/* a = b, the words in use only. */
+static void model_copy(model_big *a, const model_big *b) {
+    a->used = b->used;
+    for (size_t i = 0; i < b->used; i++) a->word[i] = b->word[i];
+}
+
+static int model_compare(const model_big *a, const model_big *b) {
+    if (a->used != b->used) return a->used < b->used ? -1 : 1;
+    for (size_t i = a->used; i-- > 0;)
+        if (a->word[i] != b->word[i]) return a->word[i] < b->word[i] ? -1 : 1;
+    return 0;
+}
+
+/* The states of the form, and the next on each byte. */
+enum { AT_START, AFTER_MINUS, AFTER_ZERO, IN_WHOLE, AFTER_POINT, IN_FRACTION, AFTER_E, AFTER_E_SIGN,
+       IN_EXPONENT, NOT_A_NUMBER };
+
+static int model_next(int state, char c) {
+    bool digit = c >= '0' && c <= '9', e = c == 'e' || c == 'E', sign = c == '+' || c == '-';
+    switch (state) {
+    case AT_START:     return c == '-' ? AFTER_MINUS : c == '0' ? AFTER_ZERO : digit ? IN_WHOLE : NOT_A_NUMBER;
+    case AFTER_MINUS:  return c == '0' ? AFTER_ZERO : digit ? IN_WHOLE : NOT_A_NUMBER;
+    case AFTER_ZERO:   return c == '.' ? AFTER_POINT : e ? AFTER_E : NOT_A_NUMBER;
+    case IN_WHOLE:     return digit ? IN_WHOLE : c == '.' ? AFTER_POINT : e ? AFTER_E : NOT_A_NUMBER;
+    case AFTER_POINT:  return digit ? IN_FRACTION : NOT_A_NUMBER;
+    case IN_FRACTION:  return digit ? IN_FRACTION : e ? AFTER_E : NOT_A_NUMBER;
+    case AFTER_E:      return sign ? AFTER_E_SIGN : digit ? IN_EXPONENT : NOT_A_NUMBER;
+    case AFTER_E_SIGN: return digit ? IN_EXPONENT : NOT_A_NUMBER;
+    case IN_EXPONENT:  return digit ? IN_EXPONENT : NOT_A_NUMBER;
+    default:           return NOT_A_NUMBER;
+    }
+}
+
+/* A format as the model sees it. */
+typedef struct {
+    int      fraction_bits;   /* 52, 23 */
+    int      least_exponent;  /* of the last bit of a subnormal: -1074, -149 */
+    uint64_t infinity;        /* the bits of +infinity */
+    uint64_t sign;            /* the sign bit */
+} model_format;
+
+static const model_format model_double = { 52, -1074, UINT64_C(0x7ff0000000000000), UINT64_C(1) << 63 };
+static const model_format model_float = { 23, -149, UINT64_C(0x7f800000), UINT64_C(1) << 31 };
+
+/* The halfway point above the value of bits b: (2m + 1) * 2^e2. */
+static void model_halfway(const model_format *f, uint64_t b, uint64_t *odd, int64_t *e2) {
+    uint64_t field = b >> f->fraction_bits, m = b & ((UINT64_C(1) << f->fraction_bits) - 1);
+    int64_t e = f->least_exponent;
+    if (field != 0) {
+        m |= UINT64_C(1) << f->fraction_bits;
+        e += (int64_t)field - 1;
+    }
+    *odd = 2 * m + 1;
+    *e2 = e - 1;
+}
+
+/* What the text's value D * 10^k is to the halfway point above bits b:
+ * -1, 0 or 1. a10 is D * 10^max(k, 0), p10 10^max(-k, 0). */
+static int model_against_halfway(const model_format *f, const model_big *a10, const model_big *p10, uint64_t b) {
+    uint64_t odd;
+    int64_t e2;
+    model_halfway(f, b, &odd, &e2);
+    static model_big a, h;
+    model_copy(&a, a10);
+    model_copy(&h, p10);
+    model_multiply_add(&h, odd, 0);
+    if (e2 < 0) model_shift_left(&a, (size_t)-e2);
+    else model_shift_left(&h, (size_t)e2);
+    return model_compare(&a, &h);
+}
+
+/* Does the value round to bits b or below: is it below the halfway point
+ * above b, or on it with b even? */
+static bool model_rounds_to_or_below(const model_format *f, const model_big *a10, const model_big *p10,
+                                     uint64_t b) {
+    int order = model_against_halfway(f, a10, p10, b);
+    return order < 0 || (order == 0 && (b & 1) == 0);
+}
+
+/*
+ * What lc_parse_f64 (with model_double) or lc_parse_f32 gives for text, by
+ * parse.h's rules: the error, and the bits, 0 on an error. `hint` is the
+ * magnitude the function gave, which the model tries first: when it is
+ * the least that the value rounds to or below, two comparisons show it,
+ * where the search over every value takes 64.
+ */
+static int32_t model_float_parse(const model_format *f, const char *text, size_t length, uint64_t hint,
+                                 uint64_t *bits) {
+    *bits = 0;
+    if (text == NULL) return LC_ERR_INVAL;
+    int state = AT_START;
+    for (size_t i = 0; i < length; i++) state = model_next(state, text[i]);
+    if (state != AFTER_ZERO && state != IN_WHOLE && state != IN_FRACTION && state != IN_EXPONENT)
+        return LC_ERR_INVAL;
+
+    /* D, its digits from the first that is not 0, and k. */
+    static model_big d, p;
+    model_set(&d, 0);
+    bool negative = text[0] == '-', in_fraction = false, seen = false;
+    int64_t k = 0, exponent = 0, digits = 0;
+    size_t i = negative;
+    for (; i < length && text[i] != 'e' && text[i] != 'E'; i++) {
+        if (text[i] == '.') {
+            in_fraction = true;
+            continue;
+        }
+        if (in_fraction) k--;
+        seen |= text[i] != '0';
+        if (seen) {
+            model_multiply_add(&d, 10, (uint64_t)(text[i] - '0'));
+            digits++;
+        }
+    }
+    if (i < length) {
+        bool minus = text[++i] == '-';
+        if (text[i] == '-' || text[i] == '+') i++;
+        for (; i < length; i++)
+            if (exponent < INT64_C(1000000000000000)) exponent = exponent * 10 + (text[i] - '0');
+        k += minus ? -exponent : exponent;
+    }
+    uint64_t sign = negative ? f->sign : 0;
+    if (d.used == 0) {
+        *bits = sign;
+        return 0;
+    }
+    /* Far out, either way, for both formats: 10^400 and 10^-400. */
+    if (digits - 1 + k > 400) return LC_ERR_RANGE;
+    if (digits - 1 + k < -400) {
+        *bits = sign;
+        return 0;
+    }
+    model_set(&p, 1);
+    if (k >= 0) model_multiply_power_of_ten(&d, (uint64_t)k);
+    else model_multiply_power_of_ten(&p, (uint64_t)-k);
+
+    /* The least b from 0 to infinity's - 1 that the value rounds to or
+     * below; past the largest finite value, LC_ERR_RANGE. */
+    uint64_t low = 0, high = f->infinity - 1;
+    if (!model_rounds_to_or_below(f, &d, &p, high)) return LC_ERR_RANGE;
+    if (hint < high && model_rounds_to_or_below(f, &d, &p, hint) &&
+        (hint == 0 || !model_rounds_to_or_below(f, &d, &p, hint - 1)))
+        low = high = hint;
+    while (low < high) {
+        uint64_t middle = low + (high - low) / 2;
+        if (model_rounds_to_or_below(f, &d, &p, middle)) high = middle;
+        else low = middle + 1;
+    }
+    *bits = sign | low;
+    return 0;
+}
+
+/* The magnitude lc_parse_f64, or lc_parse_f32, gives for text: the model's
+ * hint. */
+static uint64_t float_hint(bool is_double, const char *text, size_t length) {
+    const char *copy = at_guard(text, length);
+    if (is_double) {
+        double value;
+        (void)lc_parse_f64(copy, length, &value).error;
+        return lc_double_to_bits(value) & F64_MAGNITUDE;
+    }
+    float value;
+    (void)lc_parse_f32(copy, length, &value).error;
+    return lc_float_to_bits(value) & F32_MAGNITUDE;
+}
+
+/* Both functions on text, against the model. */
+static void floats_against_model(const char *text, size_t length) {
+    uint64_t bits;
+    int32_t error = model_float_parse(&model_double, text, length, float_hint(true, text, length), &bits);
+    if (!float_gives(true, text, length, error, bits)) model_mismatches++;
+    error = model_float_parse(&model_float, text, length, float_hint(false, text, length), &bits);
+    if (!float_gives(false, text, length, error, bits)) model_mismatches++;
+}
+
+static void test_floats_agree_with_the_model_on_short_texts(void) {
+    static const char alphabet[] = { '0', '1', '5', '9', '-', '+', '.', 'e', 'E', ' ' };
+    model_mismatches = 0;
+    each_short_text(alphabet, sizeof alphabet, floats_against_model);
+    TEST_ASSERT_EQ(model_mismatches, (size_t)0);
+}
+
+/* --- Texts of the halfway points between two values --- */
+
+/* A number in base 10^9, for writing a halfway point out in decimal. */
+typedef struct {
+    size_t   used;
+    uint32_t limb[160];         /* 1440 digits, the least significant first */
+} decimal_number;
+
+static void decimal_set(decimal_number *n, uint64_t v) {
+    n->used = 0;
+    for (; v != 0; v /= 1000000000) n->limb[n->used++] = (uint32_t)(v % 1000000000);
+}
+
+/* n = n * m, for m < 2^32. */
+static void decimal_multiply(decimal_number *n, uint64_t m) {
+    uint64_t carry = 0;
+    for (size_t i = 0; i < n->used; i++) {
+        uint64_t p = n->limb[i] * m + carry;
+        n->limb[i] = (uint32_t)(p % 1000000000);
+        carry = p / 1000000000;
+    }
+    for (; carry != 0; carry /= 1000000000) n->limb[n->used++] = (uint32_t)(carry % 1000000000);
+}
+
+/* The digits of n, with no zero in front. */
+static size_t decimal_text(const decimal_number *n, char *out) {
+    size_t k = 0;
+    for (size_t i = n->used; i-- > 0;) {
+        char digits[9];
+        uint32_t v = n->limb[i];
+        for (int j = 8; j >= 0; j--) {
+            digits[j] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        for (int j = 0; j < 9; j++)
+            if (k > 0 || digits[j] != '0') out[k++] = digits[j];
+    }
+    return k;
+}
+
+static size_t append_signed(char *out, int64_t v) {
+    size_t k = 0;
+    if (v < 0) out[k++] = '-';
+    return k + decimal(out + k, false, (uint64_t)(v < 0 ? -v : v));
+}
+
+/*
+ * The text of the halfway point above bits b, exactly, as "<digits>e<n>";
+ * or, with how 1, just above it, a 1 put `zeros` places after its last
+ * digit; with how -1, just below it, its last digits taken down by one.
+ */
+static size_t halfway_text(const model_format *f, uint64_t b, int how, size_t zeros, char *out) {
+    uint64_t odd;
+    int64_t e2;
+    model_halfway(f, b, &odd, &e2);
+    static decimal_number n;
+    decimal_set(&n, odd);
+    /* (2m + 1) * 2^e2: times 5^-e2 and 10^e2 when e2 < 0. */
+    int64_t e10 = 0;
+    for (int64_t left = e2 < 0 ? -e2 : e2; left > 0; left -= 13) {
+        int64_t step = left < 13 ? left : 13;
+        uint64_t m = 1;
+        for (int64_t j = 0; j < step; j++) m *= e2 < 0 ? 5 : 2;
+        decimal_multiply(&n, m);
+    }
+    if (e2 < 0) e10 = e2;
+    size_t k = decimal_text(&n, out);
+    if (how > 0) {
+        for (size_t j = 0; j < zeros; j++) out[k++] = '0';
+        out[k++] = '1';
+        e10 -= (int64_t)zeros + 1;
+    } else if (how < 0) {
+        size_t j = k;
+        while (out[--j] == '0') out[j] = '9';
+        out[j]--;
+        for (size_t z = 0; z < zeros; z++) out[k++] = '9';
+        e10 -= (int64_t)zeros;
+        if (out[0] == '0') {            /* "1000" - 1 is "0999" */
+            lc_bytes_move(out, out + 1, k - 1);
+            k--;
+        }
+    }
+    out[k++] = 'e';
+    return k + append_signed(out + k, e10);
+}
+
+/* A text of random digits about the limits of both formats: one to 40 of
+ * them, a point among them or none, and an exponent that puts them near
+ * where values become subnormal, zero or infinite, or near 1. */
+static size_t random_text(char *out) {
+    static const int64_t centers[] = { -324, -308, -45, -38, 0, 38, 308 };
+    size_t k = 0, digits = 1 + random_next() % 40;
+    if (random_next() & 1) out[k++] = '-';
+    size_t point = random_next() % (digits + 1);
+    size_t start = k;
+    for (size_t i = 0; i < digits; i++) {
+        if (i == point && i > 0) out[k++] = '.';
+        out[k++] = (char)('0' + random_next() % 10);
+    }
+    if (out[start] == '0' && digits > 1 && out[start + 1] != '.') out[start] = '1';
+    int64_t center = centers[random_next() % (sizeof centers / sizeof centers[0])];
+    int64_t exponent = center - (int64_t)(point > 0 ? point : digits) + (int64_t)(random_next() % 7) - 3;
+    out[k++] = random_next() & 1 ? 'e' : 'E';
+    return k + append_signed(out + k, exponent);
+}
+
+static void test_floats_agree_with_the_model_about_the_limits(void) {
+    model_mismatches = 0;
+    static char text[2048];
+    for (int i = 0; i < 20000; i++) {
+        size_t n = random_text(text);
+        floats_against_model(text, n);
+    }
+    TEST_ASSERT_EQ(model_mismatches, (size_t)0);
+}
+
+/* The halfway points between random neighbours, exactly and a little
+ * either side, which src/parse.c decides in its slow path when they have
+ * more than 19 digits. */
+static void test_floats_agree_with_the_model_on_halfway_points(void) {
+    model_mismatches = 0;
+    static char text[2048];
+    for (int i = 0; i < 1000; i++) {
+        bool is_double = i & 1;
+        const model_format *f = is_double ? &model_double : &model_float;
+        uint64_t b = random_next() % (f->infinity - 1);
+        if (i % 8 < 2) b = random_next() % 4;                          /* about the smallest subnormal */
+        else if (i % 8 < 4) b = (UINT64_C(1) << f->fraction_bits) + random_next() % 3 - 1;   /* about the smallest normal */
+        int how = (int)(random_next() % 3) - 1;
+        size_t zeros = random_next() % 40;
+        size_t n = halfway_text(f, b, how, zeros, text);
+        uint64_t bits;
+        int32_t error = model_float_parse(f, text, n, float_hint(is_double, text, n), &bits);
+        if (!float_gives(is_double, text, n, error, bits)) model_mismatches++;
+        /* The model agrees it is a halfway point: below it, b; on it, the
+         * even one; above it, b + 1. */
+        uint64_t want = how < 0 ? b : how > 0 ? b + 1 : (b & 1) ? b + 1 : b;
+        if (error == 0 && bits != want) model_mismatches++;
+    }
+    TEST_ASSERT_EQ(model_mismatches, (size_t)0);
+}
+
+/* --- Eisel-Lemire's powers of five --- */
+
+/* The table of src/parse.c, which no header declares: 5^q for q from -342
+ * to 308, each 128 bits, its high word first. */
+extern const uint64_t lc_parse_powers_of_five[651][2];
+
+static size_t model_bit_length(const model_big *a) {
+    if (a->used == 0) return 0;
+    return (a->used - 1) * 64 + (size_t)(64 - __builtin_clzll(a->word[a->used - 1]));
+}
+
+/* The 64 bits of a from bit `low` up. */
+static uint64_t model_bits_at(const model_big *a, size_t low) {
+    size_t w = low / 64, s = low % 64;
+    uint64_t lo = w < a->used ? a->word[w] : 0, hi = w + 1 < a->used ? a->word[w + 1] : 0;
+    return s ? (lo >> s) | (hi << (64 - s)) : lo;
+}
+
+/* out = a * b. */
+static void model_multiply(model_big *out, const model_big *a, const model_big *b) {
+    if (a->used + b->used > MODEL_WORDS) {
+        _test_print_text("  the model's big integer is too small\n");
+        lc_kernel_exit(3);
+    }
+    for (size_t i = 0; i < a->used + b->used; i++) out->word[i] = 0;
+    for (size_t i = 0; i < a->used; i++) {
+        uint64_t carry = 0;
+        for (size_t j = 0; j < b->used; j++) {
+            u128 p = (u128)a->word[i] * b->word[j] + out->word[i + j] + carry;
+            out->word[i + j] = (uint64_t)p;
+            carry = (uint64_t)(p >> 64);
+        }
+        out->word[i + b->used] = carry;
+    }
+    out->used = a->used + b->used;
+    while (out->used > 0 && out->word[out->used - 1] == 0) out->used--;
+}
+
+/* a = a + 1 and a = a - 1, for a > 0. */
+static void model_add_one(model_big *a) {
+    size_t i = 0;
+    for (; i < a->used && ++a->word[i] == 0; i++) {}
+    if (i == a->used) a->word[a->used++] = 1;
+}
+
+static void model_subtract_one(model_big *a) {
+    for (size_t i = 0; i < a->used && a->word[i]-- == 0; i++) {}
+    while (a->used > 0 && a->word[a->used - 1] == 0) a->used--;
+}
+
+/* 2^n. */
+static void model_power_of_two(model_big *a, size_t n) {
+    model_set(a, 1);
+    model_shift_left(a, n);
+}
+
+/*
+ * For q >= 0 the entry is the first 128 bits of 5^q, truncated. For q < 0
+ * it is c = floor(2^b / 5^-q) + 1, cut to its first 128 bits by t of them:
+ * T = floor(c / 2^t), which holds when (T * 2^t - 1) * 5^-q <= 2^b <
+ * ((T + 1) * 2^t - 1) * 5^-q, with z the bits of 5^-q: b = z + 127 and t =
+ * 0 for q >= -27, and below, b = 2z + 128 and t = z + 1.
+ */
+static void test_powers_of_five_are_eisel_lemires(void) {
+    static model_big power, entry, x, product, two_b;
+    size_t wrong = 0;
+    model_set(&power, 1);
+    for (int q = 0; q <= 308; q++) {
+        const uint64_t *e = lc_parse_powers_of_five[q + 342];
+        size_t length = model_bit_length(&power);
+        x = power;
+        if (length < 128) model_shift_left(&x, 128 - length);
+        size_t low = length < 128 ? 0 : length - 128;
+        if (model_bits_at(&x, low + 64) != e[0] || model_bits_at(&x, low) != e[1]) wrong++;
+        model_multiply_add(&power, 5, 0);
+    }
+    model_set(&power, 1);
+    for (int n = 1; n <= 342; n++) {
+        model_multiply_add(&power, 5, 0);
+        const uint64_t *e = lc_parse_powers_of_five[342 - n];
+        size_t z = model_bit_length(&power);
+        size_t b = n <= 27 ? z + 127 : 2 * z + 128, t = n <= 27 ? 0 : z + 1;
+        if ((e[0] >> 63) == 0) wrong++;
+        entry.used = 2;
+        entry.word[0] = e[1];
+        entry.word[1] = e[0];
+        model_power_of_two(&two_b, b);
+        /* (T * 2^t - 1) * 5^n <= 2^b */
+        x = entry;
+        model_shift_left(&x, t);
+        model_subtract_one(&x);
+        model_multiply(&product, &x, &power);
+        if (model_compare(&product, &two_b) > 0) wrong++;
+        /* ((T + 1) * 2^t - 1) * 5^n > 2^b */
+        x = entry;
+        model_add_one(&x);
+        model_shift_left(&x, t);
+        model_subtract_one(&x);
+        model_multiply(&product, &x, &power);
+        if (model_compare(&product, &two_b) <= 0) wrong++;
+    }
+    TEST_ASSERT_EQ(wrong, (size_t)0);
+}
+
 /* ===== Text and length ===== */
 
 /* Each reads its length and no further: what comes after is no part of
@@ -950,6 +1894,25 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_duration_range);
     TEST_RUN(test_durations_agree_with_the_model_on_short_texts);
     TEST_RUN(test_durations_agree_with_the_model_about_the_limits);
+
+    TEST_RUN(test_f64_hard_cases);
+    TEST_RUN(test_f32_hard_cases);
+    TEST_RUN(test_floats_read_json_numbers);
+    TEST_RUN(test_floats_refuse_a_plus_and_a_bare_point);
+    TEST_RUN(test_floats_refuse_leading_zeros);
+    TEST_RUN(test_floats_refuse_a_bad_exponent);
+    TEST_RUN(test_floats_refuse_inf_nan_hex_and_suffixes);
+    TEST_RUN(test_floats_refuse_any_other_text);
+    TEST_RUN(test_floats_refuse_null);
+    TEST_RUN(test_floats_check_the_form_before_the_value);
+    TEST_RUN(test_floats_keep_the_sign_of_zero);
+    TEST_RUN(test_floats_overflow_is_an_error_and_underflow_is_not);
+    TEST_RUN(test_floats_stop_at_their_length);
+    TEST_RUN(test_floats_round_to_nearest_in_every_mode);
+    TEST_RUN(test_floats_agree_with_the_model_on_short_texts);
+    TEST_RUN(test_floats_agree_with_the_model_about_the_limits);
+    TEST_RUN(test_floats_agree_with_the_model_on_halfway_points);
+    TEST_RUN(test_powers_of_five_are_eisel_lemires);
 
     TEST_RUN(test_has_control_every_byte);
     TEST_RUN(test_has_control_tab_newline_and_nul);

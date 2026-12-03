@@ -7,11 +7,11 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
-| 0.2.1 | not out yet | 20199 | 1 | 7 | 1 |
+| 0.2.1 | not out yet | 20199 | 2 | 9 | 1 |
 | 0.2.0-rc3 | 2026-12-03 | 20003 | 12 | 18 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 98 | 231 | 50 |
+| All | | | 99 | 233 | 50 |
 
 ## 0.2.1, not out yet
 
@@ -27,6 +27,8 @@ What the tree has added since 0.2.0-rc3. Until 0.2.1 is out, its macros may stil
 | `LC_HAS_DIGEST` | `lc_sha256_hex_valid` | `lightc/digest.h` | Say whether the length bytes at text are a SHA-256 digest in hex, as lc_sha256_hex writes it: exactly LC_SHA256_HEX digits, each '0' to '9' or 'a' to 'f'. |
 | `LC_HAS_DIGEST` | `lc_sha256_start` | `lightc/digest.h` | Begin a SHA-256 hash in context, of no bytes yet. |
 | `LC_HAS_DIGEST` | `lc_sha256_context` | `lightc/digest.h` | Type: `typedef struct { ... } lc_sha256_context;` |
+| `LC_HAS_PARSE_FLOAT` | `lc_parse_f32` | `lightc/parse.h` | Read text as a decimal number, rounded to the nearest float. |
+| `LC_HAS_PARSE_FLOAT` | `lc_parse_f64` | `lightc/parse.h` | Read text as a decimal number, rounded to the nearest double. |
 
 ## 0.2.0-rc3, 2026-12-03
 

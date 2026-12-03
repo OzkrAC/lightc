@@ -1,17 +1,20 @@
 #!/bin/sh
-# lightc — the nightly sweep of the math functions and the compiler helpers
+# lightc — the nightly sweep of the math functions, the compiler helpers
+# and the decimal parsers
 #
 # .github/workflows/nightly.yml runs build/math-sweep on an x86_64 runner
 # and on a native aarch64 one, each through the first form below, then
 # compares the hashes the two wrote with the second. The tool checks each
 # function of <lightc/math.h> against the host's libm, within its bound, on
 # all 2^32 floats for a float function of one argument and on its samples
-# for the others, and each helper of src/compiler_rt.c against the CPU's
-# conversion instructions, bit for bit: tools/math-sweep.c says how. Its
-# hash of a function's results is the same on any machine that gives the
-# same results, every NaN counted as one, and an oracle's results do not
-# enter it, so the two arches must give the same hash for each: lightc's
-# math gives the same bits on both.
+# for the others, each helper of src/compiler_rt.c against the CPU's
+# conversion instructions, bit for bit, and lc_parse_f64 and lc_parse_f32
+# against the host's strtod and strtof on random texts, bit for bit:
+# tools/math-sweep.c says how. Its hash of a function's results is the
+# same on any machine that gives the same results, every NaN counted as
+# one, and an oracle's results do not enter it, so the two arches must
+# give the same hash for each: lightc's math and its parsers give the same
+# bits on both.
 #
 # Usage:
 #   sh ci/math-sweep.sh sweep DIR [OPTION...] [NAME...]
@@ -19,13 +22,14 @@
 #       DIR sweep.log, all it printed, which also goes to the output as it
 #       comes, and hashes.txt: a line "arch ARCH", a line "inputs ..." with
 #       the inputs its options chose, then "NAME INPUTS HASH" for each
-#       function and helper, in the tool's order. Fails when the tool does,
-#       as it does when a function is beyond its bound or breaks its rule,
-#       or a helper's bits differ from its oracle's; when the tool did not
-#       finish or swept nothing; and, given no NAME, when a function or
-#       helper that the tool's -l lists has no line. Build the tool first,
-#       for the arch it runs on: ./configure release && ninja math-sweep.
-#       Give -t the CPUs to use: the tool starts a thread per online CPU.
+#       function, helper and parser, in the tool's order. Fails when the
+#       tool does, as it does when a function is beyond its bound or breaks
+#       its rule, or a helper's or a parser's bits differ from its
+#       oracle's; when the tool did not finish or swept nothing; and, given
+#       no NAME, when a function, helper or parser that the tool's -l lists
+#       has no line. Build the tool first, for the arch it runs on:
+#       ./configure release && ninja math-sweep. Give -t the CPUs to use:
+#       the tool starts a thread per online CPU.
 #   sh ci/math-sweep.sh compare FILE1 FILE2
 #       Compares two hash files that "sweep" wrote, as on x86_64 and on
 #       aarch64, and fails, naming each, on a function whose hash or count

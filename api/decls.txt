@@ -284,6 +284,8 @@ lightc/netlink.h: typedef struct { ... } lc_rtattr;
 lightc/netlink.h: typedef struct { ... } lc_rtmsg;
 lightc/netlink.h: typedef struct { ... } lc_sockaddr_nl;
 lightc/parse.h: [[nodiscard, gnu::pure]] lc_result lc_parse_duration_ms(const char *text, size_t length, int64_t min_ms, int64_t max_ms);
+lightc/parse.h: [[nodiscard]] lc_result lc_parse_f32(const char *text, size_t length, float *value);
+lightc/parse.h: [[nodiscard]] lc_result lc_parse_f64(const char *text, size_t length, double *value);
 lightc/parse.h: [[nodiscard, gnu::pure]] lc_result lc_parse_int64(const char *text, size_t length, int64_t min, int64_t max);
 lightc/parse.h: [[nodiscard, gnu::pure]] lc_result lc_parse_uint64(const char *text, size_t length, uint64_t min, uint64_t max);
 lightc/path.h: typedef enum { LC_PATH_BELOW_ROOT = 2, ... } lc_path_place;

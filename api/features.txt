@@ -208,3 +208,4 @@ LC_HAS_HEAP_TRIM                            0.2.0-rc3  lc_heap_collect lc_heap_t
 # --- 0.2.1 ---
 
 LC_HAS_DIGEST                               0.2.1      lc_sha256_start lc_sha256_add lc_sha256_finish lc_sha256 lc_sha256_hex lc_sha256_hex_valid lc_crc32_add lc_sha256_context
+LC_HAS_PARSE_FLOAT                          0.2.1      lc_parse_f64 lc_parse_f32

@@ -1,5 +1,6 @@
 /*
- * math-sweep — lightc's math functions against the host's libm.
+ * math-sweep — lightc's math functions against the host's libm, and its
+ * decimal parsers against the host's strtod and strtof.
  *
  * For each function of the table below, this compares lightc's results
  * with the oracle's, the host libm's function of the same name (decision
@@ -73,17 +74,26 @@
  * CPU's instruction for it where there is one and a reference written here
  * where not, bit for bit. A NAME may be a helper's, such as __truncsfhf2,
  * and -l lists them after the functions. "The compiler helpers" below says
- * how. .github/workflows/nightly.yml runs the whole sweep each night
- * through ci/math-sweep.sh, on x86_64 and on a native aarch64 runner, and
- * fails when a function's hash, or a helper's, differs between the two.
+ * how.
+ *
+ * lc_parse_f64 and lc_parse_f32 of src/parse.c are swept last, against
+ * strtod and strtof, on the hard cases of tests/data/parse_float_cases.h
+ * and on random texts: "The decimal parsers" below says how. A NAME may be
+ * a parser's, and -l lists them after the helpers.
+ *
+ * .github/workflows/nightly.yml runs the whole sweep each night through
+ * ci/math-sweep.sh, on x86_64 and on a native aarch64 runner, and fails
+ * when the hash of a function, a helper or a parser differs between the
+ * two.
  *
  * Usage:
  *   build/math-sweep [-t THREADS] [-n LOG2] [-e LOG2] [-s SEED] [-r] [-h COUNT]
  *                    [NAME...]
- *       Sweep each NAME, or every function. THREADS defaults to the online
- *       CPUs. Random samples are 2^32 of fmaf and 2^30 of each double
- *       function, or 2^LOG2 of each with -n, drawn from SEED (default 1),
- *       and as many of powf's pairs as of fmaf's triples.
+ *       Sweep each NAME, or every function, helper and parser. THREADS
+ *       defaults to the online CPUs. Random samples are 2^32 of fmaf, 2^30
+ *       of each double function and 2^26 texts of each parser, or 2^LOG2
+ *       of each with -n, drawn from SEED (default 1), and as many of
+ *       powf's pairs as of fmaf's triples.
  *       -e takes 2^LOG2 first arguments, spread over all the floats,
  *       instead of every one (default 32), for a quick run; for F_FFR, it
  *       takes 2^LOG2 such first arguments, each with a second drawn from
@@ -95,7 +105,8 @@
  *       round, as a list for its EXTRAS line. A function with a bound
  *       above 0 also reports how many of its results are not the oracle's.
  *   build/math-sweep -l
- *       List the functions, their kinds and their rules.
+ *       List the functions, their kinds and their rules, then the
+ *       helpers and the parsers.
  *   build/math-sweep -c [NAME...] > FILE
  *       Print the hard cases of each NAME, or of every function, as a
  *       header of lines that a suite includes through tests/math_cases.h:
@@ -199,10 +210,33 @@
 #define WRAP(kind, name, ulps, rule) WRAP_##kind(name)
 SWEEP_FUNCTIONS(WRAP)
 
+/* The decimal parsers of src/parse.c, for the tool, which includes no
+ * header of lightc: the error, or -1 when .value is not 0 as parse.h says
+ * it is, and the result's bits. */
+#include <lightc/parse.h>
+
+int sweep_lc_parse_f64(const char *text, size_t length, uint64_t *bits);
+int sweep_lc_parse_f32(const char *text, size_t length, uint64_t *bits);
+
+int sweep_lc_parse_f64(const char *text, size_t length, uint64_t *bits) {
+    double value;
+    lc_result r = lc_parse_f64(text, length, &value);
+    *bits = lc_double_to_bits(value);
+    return r.value != 0 ? -1 : r.error;
+}
+
+int sweep_lc_parse_f32(const char *text, size_t length, uint64_t *bits) {
+    float value;
+    lc_result r = lc_parse_f32(text, length, &value);
+    *bits = lc_float_to_bits(value);
+    return r.value != 0 ? -1 : r.error;
+}
+
 #else
 
 /* --- The tool --- */
 
+#include <errno.h>
 #include <float.h>
 #include <gnu/libc-version.h>
 #include <limits.h>
@@ -2782,6 +2816,567 @@ static void print_helper_banner(const helper *const *chosen, size_t count) {
     }
 }
 
+/* --- The decimal parsers: lc_parse_f64 and lc_parse_f32 --- */
+
+/*
+ * After the helpers come the decimal parsers of src/parse.c, each against
+ * the host's function that rounds to its format: lc_parse_f64 against
+ * strtod and lc_parse_f32 against strtof. Their object is linked renamed,
+ * as the math objects are, which for it only drops the ABI tag, and the
+ * lc_ part of this file wraps each in sweep_lc_parse_f64 or
+ * sweep_lc_parse_f32, which give the error and the result's bits, as this
+ * part includes no header of lightc. A NAME may be a parser's, and -l
+ * lists them after the helpers.
+ *
+ * Each parser is checked first on its lines of the hard cases of
+ * tests/data/parse_float_cases.h, whose bits must be the oracle's too, so
+ * that the table is checked against the host here; then on 2^26 random
+ * texts, or -n's, drawn from -s's seed. Each text is of parse.h's form, of
+ * one of six kinds, by its index:
+ *
+ *   short     what a configuration or a JSON of weights holds: up to six
+ *             digits before a point and up to eight after it, and at times
+ *             an exponent of one or two digits;
+ *   printed   a double or a float of random bits, printed by "%.Ne" with 1
+ *             to 17 digits, or 1 to 9 for a float, or by "%.17g" or "%.9g";
+ *   halfway   the halfway point between two neighbouring doubles or floats,
+ *             written out exactly, in integers of base 10^9; or a 1 after
+ *             it, past up to 40 zeros; or just below it, its
+ *             last digit taken down by one and up to 40 nines after it. The
+ *             neighbours are drawn often at the ends: the smallest
+ *             subnormals, the edge of the normals and the largest values,
+ *             whose halfway point above is where a value becomes infinite;
+ *   long      20 to 120 random digits, and at times up to 800, with a point
+ *             among them or none, and an exponent that puts the value
+ *             anywhere from below the smallest subnormal to beyond the
+ *             largest value;
+ *   limits    1 to 25 random digits about where values become subnormal,
+ *             zero or infinite; an exponent far out of range, of up to 25
+ *             digits; or a fraction with many zeros first;
+ *   zero      zeros of either sign, of many forms.
+ *
+ * The oracle must read each text whole, or the tool has a bug, which the
+ * line counts as a mismatch. A result must have the oracle's bits, and
+ * where the oracle gives HUGE_VAL or HUGE_VALF, LC_ERR_RANGE and 0
+ * instead: the rule ERANGE. The oracle's ERANGE for a value that rounds to
+ * a subnormal or to zero is no error of the parser's. The hash takes each
+ * text's index and the parser's error and bits, so the texts must be the
+ * same on both arches, and are: they are made with integer arithmetic and
+ * glibc's printf, which prints the exact value of a double on both. A text
+ * is at most PARSE_TEXT_MAX bytes.
+ */
+
+int sweep_lc_parse_f64(const char *text, size_t length, uint64_t *bits);
+int sweep_lc_parse_f32(const char *text, size_t length, uint64_t *bits);
+
+typedef struct {
+    const char *name;
+    const char *what;
+    const char *oracle;
+    bool        is_double;
+    int       (*parse)(const char *, size_t, uint64_t *);
+} parser;
+
+static const parser parsers[] = {
+    { "lc_parse_f64", "text to double, sampled", "strtod", true, sweep_lc_parse_f64 },
+    { "lc_parse_f32", "text to float, sampled", "strtof", false, sweep_lc_parse_f32 },
+};
+#define PARSER_COUNT (sizeof parsers / sizeof parsers[0])
+
+/* The random texts of each parser. */
+static uint64_t parse_samples = UINT64_C(1) << 26;
+
+/* The hard cases, of both formats. */
+typedef struct {
+    bool        is_double;
+    const char *text;
+    size_t      length;
+    uint64_t    bits;
+} parse_case;
+
+#define F64(text, bits) { true, text, sizeof(text) - 1, bits },
+#define F32(text, bits) { false, text, sizeof(text) - 1, bits },
+static const parse_case parse_cases[] = {
+#include "../tests/data/parse_float_cases.h"
+};
+#undef F64
+#undef F32
+
+#define PARSE_TEXT_MAX 2048
+#define PARSE_SHOWN 100
+
+typedef struct {
+    uint64_t index;
+    char     text[PARSE_SHOWN + 1];
+    size_t   length;
+    int      error;
+    uint64_t got, want;
+    bool     whole;             /* the oracle read the text whole */
+    bool     table;             /* a hard case, whose bits were not the oracle's */
+} parse_mismatch;
+
+typedef struct {
+    uint64_t       inputs, mismatches, hash;
+    int            kept;
+    parse_mismatch first[KEPT];
+} parse_tally;
+
+static uint64_t format_infinity(const parser *p) {
+    return p->is_double ? UINT64_C(0x7ff0000000000000) : UINT64_C(0x7f800000);
+}
+
+/* The oracle's bits for a text, which ends in a NUL, and whether it read
+ * all `length` bytes. */
+static uint64_t parse_oracle(const parser *p, const char *text, size_t length, bool *whole) {
+    char *end;
+    uint64_t bits = p->is_double ? dbits(strtod(text, &end)) : fbits(strtof(text, &end));
+    *whole = end == text + length;
+    return bits;
+}
+
+/* Does the parser's result follow the rule ERANGE? */
+static bool parse_passes(const parser *p, int error, uint64_t got, uint64_t want) {
+    uint64_t sign = p->is_double ? UINT64_C(1) << 63 : UINT64_C(1) << 31;
+    if ((want & ~sign) == format_infinity(p)) return error == ERANGE && got == 0;
+    return error == 0 && got == want;
+}
+
+static void keep_parse_mismatch(parse_tally *t, uint64_t index, const char *text, size_t length, int error,
+                                uint64_t got, uint64_t want, bool whole, bool table) {
+    if (t->kept == KEPT) return;
+    parse_mismatch *m = &t->first[t->kept++];
+    *m = (parse_mismatch){ .index = index, .length = length, .error = error, .got = got, .want = want,
+                           .whole = whole, .table = table };
+    size_t shown = length < PARSE_SHOWN ? length : PARSE_SHOWN;
+    memcpy(m->text, text, shown);
+    m->text[shown] = '\0';
+}
+
+/* Checks one text, of index `index`; `table` the bits of its hard case,
+ * which the oracle's must be, or NULL. */
+static void check_parse(const parser *p, parse_tally *t, uint64_t index, const char *text, size_t length,
+                        const uint64_t *table) {
+    bool whole;
+    uint64_t want = parse_oracle(p, text, length, &whole), got;
+    int error = p->parse(text, length, &got);
+    uint64_t in[3] = { index, 0, 0 };
+    t->inputs++;
+    t->hash += hash_of(in, (uint64_t)(uint32_t)error, got);
+    bool table_wrong = table && *table != want;
+    if (!whole || table_wrong || !parse_passes(p, error, got, want)) {
+        t->mismatches++;
+        keep_parse_mismatch(t, index, text, length, error, got, want, whole, table_wrong);
+    }
+}
+
+/* --- Making the texts --- */
+
+/* `count` random digits, the first not 0 when nonzero_first. */
+static size_t put_random_digits(char *out, uint64_t *s, size_t count, bool nonzero_first) {
+    uint64_t r = 0;
+    unsigned left = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (left == 0) {
+            r = next_random(s);
+            left = 19;
+        }
+        unsigned d = (unsigned)(r % 10);
+        r /= 10;
+        left--;
+        if (i == 0 && nonzero_first && d == 0) d = 1 + (unsigned)(next_random(s) % 9);
+        out[i] = (char)('0' + d);
+    }
+    return count;
+}
+
+/* "e" or "E", a sign or none, and the digits of e. */
+static size_t put_exponent(char *out, uint64_t *s, int64_t e) {
+    size_t n = 0;
+    uint64_t r = next_random(s);
+    out[n++] = r & 1 ? 'e' : 'E';
+    if (e < 0) out[n++] = '-';
+    else if (r & 2) out[n++] = '+';
+    if (r & 4 && r & 8) out[n++] = '0';         /* "1e05", as printf writes "1e+05" */
+    n += (size_t)sprintf(out + n, "%llu", (unsigned long long)(e < 0 ? -(uint64_t)e : (uint64_t)e));
+    return n;
+}
+
+static size_t short_text(uint64_t *s, char *out) {
+    size_t n = 0;
+    uint64_t r = next_random(s);
+    if (r % 4 == 0) out[n++] = '-';
+    size_t whole = (size_t)(r / 4 % 7), fraction = (size_t)(r / 28 % 9);
+    if (whole == 0) {
+        out[n++] = '0';
+        if (fraction == 0) fraction = 1 + (size_t)(r / 252 % 8);
+    } else {
+        n += put_random_digits(out + n, s, whole, true);
+    }
+    if (fraction) {
+        out[n++] = '.';
+        n += put_random_digits(out + n, s, fraction, false);
+    }
+    if (r / 2016 % 4 == 0) n += put_exponent(out + n, s, (int64_t)(r / 8064 % 41) - 20);
+    out[n] = '\0';
+    return n;
+}
+
+static size_t printed_text(const parser *p, uint64_t *s, char *out) {
+    uint64_t r = next_random(s);
+    uint64_t form = next_random(s);
+    int n;
+    if (p->is_double) {
+        uint64_t bits = (r & UINT64_C(0x800fffffffffffff)) | (r % 0x7ff) << 52;
+        double x = dfrom(bits);
+        n = form % 18 == 17 ? snprintf(out, PARSE_TEXT_MAX, "%.17g", x)
+                            : snprintf(out, PARSE_TEXT_MAX, "%.*e", (int)(form % 18), x);
+    } else {
+        uint32_t bits = ((uint32_t)r & 0x807fffffu) | (uint32_t)(r % 0xff) << 23;
+        double x = (double)ffrom(bits);
+        n = form % 10 == 9 ? snprintf(out, PARSE_TEXT_MAX, "%.9g", x)
+                           : snprintf(out, PARSE_TEXT_MAX, "%.*e", (int)(form % 10), x);
+    }
+    return (size_t)n;
+}
+
+/* Powers of 5 and of 2 in base 10^9, the least significant limb first,
+ * for writing a halfway point out: five[n] is 5^n for n up to 1075, and
+ * two[k] 2^k for k up to 1024. sweep_parser makes them, once, before its
+ * threads start. */
+#define LIMB UINT64_C(1000000000)
+#define FIVES 1076
+#define TWOS 1025
+
+typedef struct {
+    size_t    used;
+    uint32_t *limb;
+} decimal;
+
+static decimal powers_of_five[FIVES], powers_of_two[TWOS];
+
+static void make_powers(decimal *powers, size_t count, uint64_t base) {
+    uint32_t number[128] = { 1 };
+    size_t used = 1;
+    for (size_t n = 0; n < count; n++) {
+        powers[n].used = used;
+        powers[n].limb = malloc(used * sizeof *number);
+        if (!powers[n].limb) { perror("malloc"); exit(2); }
+        memcpy(powers[n].limb, number, used * sizeof *number);
+        uint64_t carry = 0;
+        for (size_t i = 0; i < used; i++) {
+            uint64_t t = number[i] * base + carry;
+            number[i] = (uint32_t)(t % LIMB);
+            carry = t / LIMB;
+        }
+        if (carry) number[used++] = (uint32_t)carry;
+    }
+}
+
+static void make_parse_powers(void) {
+    if (powers_of_five[0].limb) return;
+    make_powers(powers_of_five, FIVES, 5);
+    make_powers(powers_of_two, TWOS, 2);
+}
+
+/* The digits of odd * power, for odd < 2^54, with no zero in front: the
+ * product in base 10^9, as odd = a * 10^9 + b. */
+static size_t put_product(char *out, const decimal *power, uint64_t odd) {
+    uint32_t product[136] = { 0 };
+    uint64_t a = odd / LIMB, b = odd % LIMB, carry = 0;
+    size_t used = power->used;
+    for (size_t i = 0; i < used; i++) {
+        uint64_t t = power->limb[i] * b + carry;
+        product[i] = (uint32_t)(t % LIMB);
+        carry = t / LIMB;
+    }
+    product[used] = (uint32_t)(carry % LIMB);
+    product[used + 1] = (uint32_t)(carry / LIMB);
+    carry = 0;
+    for (size_t i = 0; i < used + 1; i++) {
+        uint64_t t = product[i + 1] + (i < used ? power->limb[i] * a : 0) + carry;
+        product[i + 1] = (uint32_t)(t % LIMB);
+        carry = t / LIMB;
+    }
+    used += 2;
+    while (used > 1 && product[used - 1] == 0) used--;
+    size_t n = (size_t)sprintf(out, "%u", product[used - 1]);
+    for (size_t i = used - 1; i-- > 0;) n += (size_t)sprintf(out + n, "%09u", product[i]);
+    return n;
+}
+
+static size_t halfway_text(const parser *p, uint64_t *s, char *out) {
+    int fraction_bits = p->is_double ? 52 : 23, least = p->is_double ? -1074 : -149;
+    uint64_t infinity = format_infinity(p);
+    uint64_t r = next_random(s);
+    uint64_t where = next_random(s);
+    uint64_t b;
+    switch (where % 8) {
+    case 0:  b = r % 4; break;                                          /* the smallest subnormals */
+    case 1:  b = (UINT64_C(1) << fraction_bits) - 2 + r % 4; break;     /* the edge of the normals */
+    case 2:  b = infinity - 1 - r % 4; break;                           /* the largest values */
+    default: b = r % infinity; break;
+    }
+    /* The halfway point above b: (2m + 1) * 2^k, which is (2m + 1) * 5^-k
+     * / 10^-k when k < 0. Its digits D, all of them: below 1, D is odd and
+     * ends in 5, and above, an integer, it may end in zeros, which go. */
+    uint64_t field = b >> fraction_bits, m = b & ((UINT64_C(1) << fraction_bits) - 1);
+    int k = least - 1;
+    if (field) {
+        m |= UINT64_C(1) << fraction_bits;
+        k += (int)field - 1;
+    }
+    char digits[PARSE_TEXT_MAX];
+    size_t count = put_product(digits, k < 0 ? &powers_of_five[-k] : &powers_of_two[k], 2 * m + 1);
+    int64_t exponent = (int64_t)count - 1 + (k < 0 ? k : 0);
+    while (count > 1 && digits[count - 1] == '0') count--;
+    /* "d.ddd", or "d" */
+    size_t n = 0;
+    out[n++] = digits[0];
+    if (count > 1) {
+        out[n++] = '.';
+        memcpy(out + n, digits + 1, count - 1);
+        n += count - 1;
+    }
+    uint64_t how = where / 8 % 3, zeros = where / 24 % 41;
+    if (how) {
+        if (count == 1) out[n++] = '.';
+        if (how == 1) {                     /* just above */
+            memset(out + n, '0', zeros);
+            n += zeros;
+            out[n++] = '1';
+        } else {                            /* just below: its last digit is not 0 */
+            out[n - (count == 1 ? 2 : 1)]--;
+            memset(out + n, '9', zeros + 1);
+            n += zeros + 1;
+        }
+    }
+    return n + put_exponent(out + n, s, exponent);
+}
+
+static size_t long_text(const parser *p, uint64_t *s, char *out) {
+    size_t n = 0;
+    uint64_t r = next_random(s);
+    if (r & 1) out[n++] = '-';
+    size_t count = r / 2 % 8 == 0 ? 20 + (size_t)(r / 16 % 781) : 20 + (size_t)(r / 16 % 101);
+    uint64_t r2 = next_random(s);
+    size_t point = (size_t)(r2 % (count + 1));
+    /* The power of ten of the value's first digit: from 20 below the least
+     * subnormal's to 4 above the largest value's. */
+    int64_t lowest = p->is_double ? -344 : -65, highest = p->is_double ? 312 : 42;
+    int64_t target = lowest + (int64_t)(r2 / (count + 1) % (uint64_t)(highest - lowest + 1));
+    int64_t exponent;
+    if (point == 0) {
+        out[n++] = '0';
+        out[n++] = '.';
+        n += put_random_digits(out + n, s, count, true);
+        exponent = target + 1;
+    } else {
+        n += put_random_digits(out + n, s, point, true);
+        if (point < count) {
+            out[n++] = '.';
+            n += put_random_digits(out + n, s, count - point, false);
+        }
+        exponent = target - (int64_t)point + 1;
+    }
+    n += put_exponent(out + n, s, exponent);
+    return n;
+}
+
+static size_t limits_text(const parser *p, uint64_t *s, char *out) {
+    static const int doubles[] = { -324, -323, -308, -307, 308, 309 }, floats[] = { -46, -45, -38, -37, 38, 39 };
+    size_t n = 0;
+    uint64_t r = next_random(s);
+    if (r & 1) out[n++] = '-';
+    size_t count = 1 + (size_t)(r / 2 % 25);
+    uint64_t variant = r / 50 % 8;
+    int64_t center = p->is_double ? doubles[r / 400 % 6] : floats[r / 400 % 6];
+    int64_t near = (int64_t)(r / 2400 % 5) - 2;
+    if (variant < 4) {                              /* "ddd" e X */
+        n += put_random_digits(out + n, s, count, true);
+        n += put_exponent(out + n, s, center + near - (int64_t)count + 1);
+    } else if (variant < 6) {                       /* "d.dd" e X */
+        n += put_random_digits(out + n, s, 1, true);
+        if (count > 1) {
+            out[n++] = '.';
+            n += put_random_digits(out + n, s, count - 1, false);
+        }
+        n += put_exponent(out + n, s, center + near);
+    } else if (variant == 6) {                      /* far out of range */
+        n += put_random_digits(out + n, s, count, true);
+        uint64_t far = next_random(s);
+        if (far & 1) {
+            int64_t e = 400 + (int64_t)(far / 2 % 1000000);
+            n += put_exponent(out + n, s, far & 2 ? -e : e);
+        } else {                                    /* past 64 bits */
+            out[n++] = 'e';
+            if (far & 2) out[n++] = '-';
+            n += put_random_digits(out + n, s, 15 + (size_t)(far / 4 % 11), true);
+        }
+    } else {                                        /* "0.000ddd" e X */
+        size_t zeros = 1 + (size_t)(r / 2400 % 300);
+        out[n++] = '0';
+        out[n++] = '.';
+        memset(out + n, '0', zeros);
+        n += zeros;
+        n += put_random_digits(out + n, s, count, true);
+        n += put_exponent(out + n, s, center + (int64_t)zeros + 1);
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static size_t zero_text(uint64_t *s, char *out) {
+    size_t n = 0;
+    uint64_t r = next_random(s);
+    if (r & 1) out[n++] = '-';
+    out[n++] = '0';
+    if (r & 2) {
+        size_t zeros = 1 + (size_t)(r / 4 % 60);
+        out[n++] = '.';
+        memset(out + n, '0', zeros);
+        n += zeros;
+    }
+    if (r & 256) {
+        if (r & 512) {
+            n += put_exponent(out + n, s, (int64_t)(r / 1024 % 2000001) - 1000000);
+        } else {
+            out[n++] = 'e';
+            n += put_random_digits(out + n, s, 1 + (size_t)(r / 1024 % 30), false);
+        }
+    }
+    out[n] = '\0';
+    return n;
+}
+
+/* The text of index i, of the kind its index gives: of each 16, four
+ * short, four printed, three halfway, two long, two limits and a zero. */
+static size_t parse_text(const parser *p, uint64_t *s, uint64_t i, char *out) {
+    size_t n;
+    switch (i % 16) {
+    case 0: case 1: case 2: case 3:  n = short_text(s, out); break;
+    case 4: case 5: case 6: case 7:  n = printed_text(p, s, out); break;
+    case 8: case 9: case 10:         n = halfway_text(p, s, out); break;
+    case 11: case 12:                n = long_text(p, s, out); break;
+    case 13: case 14:                n = limits_text(p, s, out); break;
+    default:                         n = zero_text(s, out); break;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+/* --- Sweeping a parser --- */
+
+static uint64_t parse_chunk_count(void) {
+    return (parse_samples + SAMPLE_CHUNK - 1) / SAMPLE_CHUNK;
+}
+
+static void sweep_parser_chunk(const parser *p, uint64_t chunk, parse_tally *t) {
+    uint64_t state = mix(seed * 0x2545f4914f6cdd1du + (uint64_t)(p - parsers + 1) * 0x8cb92ba72f3d8dd7u
+                         + chunk * 0x9e3779b97f4a7c15u);
+    uint64_t first = chunk * SAMPLE_CHUNK, size = parse_samples - first;
+    if (size > SAMPLE_CHUNK) size = SAMPLE_CHUNK;
+    char text[PARSE_TEXT_MAX];
+    for (uint64_t k = 0; k < size; k++) {
+        size_t length = parse_text(p, &state, first + k, text);
+        check_parse(p, t, first + k, text, length, NULL);
+    }
+}
+
+typedef struct {
+    const parser        *p;
+    uint64_t             chunks;
+    atomic_uint_fast64_t next;
+    parse_tally         *tallies;   /* one per chunk */
+} parse_work;
+
+static void *parse_worker(void *arg) {
+    parse_work *w = arg;
+    for (;;) {
+        uint64_t chunk = atomic_fetch_add(&w->next, 1);
+        if (chunk >= w->chunks) return NULL;
+        sweep_parser_chunk(w->p, chunk, &w->tallies[chunk]);
+    }
+}
+
+static const char *parse_error_name(int error) {
+    switch (error) {
+    case 0:      return "OK";
+    case ERANGE: return "LC_ERR_RANGE";
+    case EINVAL: return "LC_ERR_INVAL";
+    case -1:     return ".value not 0";
+    default:     return "another error";
+    }
+}
+
+static void print_parse_mismatch(const parser *p, const parse_mismatch *m) {
+    int digits = p->is_double ? 16 : 8;
+    if (m->index >> 63) printf("    hard case %llu: ", (unsigned long long)(m->index & ~(UINT64_C(1) << 63)));
+    else printf("    text %llu: ", (unsigned long long)m->index);
+    printf("%s(\"%s\"%s", p->name, m->text, m->length > PARSE_SHOWN ? "..." : "");
+    if (m->length > PARSE_SHOWN) printf(" (%zu bytes)", m->length);
+    printf("): %s 0x%0*llx, want 0x%0*llx (%s)", parse_error_name(m->error), digits,
+           (unsigned long long)m->got, digits, (unsigned long long)m->want, p->oracle);
+    if (!m->whole) printf(", which %s did not read whole: a bug of the tool", p->oracle);
+    if (m->table) printf(", not the bits of the table's line");
+    printf("\n");
+}
+
+/* Sweeps one parser: its hard cases, then the random texts. Whether every
+ * one passed. */
+static bool sweep_parser(const parser *p, int threads) {
+    parse_work w = { .p = p, .chunks = parse_chunk_count() };
+    make_parse_powers();
+    atomic_init(&w.next, 0);
+    w.tallies = calloc(w.chunks + 1, sizeof *w.tallies);
+    pthread_t *ids = calloc((size_t)threads, sizeof *ids);
+    if (!w.tallies || !ids) { perror("calloc"); exit(2); }
+    double start = now();
+    /* The hard cases, in a tally of their own after the chunks'. */
+    parse_tally *cases = &w.tallies[w.chunks];
+    size_t case_count = 0;
+    for (size_t j = 0; j < sizeof parse_cases / sizeof parse_cases[0]; j++) {
+        if (parse_cases[j].is_double != p->is_double) continue;
+        case_count++;
+        check_parse(p, cases, UINT64_C(1) << 63 | j, parse_cases[j].text, parse_cases[j].length,
+                    &parse_cases[j].bits);
+    }
+    for (int i = 0; i < threads; i++)
+        if (pthread_create(&ids[i], NULL, parse_worker, &w) != 0) { perror("pthread_create"); exit(2); }
+    for (int i = 0; i < threads; i++) pthread_join(ids[i], NULL);
+    double seconds = now() - start;
+
+    parse_tally all = { 0 };
+    int shown = 0;
+    for (uint64_t c = 0; c <= w.chunks; c++) {
+        const parse_tally *t = &w.tallies[(c + w.chunks) % (w.chunks + 1)];   /* the hard cases first */
+        all.inputs += t->inputs;
+        all.mismatches += t->mismatches;
+        all.hash += t->hash;
+        for (int k = 0; k < t->kept && shown < 8; k++, shown++) {
+            if (!shown) printf("  %s: mismatches, the first in input order:\n", p->name);
+            print_parse_mismatch(p, &t->first[k]);
+        }
+    }
+    printf("%-13s %12llu inputs  %llu mismatches  oracle %s  %zu hard cases  hash %016llx  %.1f s\n", p->name,
+           (unsigned long long)all.inputs, (unsigned long long)all.mismatches, p->oracle, case_count,
+           (unsigned long long)all.hash, seconds);
+    fflush(stdout);
+    free(ids);
+    free(w.tallies);
+    return all.mismatches == 0;
+}
+
+static const parser *find_parser(const char *name) {
+    for (size_t i = 0; i < PARSER_COUNT; i++)
+        if (strcmp(parsers[i].name, name) == 0) return &parsers[i];
+    return NULL;
+}
+
+static void list_parsers(void) {
+    for (size_t i = 0; i < PARSER_COUNT; i++)
+        printf("%-13s %-31s 0 ulp  ERANGE    oracle %s\n", parsers[i].name, parsers[i].what, parsers[i].oracle);
+}
+
 /* --- main --- */
 
 static const function *find(const char *name) {
@@ -2833,7 +3428,7 @@ int main(int argc, char **argv) {
         case 'n': {
             long log2 = strtol(optarg, NULL, 10);
             if (log2 < 0 || log2 > 40) usage();
-            float_samples = double_samples = UINT64_C(1) << log2;
+            float_samples = double_samples = parse_samples = UINT64_C(1) << log2;
             break;
         }
         case 'e':
@@ -2862,15 +3457,24 @@ int main(int argc, char **argv) {
      * NAME is given, but for -c, which prints no case of theirs. */
     const helper *chosen_helpers[HELPER_COUNT];
     size_t helper_count = 0;
+    /* And the decimal parsers after them, the same way. */
+    const parser *chosen_parsers[PARSER_COUNT];
+    size_t parser_count = 0;
     if (optind == argc) {
         for (size_t i = 0; i < FUNCTION_COUNT; i++) chosen[count++] = &functions[i];
         for (size_t i = 0; i < HELPER_COUNT && !cases; i++) chosen_helpers[helper_count++] = &helpers[i];
+        for (size_t i = 0; i < PARSER_COUNT && !cases; i++) chosen_parsers[parser_count++] = &parsers[i];
     } else {
         for (int i = optind; i < argc; i++) {
             const function *f = find(argv[i]);
             const helper *h = f ? NULL : find_helper(argv[i]);
+            const parser *q = f || h ? NULL : find_parser(argv[i]);
             if (h) {
                 if (helper_count < HELPER_COUNT) chosen_helpers[helper_count++] = h;
+                continue;
+            }
+            if (q) {
+                if (parser_count < PARSER_COUNT) chosen_parsers[parser_count++] = q;
                 continue;
             }
             if (!f) { fprintf(stderr, "math-sweep: no function %s; -l lists them\n", argv[i]); return 2; }
@@ -2883,12 +3487,18 @@ int main(int argc, char **argv) {
             printf("%-11s %-31s %u ulp  %s\n", functions[i].name, kind_names[functions[i].kind],
                    functions[i].ulps, rule_names[functions[i].rule]);
         list_helpers();
+        list_parsers();
         return 0;
     }
 
     if (cases && helper_count) {
         fprintf(stderr, "math-sweep: -c prints no cases of the compiler helpers, which test_compiler_rt "
                         "checks on its own\n");
+        return 2;
+    }
+    if (cases && parser_count) {
+        fprintf(stderr, "math-sweep: -c prints no cases of the parsers, whose hard cases are "
+                        "tests/data/parse_float_cases.h, which their sweep checks\n");
         return 2;
     }
 
@@ -2899,9 +3509,9 @@ int main(int argc, char **argv) {
     }
 
     printf("math-sweep: %zu functions, %ld threads, 2^%d floats, 2^%d samples of fmaf and powf and 2^%d of "
-           "each double function, seed %llu, against glibc %s\n", count, threads, float_log2,
-           __builtin_ctzll(float_samples), __builtin_ctzll(double_samples), (unsigned long long)seed,
-           gnu_get_libc_version());
+           "each double function, 2^%d texts of each parser, seed %llu, against glibc %s\n", count, threads,
+           float_log2, __builtin_ctzll(float_samples), __builtin_ctzll(double_samples),
+           __builtin_ctzll(parse_samples), (unsigned long long)seed, gnu_get_libc_version());
     if (helper_count) print_helper_banner(chosen_helpers, helper_count);
     double start = now();
     size_t failed = 0;
@@ -2909,8 +3519,10 @@ int main(int argc, char **argv) {
         if (!sweep(chosen[i], (int)threads)) failed++;
     for (size_t i = 0; i < helper_count; i++)
         if (!sweep_helper(chosen_helpers[i], (int)threads)) failed++;
-    printf("%s: %zu functions, %zu with mismatches, %.1f s\n", failed ? "FAIL" : "PASS", count + helper_count,
-           failed, now() - start);
+    for (size_t i = 0; i < parser_count; i++)
+        if (!sweep_parser(chosen_parsers[i], (int)threads)) failed++;
+    printf("%s: %zu functions, %zu with mismatches, %.1f s\n", failed ? "FAIL" : "PASS",
+           count + helper_count + parser_count, failed, now() - start);
     return failed ? 1 : 0;
 }
 

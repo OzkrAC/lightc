@@ -1275,6 +1275,24 @@ static void case_lc_parse_duration_ms(void) {
     v = lc_parse_duration_ms("1.5m", 4, 1, INT64_MAX).value;
     (void)v;
 }
+/* Each just above a halfway point, by a digit past the 19th, so that the
+ * call takes the slow path, which compares big integers on its stack. */
+static void case_lc_parse_f64(void) {
+    static const char text[] = "9007199254740993.000000000000000000001";
+    double d;
+    volatile double v;
+    enter();
+    v = lc_parse_f64(text, sizeof text - 1, &d).error == 0 ? d : 0;
+    (void)v;
+}
+static void case_lc_parse_f32(void) {
+    static const char text[] = "1.000000059604644775390625000000000001";
+    float f;
+    volatile float v;
+    enter();
+    v = lc_parse_f32(text, sizeof text - 1, &f).error == 0 ? f : 0;
+    (void)v;
+}
 
 /* lightc/cpu.h: the suite never reads the set, so the child of each case
  * fixes it itself: from cpuid and xgetbv on x86_64, and from the auxv that
@@ -1464,6 +1482,7 @@ static const index_case cases[] = {
     CASE(lc_string_copy),
     CASE(lc_bytes_copy), CASE(lc_bytes_move), CASE(lc_bytes_fill), CASE(lc_bytes_compare),
     CASE(lc_parse_int64), CASE(lc_parse_uint64), CASE(lc_parse_duration_ms),
+    CASE(lc_parse_f64), CASE(lc_parse_f32),
     CASE(lc_cpu_features), CASE(lc_cpu_x86_64_level), CASE(lc_cpu_features_disable),
     CASE(lc_cpu_count_available),
 

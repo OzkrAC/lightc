@@ -377,13 +377,15 @@ Header: `include/lightc/path.h`. Source: `src/path.c`.
 
 ## Parsing numbers {#parse}
 
-`parse.h` reads numbers from text: whole numbers in decimal, and durations. Each function takes the text and its length, and reads no byte past it, so a field cut out of a line or a buffer read from a file is parsed in place, with no NUL after it. None makes a system call, keeps state or allocates. The whole text is the number, so a caller that reads a line drops its newline first, and the digits have no zero in front but in `0` itself, so no text means one number here and another to a reader that takes `010` for octal.
+`parse.h` reads numbers from text: whole numbers in decimal, durations, and decimal numbers with a fraction or an exponent, rounded to a double or a float. Each function takes the text and its length, and reads no byte past it, so a field cut out of a line or a buffer read from a file is parsed in place, with no NUL after it. None makes a system call, keeps state or allocates. The whole text is the number, so a caller that reads a line drops its newline first, and a whole number, or the part of a number before its point, has no zero in front but in `0` itself, so no text means one number here and another to a reader that takes `010` for octal.
 
 | Function | Takes |
 |---|---|
 | `lc_parse_int64(text, length, min, max)` | `-9223372036854775808` to `9223372036854775807`, with `-` in front of a negative number and no `+`; `-0` is refused |
 | `lc_parse_uint64(text, length, min, max)` | `0` to `18446744073709551615`, with no sign; `.value` holds the 64 bits, so read it as `(uint64_t)r.value` |
 | `lc_parse_duration_ms(text, length, min_ms, max_ms)` | a number and a unit, `ms`, `s`, `m`, `h` or `d`, or none for seconds, with up to three digits after a point in any unit but `ms`: `500ms`, `2s`, `1.5m` and `90` are 500, 2000, 90000 and 90000 ms; one part only, so `1m30s` is refused, and no sign |
+| `lc_parse_f64(text, length, &value)` | a decimal number of JSON's form, rounded once to the nearest double: `0`, `-0`, `42`, `0.5`, `3.14159`, `-1.5e-7`, `6.02214076e23`, `1E+10`, `1e007`; the double goes to `*value` |
+| `lc_parse_f32(text, length, &value)` | the same form, rounded once to the nearest float, not to a double first; the float goes to `*value` |
 
 Each gives `LC_ERR_INVAL` for text of another form, or bounds the wrong way round, and `LC_ERR_RANGE` for a value outside `[min, max]` or past what the result holds, in any unit; a value is never wrapped or clamped.
 
@@ -392,6 +394,18 @@ lc_result r = lc_parse_uint64(field, field_length, 1, 65535);
 if (r.error) return r;   /* LC_ERR_INVAL: not a number; LC_ERR_RANGE: not a port */
 uint16_t port = (uint16_t)r.value;
 ```
+
+`lc_parse_f64` and `lc_parse_f32` take JSON's number (RFC 8259) and nothing else: a `-` in front if it is negative; the whole part, `0` or digits with no zero in front; then a point and one or more digits, or none; then `e` or `E`, a `+` or a `-` or neither, and one or more digits, or none. The exponent may have zeros in front, as printf's `%e` writes `1e+07`. They refuse with `LC_ERR_INVAL` a `+` in front, a point with no digit before or after it (`.5`, `5.`), a zero in front of the whole part (`01`, `00.5`), an `e` with no digit after it, a space anywhere, `inf`, `infinity` and `nan` in any case, hexadecimal (`0x1p3`), separators (`1_000`, `1,5`) and suffixes (`1.5f`), as well as a `NULL` pointer for the value. So a value read is never an infinity or a NaN.
+
+The number is rounded once, from the exact value of all its digits, however many, to nearest with ties to even, as `strtod` and `strtof` round in the default mode: `0.1` is `0x3fb999999999999a`, and `9007199254740993`, halfway between 2^53 and the double above it, is 2^53, the even one. The work is done in integers, Eisel and Lemire's product of the first 19 digits with a 128-bit power of ten for nearly every number, and an exact comparison with the halfway point for the few that it leaves undecided, so the rounding mode of the floating-point environment does not change the result, and both arches give the same bits. A number that rounds to infinity gives `LC_ERR_RANGE`, as `strtod` gives `ERANGE`: from about 1.7976931348623158e308 for a double, such as `1e309`, and about 3.4028235677973366e38 for a float, such as `1e39`. A number too small for the format is no error: it rounds to the nearest subnormal, or, below half the smallest one, to a zero of its sign, so `1e-400` gives 0 and `-1e-400` gives -0, as `-0` does. On an error the value is 0, and `.value` is always 0.
+
+```c
+double weight;
+lc_result r = lc_parse_f64(field, field_length, &weight);
+if (r.error) return r;   /* LC_ERR_INVAL: not a number; LC_ERR_RANGE: rounds to infinity */
+```
+
+`tests/data/parse_float_cases.h` holds the hard cases, each with its bits: halfway points, the ends of the subnormals, the largest values and those that round to infinity, numbers decided by a digit far past the 19th, and exponents far out of range. `tests/test_parse.c` checks both functions on them in every rounding mode, and `build/math-sweep` checks them against the host's `strtod` and `strtof`, on those and on random texts.
 
 `string.h`'s `lc_string_has_control(text, length)` tells whether text holds a control byte: one below 0x20, tab, newline and NUL among them, or 0x7f. Text that passes is one line, with no escape for a terminal, fit for a name or a value kept in a file of lines; UTF-8 passes. [Contracts](contracts.html#parse) gives the rules each function is held to.
 

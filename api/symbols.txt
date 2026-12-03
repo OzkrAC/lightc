@@ -232,7 +232,10 @@ T lc_on_shutdown
 T lc_openat_in
 T lc_panic_at
 T lc_parse_duration_ms
+T lc_parse_f32
+T lc_parse_f64
 T lc_parse_int64
+R lc_parse_powers_of_five
 T lc_parse_uint64
 T lc_path_is_under
 T lc_path_join

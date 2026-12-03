@@ -12,6 +12,11 @@ name: Nightly math sweep
 # floating point in software, so a sweep under it would check the
 # emulator, not the CPU.
 #
+# The sweep ends with lc_parse_f64 and lc_parse_f32 of src/parse.c,
+# against the host's strtod and strtof, on the hard cases of
+# tests/data/parse_float_cases.h and on random texts; their hashes are
+# compared too, and a push that changes the parsers or their cases runs it.
+#
 # GitHub runs a scheduled workflow, and offers workflow_dispatch, only from
 # the default branch, main. So a push to main or to a *-pre branch that
 # changes what the sweep checks runs it too: the commit that adds this
@@ -38,6 +43,9 @@ on:
       - 'src/math_internal.h'
       - 'src/compiler_rt.c'
       - 'include/lightc/math.h'
+      - 'src/parse.c'
+      - 'include/lightc/parse.h'
+      - 'tests/data/parse_float_cases.h'
 
 permissions:
   contents: read
