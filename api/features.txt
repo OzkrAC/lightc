@@ -66,6 +66,7 @@ release 0.1.1      2026-11-14
 release 0.2.0-rc1  2026-11-27
 release 0.2.0-rc2  2026-12-01
 release 0.2.0-rc3  2026-12-03
+release 0.2.1      -
 
 # --- 0.2.0-rc1 ---
 
@@ -203,3 +204,7 @@ LC_HAS_SORT                                 0.2.0-rc3  lc_sort lc_sort_compare
 LC_HAS_LOG_REOPEN                           0.2.0-rc3  lc_log_reopen
 LC_HAS_BPF                                  0.2.0-rc3  lc_kernel_bpf lc_bpf_prog_load lc_bpf_prog_attach lc_bpf_insn lc_bpf_cgroup_dev_ctx
 LC_HAS_HEAP_TRIM                            0.2.0-rc3  lc_heap_collect lc_heap_trim
+
+# --- 0.2.1 ---
+
+LC_HAS_DIGEST                               0.2.1      lc_sha256_start lc_sha256_add lc_sha256_finish lc_sha256 lc_sha256_hex lc_sha256_hex_valid lc_crc32_add lc_sha256_context

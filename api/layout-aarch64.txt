@@ -345,6 +345,10 @@ struct lc_scheduler.count offset 12 size 4: uint32_t
 struct lc_scheduler.active_count offset 16 size 4: uint32_t
 struct lc_scheduler.current offset 20 size 4: uint32_t
 struct lc_scheduler.main_context offset 24 size 168: lc_coroutine_context
+lc_sha256_context size 104 align 8
+lc_sha256_context.state offset 0 size 32: uint32_t[8]
+lc_sha256_context.length offset 32 size 8: uint64_t
+lc_sha256_context.block offset 40 size 64: uint8_t[64]
 lc_signal_info size 128 align 8
 lc_signal_info.signal offset 0 size 4: uint32_t
 lc_signal_info.error offset 4 size 4: int32_t

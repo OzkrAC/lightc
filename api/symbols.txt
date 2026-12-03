@@ -78,6 +78,7 @@ T lc_cpu_count_available
 T lc_cpu_features
 T lc_cpu_features_disable
 T lc_cpu_x86_64_level
+T lc_crc32_add
 T lc_directory_close
 T lc_directory_create_all
 T lc_directory_is_empty
@@ -286,6 +287,12 @@ T lc_scheduler_create
 T lc_scheduler_create_with_capacity
 T lc_scheduler_destroy
 T lc_scheduler_run
+T lc_sha256
+T lc_sha256_add
+T lc_sha256_finish
+T lc_sha256_hex
+T lc_sha256_hex_valid
+T lc_sha256_start
 T lc_signal_abort
 T lc_signal_action
 T lc_signal_block

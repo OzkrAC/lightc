@@ -172,4 +172,7 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 #define LC_HAS_BPF                                   20003
 #define LC_HAS_HEAP_TRIM                             20003
 
+/* 0.2.1 */
+#define LC_HAS_DIGEST                                20199
+
 #endif /* LIGHTC_VERSION_H */

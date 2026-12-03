@@ -4,19 +4,32 @@
 
 Changes since 0.2.0-rc3.
 
+### Upgrading
+
+- Run configure again: `liblightc.a` has two new objects, `sha256.o` and `crc32.o`, and a `build.ninja` from an earlier configure does not build them.
+
 ### Behaviour changes
 
 - A program linked with lightc's flags carries a GNU build ID, a SHA-1 of its contents: `lightc.pc`'s Libs and `configure`'s links pass `-Wl,--build-id=sha1`, and both linker scripts keep `.note.gnu.build-id`, in a `PT_NOTE` at the start of the text segment, inside the file's first page, where they discarded every note before. A core dump keeps that page, so a crash report, a debug file split off with `objcopy --only-keep-debug`, or a debuginfod server matches the build by it, and tiny mode's stripping keeps it. Every program gains 36 bytes of note and one program header: tiny hello grows by 96 bytes on x86_64 and 88 on aarch64. A program linked with the linker scripts but without `--build-id` gets an empty `PT_NOTE`.
 
+### Added
+
+- `<lightc/digest.h>` hashes bytes with SHA-256, as FIPS 180-4 gives it, and computes gzip's CRC-32, in portable C, with no system call, no allocation, no state of its own and no failure, so a signal handler, the child of a raw clone and threads at once can call it. `lc_sha256_start(context)`, `lc_sha256_add(context, data, length)` and `lc_sha256_finish(context, digest)` hash a message in pieces of any length at any address, in an `lc_sha256_context` (104 bytes, on the caller's stack, nothing to free) that `lc_sha256_finish` leaves begun again, its block zeroed, so an add after a finish begins a new message. `lc_sha256(data, length, digest)` hashes one piece. `lc_sha256_hex(digest, hex)` writes the 64 lowercase digits and the NUL that sha256sum prints, and `lc_sha256_hex_valid(text, length)`, `[[nodiscard]]`, says whether text is exactly that, as an OCI blob is named: no uppercase digit, no `sha256:` prefix, neither 63 nor 65 digits, and no byte read past length. `lc_crc32_add(crc, data, length)`, `[[nodiscard]]`, adds bytes to the CRC-32 of gzip, zip and PNG (reflected polynomial 0xEDB88320), eight bytes at a time through eight tables: start with 0 and pass each result back with the next piece, as with zlib's `crc32()`, and the result is the value in gzip's trailer. `LC_SHA256_BYTES` (32) and `LC_SHA256_HEX` (64) size the digest and its hex. SHA-256 and CRC-32 are separate objects, so a program that calls one links none of the other's code or tables. `LC_HAS_DIGEST` (20199) covers them.
+
 ### Build and CI
 
-- `ninja test` runs 1056 tests in 51 suites.
+- `ninja test` runs 1072 tests in 52 suites.
 - The workflows use the first major version of each action that runs on Node.js 24, where GitHub now runs their Node.js 20 versions on 24 with a warning on every job: `actions/checkout` v5, `actions/upload-artifact` v6, `actions/download-artifact` v7, `actions/configure-pages` v6, `actions/deploy-pages` v5 and `actions/upload-pages-artifact` v5, which `docs.yml` tells to keep `docs/.nojekyll`, as v4 and later leave out a file whose name starts with a dot.
 - Each x86_64 job of `build.yml` builds `build/math-sweep`, the tool of the nightly math sweep, which `ninja` alone does not build, so a change that breaks it fails its push rather than the next sweep.
 - `api/features.txt`, `<lightc/version.h>`, `api/ADDED.md` and `docs/migration-0.2.0-rc3.html` say when an `LC_HAS_` macro goes: only with what it covers, when a later minor version removes a function or type of its line, so that `#ifdef` on it always means lightc has all it covers and a program's own copy under `#ifndef` builds again. Until then a macro keeps its value and its names.
 - `docs/contracts.html` states two more rules with the checks that enforce them: the intrinsics headers compile under `-nostdinc` with lightc's Cflags, before or after the compiler's own include directory, and `_mm_malloc` does not (`ci/consumer.sh`); and `lc_cpu_count_available` counts the online CPUs of the calling thread's affinity mask (`test_cpu`).
 - `tests/test_heap.c` compiles without a warning in release: the holder thread that only a build with `LC_STATS` uses is only in such a build.
 - `ci/consumer.sh` checks that hello, linked with `lightc.pc`'s flags, has a SHA-1 build ID in a note that ends within the file's first 4 KiB.
+- The new `test_digest` checks SHA-256 against NIST's examples ("abc", the 448-bit message and a million 'a'), the first of NIST's byte-oriented short messages and a table of sha256sum's digests of every length from 0 to 64 bytes. It checks every length up to 200 at every offset from 0 to 7, every length up to 130 cut in two at every byte, and five lengths cut in three at every pair of bytes. It checks CRC-32 against its check value, 0xcbf43926 for "123456789", and every entry of its tables against a CRC of one bit at a time, and the refusals of `lc_sha256_hex_valid`. Guard pages lie around every read and write.
+- `sh ci/digest-check.sh`, after the new `ninja digest-check`, compares SHA-256 and CRC-32 with `sha256sum` and with the CRC-32 and length in gzip's trailer, on every length from 0 to 130 bytes and four around 1 MiB, each in one piece and in pieces of odd lengths five ways. It also shows with nm that a program that calls only `lc_crc32_add` links no SHA-256 symbol, and one that calls only `lc_sha256` no CRC-32 symbol. CI runs it in the native x86_64 and arm64 jobs, and `DIGEST_RUN=qemu-aarch64` runs it on an aarch64 build.
+- `test_index` runs the seven functions of `<lightc/digest.h>` under a seccomp filter that allows no system call. Under qemu-user its 23 tests that need a filter skip, as `ci/qemu-skips.txt` says.
+- `tests/abi_check.c` lists `LC_HAS_DIGEST`, `LC_SHA256_BYTES` and `LC_SHA256_HEX` as lightc's own.
+- `docs/contracts.html` has a Digests section: each rule of `<lightc/digest.h>` with the test or check that enforces it.
 
 ## 0.2.0-rc3
 

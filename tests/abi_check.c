@@ -621,6 +621,11 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_GETGID) X(LC_HAS_GETEGID) X(LC_HAS_FXATTR) X(LC_HAS_TERMIOS)   \
     X(LC_HAS_CPU_AFFINITY) X(LC_HAS_GETCPU) X(LC_HAS_SORT)                  \
     X(LC_HAS_LOG_REOPEN) X(LC_HAS_BPF) X(LC_HAS_HEAP_TRIM)                  \
+    /* <lightc/version.h>: 0.2.1's feature macros */                        \
+    X(LC_HAS_DIGEST)                                                        \
+    /* <lightc/digest.h>: the sizes of a SHA-256 digest, in bytes and in    \
+     * hex digits */                                                        \
+    X(LC_SHA256_BYTES) X(LC_SHA256_HEX)                                     \
     /* <lightc/heap.h> and <lightc/memory.h> */                             \
     X(LC_STATS)                                                             \
     /* <lightc/memory.h> */                                                 \

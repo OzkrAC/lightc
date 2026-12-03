@@ -20,6 +20,9 @@
 #   ninja api-check          — check that api/ is the snapshot of the public API
 #   ninja math-sweep         — build build/math-sweep, which checks the math
 #                              functions against the host's libm
+#   ninja digest-check       — build the programs of ci/digest-check.sh, which
+#                              checks SHA-256 and CRC-32 against sha256sum
+#                              and gzip
 #
 # Environment (an empty value counts as unset):
 #   CC       — the compiler (default gcc). It sets the target: the arch is
@@ -521,10 +524,15 @@ build \$builddir/cpu.o: cc src/cpu.c
 build \$builddir/proc.o: cc src/proc.c
 build \$builddir/compiler_rt.o: cc src/compiler_rt.c
 build \$builddir/sort.o: cc src/sort.c
+# <lightc/digest.h>: SHA-256 and CRC-32 in objects of their own, so a
+# program that calls one links none of the other's code or tables (see
+# ninja digest-check below).
+build \$builddir/sha256.o: cc src/sha256.c
+build \$builddir/crc32.o: cc src/crc32.c
 
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o
 
 # --- Math objects ---
 
@@ -880,8 +888,14 @@ build \$builddir/test_sort: link \$builddir/test_sort.o \$builddir/liblightc.a |
 # sudo, where none may skip.
 build \$builddir/test_bpf.o: cc_test tests/test_bpf.c
 build \$builddir/test_bpf: link \$builddir/test_bpf.o \$builddir/liblightc.a | \$ldscript
+# test_digest checks the SHA-256 and CRC-32 of <lightc/digest.h> against
+# NIST's examples, a table of sha256sum's digests and a CRC of one bit at
+# a time, in pieces at every offset and with guard pages around the bytes;
+# ci/digest-check.sh checks them against sha256sum and gzip.
+build \$builddir/test_digest.o: cc_test tests/test_digest.c
+build \$builddir/test_digest: link \$builddir/test_digest.o \$builddir/liblightc.a | \$ldscript
 ${FAULT_SUITE_EDGES}
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf${FAULT_SUITES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -892,7 +906,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 
@@ -1112,6 +1126,30 @@ build \$builddir/sweep/lc.renamed.o: math_rename \$builddir/sweep/lc.o | \$build
 build \$builddir/sweep/main.o: sweep_cc tools/math-sweep.c
 build \$builddir/math-sweep: sweep_link \$builddir/sweep/main.o \$builddir/sweep/lc.renamed.o \$builddir/sweep/math_exact.o \$builddir/sweep/math_exp.o \$builddir/sweep/math_trig.o \$builddir/sweep/math_hyp.o \$builddir/sweep/compiler_rt.o
 build math-sweep: phony \$builddir/math-sweep
+
+# --- The digest check ---
+
+# ninja digest-check builds the programs of ci/digest-check.sh, for the
+# arch and mode configure chose: build/digest-check, which hashes files
+# with <lightc/digest.h> in one piece and in pieces of odd lengths, and
+# the two programs of tools/digest-only.c, each of which calls only one
+# of SHA-256 and CRC-32. Those two are linked without strip in every mode,
+# so that the script can show with nm that neither links the other's
+# code or tables. ci/digest-check.sh says how to run them; neither ninja
+# nor ninja test builds them.
+rule link_unstripped
+  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out
+  description = LINK \$out (not stripped)
+
+build \$builddir/digest-check.o: cc tools/digest-check.c
+build \$builddir/digest-check: link \$builddir/digest-check.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/digest/only-crc32.o: cc tools/digest-only.c
+  cflags = \$cflags -DDIGEST_ONLY_CRC32
+build \$builddir/digest/only-crc32: link_unstripped \$builddir/digest/only-crc32.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/digest/only-sha256.o: cc tools/digest-only.c
+  cflags = \$cflags -DDIGEST_ONLY_SHA256
+build \$builddir/digest/only-sha256: link_unstripped \$builddir/digest/only-sha256.o \$builddir/liblightc.a | \$ldscript
+build digest-check: phony \$builddir/digest-check \$builddir/digest/only-crc32 \$builddir/digest/only-sha256
 
 # --- Targets ---
 

@@ -261,6 +261,21 @@ lightc keeps no random state: every byte is the kernel's, so a fork copies nothi
 
 `<lightc/sort.h>` gives what `compare` must answer, and how a stable order is made.
 
+## Digests {#digest}
+
+| Default | Enforced by |
+|---|---|
+| `lc_sha256` and `lc_sha256_finish` give the digest of FIPS 180-4, the bytes that `sha256sum` prints in hex. | `test_digest`: `test_sha256_nist_examples`, `test_sha256_a_million_a`, `test_sha256_nist_short_messages` and `test_sha256_every_length_to_64`; `ci/digest-check.sh`, against `sha256sum` |
+| Pieces of any length, 0 too, at any address, give the digest of the bytes they hold in order, however the message was cut. | `test_digest`: `test_sha256_any_offset` and `test_sha256_cut_at_every_byte`; `ci/digest-check.sh`, five ways of cutting each length |
+| `lc_sha256_finish` leaves the context as `lc_sha256_start` does, its block zeroed, so it keeps no byte of the message and the next add begins a new one. | `test_digest`: `test_sha256_finish_begins_a_new_hash` |
+| The calls read only the bytes they are given and write only the digest, the hex and the context, whatever the context held. | `test_digest`: `test_sha256_reads_and_writes_only_its_bytes`, `test_sha256_any_context_stays_in_bounds` and `test_crc32_reads_only_its_bytes`, with guard pages |
+| `lc_sha256_hex` writes 64 lowercase digits and a NUL; `lc_sha256_hex_valid` takes exactly that, with no prefix, no uppercase digit and no byte read past `length`. | `test_digest`: `test_sha256_hex` and `test_sha256_hex_valid` |
+| `lc_crc32_add` gives the CRC-32 of gzip, zip and PNG, 0xcbf43926 for `"123456789"`, starts from 0 and chains as zlib's `crc32()` does. | `test_digest`: `test_crc32_check_value`, `test_crc32_every_table_entry` and `test_crc32_any_offset_and_cut`; `ci/digest-check.sh`, against the CRC-32 of gzip's trailer |
+| None of the calls makes a system call, allocates or touches any state of the library, so a signal handler and the child of a raw clone can call them. | `test_index`: `test_digest_h`, under a seccomp filter that allows no system call |
+| SHA-256 and CRC-32 are separate objects: a program that calls one links none of the other's code or tables. | `ci/digest-check.sh`, with nm of a program that calls only one of them |
+
+`<lightc/digest.h>` gives the form of each call and what a context holds.
+
 ## Mapped files {#mapped}
 
 `lc_file_map(path, flags, &map)` maps a whole file into memory, read-only, as a model loader maps its weights: nothing is copied, a page is read when it is first touched, and the processes that map one file share its pages through the page cache. `lc_file_unmap(&map)` unmaps it.

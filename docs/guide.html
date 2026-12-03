@@ -423,6 +423,44 @@ lc_sort(entries, count, sizeof entries[0], by_name, (void *)text);   /* text is 
 {.source}
 Header: `include/lightc/sort.h`. Source: `src/sort.c`.
 
+## Digests {#digest}
+
+`digest.h` has two digests of bytes. SHA-256, as FIPS 180-4 gives it, names content: the digest of a file, a blob or a layer, which a content-addressed store keeps it under and a reader checks it against. CRC-32, as gzip computes it, catches a corrupt or cut-short copy, as gzip, zip and PNG use it; it is no defence against bytes changed on purpose, which SHA-256 is. None of the calls makes a system call, allocates, keeps state of its own or fails, so they return plain values, not `lc_result`, and a signal handler, the child of a raw clone and threads at once, each with a context of its own, can call them.
+
+| Function | Does |
+|---|---|
+| `lc_sha256_start(&context)` | begins a hash in an `lc_sha256_context`, a plain struct of 104 bytes with nothing to free |
+| `lc_sha256_add(&context, data, length)` | adds bytes, in pieces of any length at any address: the digest is the same however the message was cut |
+| `lc_sha256_finish(&context, digest)` | writes the `LC_SHA256_BYTES` (32) bytes of the digest, and begins a new hash in the context, which then holds no byte of the message |
+| `lc_sha256(data, length, digest)` | the digest of one buffer |
+| `lc_sha256_hex(digest, hex)` | the digest as `LC_SHA256_HEX` (64) lowercase hex digits and a NUL, as `sha256sum` prints it |
+| `lc_sha256_hex_valid(text, length)` | whether the text is exactly 64 digits `0` to `9` and `a` to `f`, the hex of a content address: not uppercase, not with a `sha256:` prefix, not 63 or 65 |
+| `lc_crc32_add(crc, data, length)` | the CRC-32 of the bytes added so far: start with 0, and pass each result back with the next piece, as zlib's `crc32()` chains |
+
+```c
+lc_sha256_context context;
+lc_sha256_start(&context);
+uint32_t crc = 0;
+for (;;) {
+    lc_sysret n = lc_kernel_read_retry(fd, buf, sizeof buf);   /* retries EINTR */
+    if (n < 0) return lc_err((int32_t)-n);
+    if (n == 0) break;   /* the end of the file */
+    lc_sha256_add(&context, buf, (size_t)n);
+    crc = lc_crc32_add(crc, buf, (size_t)n);
+}
+uint8_t digest[LC_SHA256_BYTES];
+char hex[LC_SHA256_HEX + 1];
+lc_sha256_finish(&context, digest);
+lc_sha256_hex(digest, hex);   /* what sha256sum prints for the file */
+```
+
+Each reads the bytes it is given and none before or after them, a byte at a time into its words, so no address needs an alignment on either arch. SHA-256 hashes each whole block where it lies, and copies only what is left of a block into the context. The CRC takes eight bytes at a time through eight read-only tables of 256 words, several times faster than a loop of one byte at a time. SHA-256 and CRC-32 are separate objects of `liblightc.a`, so a program that calls one links none of the other's code or tables. Both are portable C: SHA-NI and the Armv8 SHA-2 and CRC32 instructions are not used.
+
+`test_digest` checks SHA-256 against NIST's examples, `abc`, the 448-bit message of two blocks and a million `a`, against the first of NIST's byte-oriented short messages and against `sha256sum` on every length from 0 to 64 bytes, at every offset and cut at every byte; and CRC-32 against its check value, `0xcbf43926` for `123456789`, and every entry of its tables against a CRC of one bit at a time. `sh ci/digest-check.sh`, after `ninja digest-check`, compares both with `sha256sum` and with the CRC-32 of `gzip`'s trailer, on every length from 0 to 130 bytes and four around 1 MiB, each fed in one piece and in pieces of odd lengths.
+
+{.source}
+Header: `include/lightc/digest.h`. Source: `src/sha256.c`, `src/crc32.c`.
+
 ## Building text {#format}
 
 `format.h` builds text from text and values in one call, with no format string. `LC_FORMAT(buf, size, ...)` formats its arguments into a buffer, `LC_PRINT_LINE(fd, ...)` writes them to an fd as one line, and `LC_FORMAT_ADD(&fmt, ...)` adds them to an `lc_format` in progress, as for a list built in a loop. `_Generic` finds each argument's type, and the type how it is formatted, so no format can disagree with its arguments, and a type the table does not name does not compile.

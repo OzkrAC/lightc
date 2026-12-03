@@ -161,6 +161,18 @@ jobs:
         run: |
           set -o pipefail
           ninja stress 2>&1 | tee build/stress.log
+      # ci/digest-check.sh: the SHA-256 and CRC-32 of <lightc/digest.h>, in
+      # this cell's compiler and mode, on every length from 0 to 130 bytes
+      # and four around 1 MiB, each fed in one piece and in pieces of odd
+      # lengths, against sha256sum and the CRC-32 in gzip's trailer; and
+      # nm of two programs, each of which calls one of them, shows that it
+      # links none of the other's code or tables. This also runs when a
+      # step above failed.
+      - name: Check SHA-256 and CRC-32 against sha256sum and gzip
+        if: ${{ !cancelled() }}
+        run: |
+          ninja digest-check
+          sh ci/digest-check.sh
       # Every ELF executable and shared object in build/, which by now holds
       # the default target, the suites and the regress programs: no RWX
       # header and a GNU_STACK RW header, and in an executable no PT_TLS
@@ -441,6 +453,13 @@ jobs:
                   if (skips) { print "Checks skipped: " skips ". On this runner every check must run."; exit 1 }
                   print (allowed ? "No other check skipped." : "No check skipped.")
               }' build/smoke.log
+      # As in the x86_64 cells, on arm64: SHA-256 and CRC-32 against
+      # sha256sum and gzip, and each linked without the other.
+      - name: Check SHA-256 and CRC-32 against sha256sum and gzip
+        if: ${{ !cancelled() }}
+        run: |
+          ninja digest-check
+          sh ci/digest-check.sh
       # As on x86_64, but an executable's R E and RW PT_LOAD must not share
       # a 64 KiB page. On a 4 KiB page kernel, such as Ubuntu's arm64
       # kernel, a binary that breaks this still runs and passes its tests.

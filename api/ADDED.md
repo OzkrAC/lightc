@@ -7,10 +7,26 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
+| 0.2.1 | not out yet | 20199 | 1 | 7 | 1 |
 | 0.2.0-rc3 | 2026-12-03 | 20003 | 12 | 18 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 97 | 224 | 49 |
+| All | | | 98 | 231 | 50 |
+
+## 0.2.1, not out yet
+
+What the tree has added since 0.2.0-rc3. Until 0.2.1 is out, its macros may still change.
+
+| Macro | Name | Header | Purpose |
+| --- | --- | --- | --- |
+| `LC_HAS_DIGEST` | `lc_crc32_add` | `lightc/digest.h` | Add the length bytes at data to crc, a CRC-32 as gzip computes it, and return the CRC-32 of the bytes added so far. |
+| `LC_HAS_DIGEST` | `lc_sha256` | `lightc/digest.h` | Write the SHA-256 digest of the length bytes at data, LC_SHA256_BYTES bytes, into digest. |
+| `LC_HAS_DIGEST` | `lc_sha256_add` | `lightc/digest.h` | Add the length bytes at data to the SHA-256 hash in context. |
+| `LC_HAS_DIGEST` | `lc_sha256_finish` | `lightc/digest.h` | Write the SHA-256 digest of the bytes added to context, LC_SHA256_BYTES bytes, into digest, and begin a new hash in context. |
+| `LC_HAS_DIGEST` | `lc_sha256_hex` | `lightc/digest.h` | Write a SHA-256 digest as LC_SHA256_HEX lowercase hex digits and a NUL, 65 bytes, into hex. |
+| `LC_HAS_DIGEST` | `lc_sha256_hex_valid` | `lightc/digest.h` | Say whether the length bytes at text are a SHA-256 digest in hex, as lc_sha256_hex writes it: exactly LC_SHA256_HEX digits, each '0' to '9' or 'a' to 'f'. |
+| `LC_HAS_DIGEST` | `lc_sha256_start` | `lightc/digest.h` | Begin a SHA-256 hash in context, of no bytes yet. |
+| `LC_HAS_DIGEST` | `lc_sha256_context` | `lightc/digest.h` | Type: `typedef struct { ... } lc_sha256_context;` |
 
 ## 0.2.0-rc3, 2026-12-03
 

@@ -53,6 +53,7 @@
 #include <lightc/parse.h>
 #include <lightc/cpu.h>
 #include <lightc/sort.h>
+#include <lightc/digest.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
@@ -1083,6 +1084,66 @@ static void case_lc_sort(void) {
     if (calls == 0) lc_kernel_exit(1);
 }
 
+/* lightc/digest.h: SHA-256 and CRC-32 make no system call and touch no
+ * state of the library, and the index calls each clone-safe, so each case
+ * hashes bytes of the program's read-only data or of its own stack, into a
+ * context and a digest on its stack, under a filter that allows it no
+ * system call, with the program's data read-only and no thread pointer.
+ * The bytes are more than a block, so a block is hashed from them where
+ * they lie and the rest waits in the context. A digest that went wrong
+ * ends the child with status 1. */
+static const char case_digest_text[] =
+    "SHA-256 and CRC-32 make no system call, so a seccomp filter may allow none";
+
+static void case_lc_sha256_start(void) {
+    lc_sha256_context context;
+    enter();
+    lc_sha256_start(&context);
+    if (context.length != 0) lc_kernel_exit(1);
+}
+static void case_lc_sha256_add(void) {
+    lc_sha256_context context;
+    lc_sha256_start(&context);
+    enter();
+    lc_sha256_add(&context, case_digest_text, sizeof case_digest_text - 1);
+    if (context.length != sizeof case_digest_text - 1) lc_kernel_exit(1);
+}
+static void case_lc_sha256_finish(void) {
+    lc_sha256_context context;
+    uint8_t digest[LC_SHA256_BYTES];
+    lc_sha256_start(&context);
+    lc_sha256_add(&context, case_digest_text, sizeof case_digest_text - 1);
+    enter();
+    lc_sha256_finish(&context, digest);
+}
+static void case_lc_sha256(void) {
+    uint8_t digest[LC_SHA256_BYTES];
+    enter();
+    lc_sha256("abc", 3, digest);
+    if (digest[0] != 0xba || digest[31] != 0xad) lc_kernel_exit(1);
+}
+static void case_lc_sha256_hex(void) {
+    uint8_t digest[LC_SHA256_BYTES];
+    char hex[LC_SHA256_HEX + 1];
+    lc_bytes_fill(digest, 0xa5, sizeof digest);
+    enter();
+    lc_sha256_hex(digest, hex);
+    if (hex[0] != 'a' || hex[63] != '5' || hex[64] != '\0') lc_kernel_exit(1);
+}
+static void case_lc_sha256_hex_valid(void) {
+    volatile bool b;
+    enter();
+    b = lc_sha256_hex_valid("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 64);
+    if (!b) lc_kernel_exit(1);
+}
+static void case_lc_crc32_add(void) {
+    volatile uint32_t crc;
+    enter();
+    crc = lc_crc32_add(0, case_digest_text, sizeof case_digest_text - 1);
+    crc = lc_crc32_add(0, "123456789", 9);
+    if (crc != 0xcbf43926u) lc_kernel_exit(1);
+}
+
 /* lightc/memory.h: the startup data is the child's copy of the suite's,
  * which _start initialized. Each case of an arena function makes its own
  * arena first. lc_runtime_init gets a stack of its own, which it keeps a
@@ -1386,6 +1447,8 @@ static const index_case cases[] = {
     CASE(lc_path_join), CASE(lc_path_normalize), CASE(lc_path_parent), CASE(lc_path_is_under),
     CASE(lc_random_bytes), CASE(lc_random_hex),
     CASE(lc_sort),
+    CASE(lc_sha256_start), CASE(lc_sha256_add), CASE(lc_sha256_finish), CASE(lc_sha256),
+    CASE(lc_sha256_hex), CASE(lc_sha256_hex_valid), CASE(lc_crc32_add),
 
     CASE(lc_on_crash_info), CASE(lc_panic_at),
 
@@ -1428,6 +1491,7 @@ static const char *const covered[] = {
     "lightc/assert.h",
     "lightc/cpu.h",
     "lightc/sort.h",
+    "lightc/digest.h",
 };
 
 /* --- Running a case --- */
@@ -1605,6 +1669,7 @@ static void test_parse_h(void)    { check_header("lightc/parse.h"); }
 static void test_assert_h(void)   { check_header("lightc/assert.h"); }
 static void test_cpu_h(void)      { check_header("lightc/cpu.h"); }
 static void test_sort_h(void)     { check_header("lightc/sort.h"); }
+static void test_digest_h(void)   { check_header("lightc/digest.h"); }
 /* async.h, which is not in covered, has one case: lc_async_ring_fd's. */
 static void test_async_h(void)    { check_header("lightc/async.h"); }
 /* heap.h, which is not in covered either, has two: lc_heap_collect's and
@@ -1677,6 +1742,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_assert_h);
     TEST_RUN(test_cpu_h);
     TEST_RUN(test_sort_h);
+    TEST_RUN(test_digest_h);
     TEST_RUN(test_async_h);
     TEST_RUN(test_heap_h);
     return test_main();
