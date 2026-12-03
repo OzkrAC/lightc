@@ -186,5 +186,9 @@ When the function of a thread of `lc_thread_create` returns, before the thread g
 No destructor runs for a thread that `lc_thread_create` did not start: the main thread, whose return from `main` or call of `lc_exit` ends the process, as POSIX runs none at `exit`, or a child of `lc_kernel_clone`. None runs for a thread that ends itself with a raw `SYS_exit` either.
 :::
 
+## How the primitives are tortured {#torture}
+
+`tests/torture_sync.c`, which `ninja torture` runs for 12 s and a nightly CI job for an hour on x86_64 and on native arm64, runs each of the six from up to four threads, in rounds whose shapes a seed draws: holds short enough that the spinlock's waiters take it as they spin, and long enough that they sleep on its futex; two threads on a lock, where a lost wake-up leaves one asleep for ever, or four; and signals that stall a thread for up to 20 µs at any instruction, as a preempted one would. Cheap checks leave the races open: a counter of holders that must read 1, words on two cache lines that each holder must find as the last one wrote them, exact totals, no reader beside a writer, every generation of a barrier complete, each once run once. A watchdog fails a round in which no thread moves for 10 s, printing the primitive's words and each thread's state in the kernel. A release of the spinlock that never wakes, or that reads the word and then stores it, a signal of the condition variable that is lost, and a read lock that lets a reader in beside a writer, each seeded in a build of its own, failed it in every run, within 18 s of its test's start, on four CPUs and on two.
+
 {.source}
 Header `include/lightc/thread.h`; source `src/thread.c`, `arch/<arch>/thread.S`. For cooperative, single-threaded concurrency, see [Coroutines](coroutines.html).

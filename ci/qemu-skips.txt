@@ -242,3 +242,16 @@ test_cpu                         3
 # seven. Its three tests of the encoding of an instruction need no kernel
 # and run.
 test_bpf                         7
+
+# The torture programs of ninja torture (tests/torture.h) are not run by
+# the aarch64-qemu job, so none has a count here: a count of a program the
+# job does not run would fail its comparison. Run by hand under qemu-user,
+# 8.2 or 11.1, torture_sync, stress_heap_handoff, stress_thread_exit and
+# stress_fork_locks skip no test. Their VmRSS guards say they cannot
+# measure it there, as HEAP-thread-exit-leak's do, and stress_fork_locks
+# leaves out its thread churner, as qemu-user 8.2 hangs the child of a fork
+# made while a thread starts one. stress_clone_vm's two tests skip, as
+# qemu-user refuses CLONE_VM without CLONE_THREAD and makes CLONE_VFORK a
+# fork, so a run of it there needs LIGHTC_TEST_ALLOW_SKIP=stress_clone_vm.
+# The nightly workflow, .github/workflows/torture.yml, runs them on native
+# runners, where none may skip.

@@ -921,6 +921,40 @@ build \$builddir/stress_spawn: link \$builddir/stress_spawn.o \$builddir/libligh
 build stress: run_tests \$builddir/stress_fork \$builddir/stress_spawn | tests/run.sh
   description = Running stress programs
 
+# --- Torture programs ---
+
+# ninja torture runs tests/torture_sync.c, which tortures the
+# synchronization primitives of <lightc/thread.h> under invariant checks,
+# then the four heap lifecycle programs, through tests/run.sh, as ninja
+# stress runs its programs. Each takes LIGHTC_TORTURE_SECONDS: torture_sync
+# runs for that long in all, 12 s unless it is set, and each lifecycle
+# program repeats its tests until that long has passed, after one pass
+# unless it is set. The nightly workflow, .github/workflows/torture.yml, runs
+# torture_sync for an hour and each lifecycle program for ten minutes, on
+# x86_64 and native arm64. tests/run.sh's limit for each program is
+# LIGHTC_TEST_TIMEOUT when it is set, and otherwise twice
+# LIGHTC_TORTURE_SECONDS plus 600 s; each test has a limit of its own,
+# torture_sync's sized from its share of the run, so a hang fails the test
+# that hangs. Neither ninja nor the tests target builds them, and neither
+# ninja test nor ninja stress runs them.
+build \$builddir/torture_sync.o: cc_test tests/torture_sync.c
+build \$builddir/torture_sync: link \$builddir/torture_sync.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_heap_handoff.o: cc_test tests/stress_heap_handoff.c
+build \$builddir/stress_heap_handoff: link \$builddir/stress_heap_handoff.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_thread_exit.o: cc_test tests/stress_thread_exit.c
+build \$builddir/stress_thread_exit: link \$builddir/stress_thread_exit.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_fork_locks.o: cc_test tests/stress_fork_locks.c
+build \$builddir/stress_fork_locks: link \$builddir/stress_fork_locks.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_clone_vm.o: cc_test tests/stress_clone_vm.c
+build \$builddir/stress_clone_vm: link \$builddir/stress_clone_vm.o \$builddir/liblightc.a | \$ldscript
+
+rule run_torture
+  command = LIGHTC_TEST_TIMEOUT=\$\${LIGHTC_TEST_TIMEOUT:-\$\$((\$\${LIGHTC_TORTURE_SECONDS:-12} * 2 + 600))} sh tests/run.sh \$in
+  description = Running torture programs
+  pool = console
+
+build torture: run_torture \$builddir/torture_sync \$builddir/stress_heap_handoff \$builddir/stress_thread_exit \$builddir/stress_fork_locks \$builddir/stress_clone_vm | tests/run.sh
+
 # --- Regress programs ---
 
 # One program per defect, named by its ledger id: see tests/regress/manifest.
