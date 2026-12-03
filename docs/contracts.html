@@ -280,6 +280,23 @@ lightc keeps no random state: every byte is the kernel's, so a fork copies nothi
 
 `<lightc/digest.h>` gives the form of each call and what a context holds.
 
+## Decompression {#inflate}
+
+| Default | Enforced by |
+|---|---|
+| A stream decodes to the bytes RFC 1951 gives for it: stored, fixed and dynamic blocks, every length from 3 to 258 and every distance code to 32768, codes of up to 15 bits. | `test_inflate`: `test_stored_blocks`, `test_fixed_block_every_length_and_distance` and `test_dynamic_blocks` |
+| What `gzip` -1 to -9 and zlib's filtered, Huffman-only, RLE, fixed and stored modes write decodes to the original. | `test_inflate`: `test_gzip_1` to `test_gzip_9`, `test_gzip_named`, `test_gzip_fields`, `test_zlib_filtered`, `test_zlib_huffman`, `test_zlib_rle`, `test_zlib_fixed` and `test_zlib_stored` |
+| Input and room of any size, 0 too, give the same output and the same error at the same offset: in one piece or a byte at a time, into all the room or a byte at a time. Each step consumes and produces no more than it is given, consumes all its input when it says it needs input and fills all its room when it says it needs room. | `test_inflate`: every test that decodes, through its driver, which checks each step; `test_zlib_fixed_ends_where_its_bits_do` and the tests after it, in pieces of random sizes |
+| The two incomplete codes RFC 1951 allows decode: a code of one symbol of one bit, whose other code is an error, and a distance code of none, after which a length is an error. Every other incomplete or over-subscribed code is an error. | `test_inflate`: `test_code_of_one_symbol_of_one_bit`, `test_distance_code_of_no_symbol` and `test_corrupt_codes` |
+| A corrupt stream gives `LC_ERR_BADMSG` and `error_offset`, the byte that holds the last bit of the field found wrong; input that ends early, marked as the last, fails at its length. | `test_inflate`: `test_corrupt_codes`, `test_corrupt_counts`, `test_corrupt_block_type`, `test_corrupt_repeats`, `test_corrupt_undefined_codes`, `test_corrupt_distance_too_far`, `test_corrupt_stored_lengths`, `test_gzip_header`, `test_gzip_trailer` and `test_input_ends_early` |
+| gzip's header CRC, CRC-32 and size, modulo 2^32, are checked. Members one after another decode as one stream, a distance reaches no further back than its member's start, zeros after the last are skipped and any other byte after a member is an error. | `test_inflate`: `test_gzip_header`, `test_gzip_trailer`, `test_gzip_size_modulo_2_32`, `test_corrupt_distance_too_far` and `test_gzip_members_and_what_follows` |
+| Raw DEFLATE ends with its last block: the input consumed ends with the byte of its last bit, and what follows is not consumed. | `test_inflate`: `test_raw_stream_ends_where_its_bits_do`, `test_zlib_fixed_ends_where_its_bits_do`, `test_zlib_huffman_ends_where_its_bits_do` and `test_zlib_filtered_ends_where_its_bits_do` |
+| The last mark says where the stream's input ends: past it, a need for more input is an error, and before it the rest may come in pieces of any size, marked or not. After `LC_INFLATE_DONE` or an error every step returns the same and reads and writes no buffer; a format `lc_inflate_start` does not know gives `LC_ERR_INVAL`. | `test_inflate`: `test_last_input_marks_where_the_input_ends`, `test_after_the_end_and_an_error` and `test_unknown_format`, with buffers no byte of which may be touched |
+| A step reads no byte outside its input and writes none outside its room and the state, whatever the input holds, and a step that can make no progress returns at once, changing nothing. | `test_inflate`: `test_guard_pages_around_everything`, `test_gzip_1_corrupt_at_random` and the four tests after it, and `test_noise_between_guard_pages`, with guard pages; `test_step_with_nothing_to_do` |
+| Neither call makes a system call, allocates or touches any state of the library, so a signal handler and the child of a raw clone can call them. | `test_index`: `test_deflate_h`, under a seccomp filter that allows no system call |
+
+`<lightc/deflate.h>` gives the form of each call, every corrupt case and what the state holds.
+
 ## Mapped files {#mapped}
 
 `lc_file_map(path, flags, &map)` maps a whole file into memory, read-only, as a model loader maps its weights: nothing is copied, a page is read when it is first touched, and the processes that map one file share its pages through the page cache. `lc_file_unmap(&map)` unmaps it.

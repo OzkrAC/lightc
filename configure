@@ -26,6 +26,8 @@
 #   ninja digest-check       — build the programs of ci/digest-check.sh, which
 #                              checks SHA-256 and CRC-32 against sha256sum
 #                              and gzip
+#   ninja inflate-speed      — build build/inflate-speed, which times the
+#                              DEFLATE decoder of <lightc/deflate.h>
 #
 # Environment (an empty value counts as unset):
 #   CC       — the compiler (default gcc). It sets the target: the arch is
@@ -750,10 +752,13 @@ build \$builddir/sort.o: cc src/sort.c
 # ninja digest-check below).
 build \$builddir/sha256.o: cc src/sha256.c
 build \$builddir/crc32.o: cc src/crc32.c
+# <lightc/deflate.h>: DEFLATE and gzip decoding, which links crc32.o for
+# gzip's CRC-32.
+build \$builddir/inflate.o: cc src/inflate.c
 
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o \$builddir/inflate.o
 
 # --- Math objects ---
 
@@ -1125,8 +1130,14 @@ build \$builddir/test_start_data: link \$builddir/test_start_data.o \$builddir/l
 build \$builddir/test_start_heap.o: cc_test tests/test_start.c
   cflags = \$cflags -DTEST_START_HEAP=1
 build \$builddir/test_start_heap: link \$builddir/test_start_heap.o \$builddir/liblightc.a | \$ldscript
+# test_inflate checks the DEFLATE and gzip decoding of <lightc/deflate.h>
+# on streams it writes bit by bit, corrupt ones among them, and on the
+# fixtures of tests/fixtures/deflate/, which it reads from the source tree
+# and tools/deflate-fixtures.py makes with gzip and zlib.
+build \$builddir/test_inflate.o: cc_test tests/test_inflate.c
+build \$builddir/test_inflate: link \$builddir/test_inflate.o \$builddir/liblightc.a | \$ldscript
 ${FAULT_SUITE_EDGES}
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap${FAULT_SUITES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -1137,7 +1148,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 
@@ -1385,6 +1396,16 @@ build \$builddir/digest/only-sha256.o: cc tools/digest-only.c
   cflags = \$cflags -DDIGEST_ONLY_SHA256
 build \$builddir/digest/only-sha256: link_unstripped \$builddir/digest/only-sha256.o \$builddir/liblightc.a | \$ldscript
 build digest-check: phony \$builddir/digest-check \$builddir/digest/only-crc32 \$builddir/digest/only-sha256
+
+# --- The inflate speed check ---
+
+# ninja inflate-speed builds build/inflate-speed, which times
+# <lightc/deflate.h> decoding a gzip file, and with -c decodes standard
+# input to standard output as gzip -dc does; tools/inflate-speed.c says
+# how to compare it with gzip. Neither ninja nor ninja test builds it.
+build \$builddir/inflate-speed.o: cc tools/inflate-speed.c
+build \$builddir/inflate-speed: link \$builddir/inflate-speed.o \$builddir/liblightc.a | \$ldscript
+build inflate-speed: phony \$builddir/inflate-speed
 
 # --- Targets ---
 

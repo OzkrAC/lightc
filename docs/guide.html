@@ -477,6 +477,49 @@ Each reads the bytes it is given and none before or after them, a byte at a time
 {.source}
 Header: `include/lightc/digest.h`. Source: `src/sha256.c`, `src/crc32.c`.
 
+## Decompression {#inflate}
+
+`deflate.h` decodes DEFLATE, as RFC 1951 gives it, and gzip, as RFC 1952 wraps it: the compression of `.gz` files, of an image's gzip layers, of zip and PNG. It is a stream decoder in a state the caller owns, an `lc_inflate_state` of 39,792 bytes with nothing to free, the 32 KiB window of past output and the block's Huffman tables in it. It makes no system call, allocates nothing and keeps no state of its own, so a process whose seccomp filter allows little more than `read` and `write` can unpack with it, and so can a signal handler, the child of a raw clone and threads at once, each with a state of its own.
+
+| Function | Does |
+|---|---|
+| `lc_inflate_start(&state, format)` | begins a decoding of `LC_INFLATE_RAW`, raw DEFLATE, or `LC_INFLATE_GZIP`, gzip; it sets only where decoding stands, not the tables or the window |
+| `lc_inflate_step(&state, in, in_size, last, out, out_size, &consumed, &produced)` | decodes what it can of the input into the room, says how many bytes it consumed and produced, and returns `LC_INFLATE_NEEDS_INPUT`, `LC_INFLATE_NEEDS_ROOM` or `LC_INFLATE_DONE` in `.value`, or `LC_ERR_BADMSG` |
+
+```c
+static lc_inflate_state state;   /* or allocated, or on a stack with 40 KiB to spare */
+lc_inflate_start(&state, LC_INFLATE_GZIP);
+uint8_t in[65536], out[65536];
+size_t have = 0, at = 0;
+bool last = false;
+for (;;) {
+    if (at == have && !last) {
+        lc_sysret n = lc_kernel_read_retry(fd, in, sizeof in);
+        if (n < 0) return lc_err((int32_t)-n);
+        have = (size_t)n, at = 0, last = n == 0;
+    }
+    size_t consumed, produced;
+    lc_result r = lc_inflate_step(&state, in + at, have - at, last, out, sizeof out, &consumed, &produced);
+    at += consumed;
+    /* write the produced bytes at out */
+    if (r.error) return r;   /* LC_ERR_BADMSG: state.error_offset says where */
+    if (r.value == LC_INFLATE_DONE) break;
+}
+```
+
+Input and room may be any size, 0 too: a stream fed a byte at a time into a byte of room decodes to the same bytes as in one piece, as the bits of a field cut between steps wait in the state, and the room may be the same buffer every step, as matches reach back into the window. `LC_INFLATE_NEEDS_INPUT` means the step consumed all its input, and `LC_INFLATE_NEEDS_ROOM` that it filled all its room. `last` says that the input given ends the stream, and the state keeps where: from then on a stream that needs input past that end is corrupt, while a step that stops before it for want of room leaves the rest to the steps after, in pieces of any size, marked or not. Until the mark, a stream that needs more input is not corrupt. After `LC_INFLATE_DONE` or an error, every further step returns the same and reads and writes no buffer.
+
+Raw DEFLATE ends with its last block, and the input consumed then ends with the byte of the block's last bit, so what follows it in a file, as in a zip, is left to the caller. gzip goes on to the end of the input: each member's header, with its optional extra field, name, comment and header CRC, then its blocks, then its trailer, whose CRC-32 and size, modulo 2^32, must be the member's. Members one after another decode as one stream, and zeros after the last are skipped, as `gzip -dc` does; any other byte after a member is an error, where `gzip -dc` warns of trailing garbage, or fails, and exits with status 2 or 1. zlib's framing, RFC 1950, is not read: it is two bytes of header, raw DEFLATE and an Adler-32.
+
+A corrupt stream gives `LC_ERR_BADMSG`, never a read or write outside the buffers, and `state.error_offset` says where: the offset in the input of the byte that holds the last bit the decoder read when it found the error. It reads each field whole before it judges it, so that is the byte where the wrong field ends, the same however the input was cut: the second bit of a block type of 3, the last extra bit of a distance that reaches before the start of the output, the fourth byte of a CRC-32 that does not match. Input that ends before the stream does, marked as the last, fails at its length. `deflate.h` lists every case: over-subscribed and incomplete codes but for the two that RFC 1951 allows, a code of one symbol of one bit and a distance code of none; counts and repeats past their limits; codes 286 and 287 and distances 30 and 31; a stored block's length and its complement; and each field of gzip's framing.
+
+Each block's codes are made into tables in the state, a lookup of 10 bits for a literal or length and of 8 for a distance, and a longer code walks the canonical code from there, one bit at a time, as RFC 1951 numbers codes, so the tables take the same room whatever the code. While 8 bytes of input and 259 of room are left, an inner loop decodes a symbol at a time with no check of input: it fills its 64-bit word of bits from one 8-byte load, takes up to two literals from it, or a length, a distance and their extra bits, checks the distance and copies the match, eight bytes at a time when it reaches 8 or more back. Near the ends of the buffers, and for headers, the decoder reads a byte at a time. A step's work grows with the bytes it consumes and produces and with the block headers among them, for each of which it builds tables of a fixed size, and a step that can make no progress returns at once.
+
+`test_inflate` checks it on streams it writes bit by bit, with what they must decode to: stored, fixed and dynamic blocks, every length and both ends of every distance code up to 32768, codes of up to 15 bits, the two incomplete codes, and each corrupt stream with the offset of its error, each fed in one piece and a byte at a time, into all the room and a byte of room at a time; and on the fixtures of `tests/fixtures/deflate/`, which `tools/deflate-fixtures.py` makes with `gzip` -1 to -9 and zlib's filtered, Huffman-only, RLE, fixed and stored modes, the same four ways and between guard pages. `ninja inflate-speed` builds `build/inflate-speed`, which times it on a gzip file, and with `-c` decodes standard input to standard output, as `gzip -dc` does.
+
+{.source}
+Header: `include/lightc/deflate.h`. Source: `src/inflate.c`.
+
 ## Building text {#format}
 
 `format.h` builds text from text and values in one call, with no format string. `LC_FORMAT(buf, size, ...)` formats its arguments into a buffer, `LC_PRINT_LINE(fd, ...)` writes them to an fd as one line, and `LC_FORMAT_ADD(&fmt, ...)` adds them to an `lc_format` in progress, as for a list built in a loop. `_Generic` finds each argument's type, and the type how it is formatted, so no format can disagree with its arguments, and a type the table does not name does not compile.

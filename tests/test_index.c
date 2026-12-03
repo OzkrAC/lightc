@@ -54,6 +54,7 @@
 #include <lightc/cpu.h>
 #include <lightc/sort.h>
 #include <lightc/digest.h>
+#include <lightc/deflate.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
@@ -1144,6 +1145,45 @@ static void case_lc_crc32_add(void) {
     if (crc != 0xcbf43926u) lc_kernel_exit(1);
 }
 
+/* lightc/deflate.h: decoding makes no system call and touches no state of
+ * the library, and the index calls both functions clone-safe, so each
+ * case decodes a gzip member of the program's read-only data, one dynamic
+ * block, with the decoder's state and its output on its own stack, under
+ * a filter that allows it no system call, with the program's data
+ * read-only and no thread pointer. A decoding that went wrong ends the
+ * child with status 1. */
+static const char case_inflate_text[] =
+    "DEFLATE and gzip decoding make no system call, so a seccomp filter may allow none; none at all.";
+static const uint8_t case_inflate_gzip[] = {   /* zlib's level 9 of case_inflate_text, as gzip */
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x1d, 0x8a, 0xc1, 0x0d, 0x80, 0x20,
+    0x10, 0x04, 0x5b, 0xd9, 0x02, 0x8c, 0x0d, 0xf8, 0x32, 0x11, 0x5f, 0x3e, 0x6d, 0xe0, 0x02, 0x27,
+    0x21, 0xc2, 0x1d, 0x11, 0x12, 0x83, 0xd5, 0x8b, 0x7e, 0xe6, 0x31, 0x33, 0x8b, 0x59, 0xb7, 0x79,
+    0x37, 0x20, 0x71, 0xf0, 0x4f, 0xc8, 0x70, 0x6c, 0xd5, 0x05, 0xf1, 0x48, 0x74, 0x32, 0x44, 0x51,
+    0x5a, 0xa9, 0x9c, 0x60, 0x29, 0xc6, 0x01, 0x45, 0x41, 0x28, 0x6c, 0xad, 0xa6, 0x8c, 0x23, 0xc4,
+    0xca, 0x57, 0x1f, 0x1b, 0x7a, 0xd4, 0xbb, 0xdf, 0xc2, 0xd3, 0x4f, 0x50, 0xfd, 0xdc, 0xf8, 0x02,
+    0x3e, 0x3b, 0x84, 0xed, 0x5f, 0x00, 0x00, 0x00,
+};
+
+static void case_lc_inflate_start(void) {
+    lc_inflate_state state;
+    enter();
+    lc_inflate_start(&state, LC_INFLATE_GZIP);
+    if (state.input_total != 0 || state.output_total != 0) lc_kernel_exit(1);
+}
+static void case_lc_inflate_step(void) {
+    lc_inflate_state state;
+    char out[sizeof case_inflate_text];
+    size_t consumed, produced;
+    lc_inflate_start(&state, LC_INFLATE_GZIP);
+    enter();
+    lc_result r = lc_inflate_step(&state, case_inflate_gzip, sizeof case_inflate_gzip, true, out, sizeof out,
+                                  &consumed, &produced);
+    if (r.error != 0 || r.value != LC_INFLATE_DONE || consumed != sizeof case_inflate_gzip ||
+        produced != sizeof case_inflate_text - 1 ||
+        lc_bytes_compare(out, case_inflate_text, sizeof case_inflate_text - 1) != 0)
+        lc_kernel_exit(1);
+}
+
 /* lightc/memory.h: the startup data is the child's copy of the suite's,
  * which _start initialized. Each case of an arena function makes its own
  * arena first. lc_runtime_init gets a stack of its own, which it keeps a
@@ -1467,6 +1507,7 @@ static const index_case cases[] = {
     CASE(lc_sort),
     CASE(lc_sha256_start), CASE(lc_sha256_add), CASE(lc_sha256_finish), CASE(lc_sha256),
     CASE(lc_sha256_hex), CASE(lc_sha256_hex_valid), CASE(lc_crc32_add),
+    CASE(lc_inflate_start), CASE(lc_inflate_step),
 
     CASE(lc_on_crash_info), CASE(lc_panic_at),
 
@@ -1511,6 +1552,7 @@ static const char *const covered[] = {
     "lightc/cpu.h",
     "lightc/sort.h",
     "lightc/digest.h",
+    "lightc/deflate.h",
 };
 
 /* --- Running a case --- */
@@ -1689,6 +1731,7 @@ static void test_assert_h(void)   { check_header("lightc/assert.h"); }
 static void test_cpu_h(void)      { check_header("lightc/cpu.h"); }
 static void test_sort_h(void)     { check_header("lightc/sort.h"); }
 static void test_digest_h(void)   { check_header("lightc/digest.h"); }
+static void test_deflate_h(void)  { check_header("lightc/deflate.h"); }
 /* async.h, which is not in covered, has one case: lc_async_ring_fd's. */
 static void test_async_h(void)    { check_header("lightc/async.h"); }
 /* heap.h, which is not in covered either, has two: lc_heap_collect's and
@@ -1762,6 +1805,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_cpu_h);
     TEST_RUN(test_sort_h);
     TEST_RUN(test_digest_h);
+    TEST_RUN(test_deflate_h);
     TEST_RUN(test_async_h);
     TEST_RUN(test_heap_h);
     return test_main();

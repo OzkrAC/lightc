@@ -163,6 +163,8 @@ T lc_heap_thread_exit
 T lc_heap_tls_sentinel
 T lc_heap_tls_slots
 T lc_heap_trim
+T lc_inflate_start
+T lc_inflate_step
 T lc_kernel_clone
 T lc_kernel_execute
 T lc_kernel_fork
