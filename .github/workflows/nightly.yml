@@ -76,7 +76,7 @@ jobs:
             runner: ubuntu-24.04-arm
             timeout: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc
       # What a failure or a run time can depend on: the kernel, the
@@ -102,7 +102,7 @@ jobs:
         run: sh ci/math-sweep.sh sweep build/nightly -t "$(nproc)" $OPTIONS
       - name: Upload the sweep's output
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: math-sweep-${{ matrix.arch }}
           path: build/nightly/
@@ -121,9 +121,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Download both sweeps' output
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: math-sweep-*
           path: sweeps

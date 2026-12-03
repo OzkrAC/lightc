@@ -40,7 +40,7 @@ jobs:
     env:
       CC: gcc-${{ matrix.gcc }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-${{ matrix.gcc }}
       - name: Build
@@ -48,6 +48,11 @@ jobs:
           "$CC" --version | head -n 1
           ./configure ${{ matrix.mode }}
           ninja
+      # The nightly math sweep runs build/math-sweep, which plain ninja does
+      # not build: build it in each mode here, so a change that breaks it
+      # fails its push, not the next night's sweep.
+      - name: Build the math sweep
+        run: ninja math-sweep
       # Only ./configure faultinject compiles the fault rules and chaos
       # points of <lightc/fault.h>, so the library of each mode here must
       # define none of their symbols.
@@ -198,7 +203,7 @@ jobs:
       CC: gcc-14
       CHAOS_SEED: 20261127
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-14
       - name: Build
@@ -318,7 +323,7 @@ jobs:
       matrix:
         mode: [debug, release]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # lld links the test plugin relr.so: GNU ld 2.42 ignores
       # -z pack-relative-relocs on aarch64, and LIB-relr needs DT_RELR.
       # configure picks lld only when ld does not pack.
@@ -471,7 +476,7 @@ jobs:
     timeout-minutes: 15
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc
       - name: Configure (debug)
@@ -513,7 +518,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # lld for relr.so, as in the aarch64-native job.
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-aarch64-linux-gnu lld qemu-user-static binfmt-support
@@ -654,7 +659,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc gcc-aarch64-linux-gnu
       # Ubuntu's own strip and objcopy handle only x86_64, so these links pass
@@ -734,7 +739,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc linux-libc-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       # abi_check.c checks every syscall number and errno value of
@@ -821,7 +826,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc pkg-config
       - name: Configure (release)
@@ -869,7 +874,7 @@ jobs:
       CC: gcc-13
       INTRINSICS_CC: gcc-13 gcc-14 clang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-13 gcc-14 clang pkg-config
       - name: Build (release)
@@ -898,7 +903,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y gcc gcc-14 gcc-aarch64-linux-gnu
       - name: Compile each public header alone
@@ -921,7 +926,7 @@ jobs:
     env:
       CC: clang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang
       - name: Build

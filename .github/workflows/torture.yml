@@ -103,7 +103,7 @@ jobs:
     outputs:
       sha: ${{ steps.pick.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Pick the commit
@@ -179,7 +179,7 @@ jobs:
       LIFECYCLE_SECONDS: ${{ inputs.lifecycle_seconds || (github.event_name == 'schedule' && '600' || '120') }}
       LIGHTC_TORTURE_SEED: ${{ inputs.seed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.pick.outputs.sha }}
       - name: Install dependencies
@@ -235,7 +235,7 @@ jobs:
           echo "No test skipped."
       - name: Upload the logs
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: torture-${{ matrix.arch }}-${{ matrix.mode }}
           path: |

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Changes since 0.2.0-rc3.
+
+### Build and CI
+
+- `ninja test` runs 1056 tests in 51 suites.
+- The workflows use the first major version of each action that runs on Node.js 24, where GitHub now runs their Node.js 20 versions on 24 with a warning on every job: `actions/checkout` v5, `actions/upload-artifact` v6, `actions/download-artifact` v7, `actions/configure-pages` v6, `actions/deploy-pages` v5 and `actions/upload-pages-artifact` v5, which `docs.yml` tells to keep `docs/.nojekyll`, as v4 and later leave out a file whose name starts with a dot.
+- Each x86_64 job of `build.yml` builds `build/math-sweep`, the tool of the nightly math sweep, which `ninja` alone does not build, so a change that breaks it fails its push rather than the next sweep.
+- `api/features.txt`, `<lightc/version.h>`, `api/ADDED.md` and `docs/migration-0.2.0-rc3.html` say when an `LC_HAS_` macro goes: only with what it covers, when a later minor version removes a function or type of its line, so that `#ifdef` on it always means lightc has all it covers and a program's own copy under `#ifndef` builds again. Until then a macro keeps its value and its names.
+- `docs/contracts.html` states two more rules with the checks that enforce them: the intrinsics headers compile under `-nostdinc` with lightc's Cflags, before or after the compiler's own include directory, and `_mm_malloc` does not (`ci/consumer.sh`); and `lc_cpu_count_available` counts the online CPUs of the calling thread's affinity mask (`test_cpu`).
+- `tests/test_heap.c` compiles without a warning in release: the holder thread that only a build with `LC_STATS` uses is only in such a build.
+
 ## 0.2.0-rc3
 
 The third release candidate of 0.2.0, with the changes since 0.2.0-rc2, and the one the 14-night soak runs on. Its version is still 0.2.0, and its ABI tag `lc_abi_0_2`. `docs/migration-0.2.0-rc3.html` is the guide to moving a program from rc2: what to change, what was added and what behaves differently, with an entry for every line that changed in `api/` and every macro added to the public headers, and a checklist for a program that carried its own copies of what lightc now has, each with the `LC_HAS_` macro that tells whether its lightc has it. 6 more defects of the November 2026 review's ledger are fixed, 4 medium and 2 low, all in the heap: a page faulted in at every allocation beside a full page, an allocation that walked every full page of its class, a cache of large mappings that gave a small request a huge mapping, the same cache keeping up to 1 GiB resident, a block shrunk in place that kept its whole mapping, and a peak below the bytes active. No change is incompatible: no declaration, struct layout or inline function of rc2 changed, so objects compiled against rc2's headers link and work. Some behaviour changes on purpose: `lc_spinlock` sleeps on a private futex after a short spin, so a seccomp filter must allow `futex` for it and for every heap call that takes a lock, and a spinlock no longer works between processes; the heap keeps up to two empty pages per size class for reuse, bounds its cache of large mappings and gives back the tail of a large block shrunk in place, and `lc_heap_collect` and `lc_heap_trim` give back what it keeps; a message of the text log is always one line, its control bytes escaped; and the intrinsics headers build without the C library through `lightc.pc`'s new compat directory, where `_mm_malloc` no longer compiles.

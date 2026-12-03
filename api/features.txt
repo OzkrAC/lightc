@@ -37,8 +37,11 @@
 # itself: 0.2.0-rc1 is 20001, 0.2.0-rc3 is 20003 and 0.2.0 would be 20099.
 #
 # Once its release is out, a macro never changes: it keeps its value and its
-# names and is never removed. A function or type that joins a family in a
-# later release goes on a line of its own, with a macro of its own.
+# names. It goes only with one of them: a later minor version that removes a
+# function or type, as 0.3.0 may, removes the macro of its line too, so a
+# program that keeps its own copy under #ifndef builds it again. A function
+# or type that joins a family in a later release goes on a line of its own,
+# with a macro of its own.
 #
 # What a line covers:
 #   - a family: the calls of one kernel interface in both layers, with the

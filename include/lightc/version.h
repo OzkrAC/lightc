@@ -62,8 +62,9 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
  * itself. 0.2.0-rc1 is 20001, 0.2.0-rc2 20002, and 0.2.0 would be 20099:
  * LC_VERSION_* do not give the rc. A tree between two releases has the
  * macros of the next, with its number. Once its release is out, a macro
- * keeps its value and what it covers, and is never removed, so #ifdef
- * LC_HAS_PIDFD means the same in every later lightc. #if LC_HAS_PIDFD works
+ * keeps its value and what it covers. A later minor version that removes a
+ * function or type it covers removes the macro too, so #ifdef LC_HAS_PIDFD
+ * always means that lightc has all the macro covers. #if LC_HAS_PIDFD works
  * too, but -Wundef warns of it where the macro is not defined, as in a
  * lightc older than its release.
  */

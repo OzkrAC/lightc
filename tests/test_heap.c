@@ -1938,6 +1938,9 @@ static void test_heap_exit_applies_the_collect_list_and_the_full_list(void) {
 #define FK_SIZE   600
 #define FK_BLOCKS 102
 
+/* Only the test below that counts pages uses the holder, so only builds
+ * with LC_STATS have it. */
+#if LC_STATS
 typedef struct {
     void            *blocks[2 * FK_BLOCKS];
     bool             ok;
@@ -1957,6 +1960,7 @@ static int32_t full_fork_holder(void *arg) {
             if (s->blocks[i] != NULL) lc_heap_free(s->blocks[i]);
     return 0;
 }
+#endif
 
 /*
  * In the child of a fork, the collect list of a thread the child does not
