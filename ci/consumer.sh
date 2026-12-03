@@ -118,12 +118,14 @@ for flag in $cflags $libs; do
     esac
 done
 
-# --- hello: static EXEC, no INTERP, passes ci/elfcheck.sh, exits 0 ---
+# --- hello: static EXEC, no INTERP, a build ID, passes ci/elfcheck.sh, exits 0 ---
 
 # ci/elfcheck.sh checks the program headers: GNU_STACK, TLS, RWX and the
 # pages of the segments. It checks a PIE as it checks an EXEC, so the ELF
 # type and the INTERP header, which mark a binary built some other way
-# than lightc.pc says, are checked here.
+# than lightc.pc says, are checked here. So is the build ID that Libs ask
+# for: a SHA-1 in a PT_NOTE that lies in the file's first page, which a
+# core dump keeps, so a crash report can be matched to the build.
 check_hello() {
     exe=$1
     elf_type=$(readelf -h "$exe" | awk '$1 == "Type:" { print $2 }')
@@ -131,6 +133,15 @@ check_hello() {
     if readelf -lW "$exe" | grep -q '^ *INTERP '; then
         fail "$exe has a PT_INTERP header"
     fi
+    readelf -nW "$exe" | grep -Eq 'Build ID: [0-9a-f]{40}$' ||
+        fail "$exe has no SHA-1 build ID"
+    # The NOTE header's offset and size, in hex; awk may not read hex, so
+    # the shell adds them.
+    note=$(readelf -lW "$exe" | awk '$1 == "NOTE" { print $2, $5; exit }')
+    [ -n "$note" ] || fail "$exe has no PT_NOTE header"
+    note_end=$((${note% *} + ${note#* }))
+    [ "$note_end" -le 4096 ] ||
+        fail "$exe: its build ID note ends at byte $note_end, past the file's first 4 KiB"
     sh ci/elfcheck.sh "$exe" || fail "$exe did not pass ci/elfcheck.sh"
 
     status=0

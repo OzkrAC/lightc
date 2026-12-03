@@ -170,6 +170,11 @@ case "$MODE" in
         ;;
 esac
 
+# Every program gets a GNU build ID, a SHA-1 of its contents, which the
+# linker scripts keep: a toolchain that adds one by default may make it of
+# another kind or length, and one that does not would leave it out.
+MODE_LDFLAGS="$MODE_LDFLAGS -Wl,--build-id=sha1"
+
 # --- Target arch: the first field of CC's target triple ---
 
 if ! TARGET=$($CC -dumpmachine 2>/dev/null) || [ -z "$TARGET" ]; then

@@ -4,6 +4,10 @@
 
 Changes since 0.2.0-rc3.
 
+### Behaviour changes
+
+- A program linked with lightc's flags carries a GNU build ID, a SHA-1 of its contents: `lightc.pc`'s Libs and `configure`'s links pass `-Wl,--build-id=sha1`, and both linker scripts keep `.note.gnu.build-id`, in a `PT_NOTE` at the start of the text segment, inside the file's first page, where they discarded every note before. A core dump keeps that page, so a crash report, a debug file split off with `objcopy --only-keep-debug`, or a debuginfod server matches the build by it, and tiny mode's stripping keeps it. Every program gains 36 bytes of note and one program header: tiny hello grows by 96 bytes on x86_64 and 88 on aarch64. A program linked with the linker scripts but without `--build-id` gets an empty `PT_NOTE`.
+
 ### Build and CI
 
 - `ninja test` runs 1056 tests in 51 suites.
@@ -12,6 +16,7 @@ Changes since 0.2.0-rc3.
 - `api/features.txt`, `<lightc/version.h>`, `api/ADDED.md` and `docs/migration-0.2.0-rc3.html` say when an `LC_HAS_` macro goes: only with what it covers, when a later minor version removes a function or type of its line, so that `#ifdef` on it always means lightc has all it covers and a program's own copy under `#ifndef` builds again. Until then a macro keeps its value and its names.
 - `docs/contracts.html` states two more rules with the checks that enforce them: the intrinsics headers compile under `-nostdinc` with lightc's Cflags, before or after the compiler's own include directory, and `_mm_malloc` does not (`ci/consumer.sh`); and `lc_cpu_count_available` counts the online CPUs of the calling thread's affinity mask (`test_cpu`).
 - `tests/test_heap.c` compiles without a warning in release: the holder thread that only a build with `LC_STATS` uses is only in such a build.
+- `ci/consumer.sh` checks that hello, linked with `lightc.pc`'s flags, has a SHA-1 build ID in a note that ends within the file's first 4 KiB.
 
 ## 0.2.0-rc3
 

@@ -1,6 +1,7 @@
 /*
  * lightc — linker script
- * Two segments: text (R+X) and data (R+W), plus a non-executable stack.
+ * Two segments: text (R+X) and data (R+W), plus a non-executable stack,
+ * and a note segment for the build ID inside the text one.
  */
 
 ENTRY(_start)
@@ -9,12 +10,20 @@ PHDRS
 {
     text  PT_LOAD FLAGS(5);          /* R+X */
     data  PT_LOAD FLAGS(6);          /* R+W */
+    note  PT_NOTE FLAGS(4);          /* R: the build ID */
     stack PT_GNU_STACK FLAGS(6);     /* non-executable stack */
 }
 
 SECTIONS
 {
     . = 0x400000 + SIZEOF_HEADERS;
+
+    /* The build ID that --build-id writes, which lightc's link flags ask
+     * for: first in the text segment, so it lies in the file's first page,
+     * which a core dump keeps of each mapping of an ELF file, and a crash
+     * report or a debug file can be matched to the build. Every other note
+     * is discarded below; this rule comes first, so it wins. */
+    .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } :text :note
 
     .text : {
         *(.text)

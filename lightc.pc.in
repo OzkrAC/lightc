@@ -13,4 +13,4 @@ Name: lightc
 Description: Freestanding C runtime for Linux
 Version: @VERSION@
 Cflags: -I${compatdir} -I${includedir} -ffreestanding -fno-stack-protector -fno-math-errno @ARCH_CFLAGS@
-Libs: -static -nostdlib -nostartfiles -L${libdir} -T${libdir}/lightc/lightc.ld -llightc
+Libs: -static -nostdlib -nostartfiles -Wl,--build-id=sha1 -L${libdir} -T${libdir}/lightc/lightc.ld -llightc
