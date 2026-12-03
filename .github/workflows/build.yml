@@ -1035,7 +1035,7 @@ jobs:
       # clang, and compiler-rt's runtimes, which hold libFuzzer and the
       # sanitizers.
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev zlib1g-dev
       - name: Build
         run: |
           clang --version | head -n 1
@@ -1051,3 +1051,155 @@ jobs:
           path: build/fuzz/*.check.log
           if-no-files-found: warn
           retention-days: 30
+
+  # The decoder of <lightc/deflate.h> on real gzip layers. A container
+  # runtime unpacks an image's layers, each a tar compressed with gzip, and
+  # the tar each unpacks to must have the SHA-256 that the image's config
+  # names as its diff_id, which is how the image is checked before it is
+  # used. So this decodes the layers of real images, made by others'
+  # encoders, with build/inflate-speed -c, the decoder over 64 KiB pieces,
+  # and with gzip -dc, and each must give the same bytes, whose SHA-256 is
+  # the layer's diff_id (ci/inflate-check.sh): Alpine's minirootfs
+  # tarball, and the images alpine:3.24.4 and debian:trixie-slim of Docker
+  # Hub's official images, each for the runner's arch. The minirootfs is
+  # also timed against gzip -dc, the best of five runs of each, and lightc
+  # may take at most twice gzip -dc's time.
+  #
+  # Each is pinned by its SHA-256: the minirootfs's own, and each image's
+  # manifest for the arch, which pins its config and so each layer's
+  # diff_id. skopeo copies an image by its manifest's digest into an OCI
+  # layout with --preserve-digests, which keeps the manifest's bytes. Each
+  # is cached by its pin, saved once its pin is checked, so a rerun fetches
+  # nothing; a fetch that fails, or a pin that does not match, fails the
+  # job with an annotation that names it. To move to newer images, change
+  # the pins of both arches, which `skopeo inspect --raw` of the image's
+  # tag lists, and the minirootfs's version in MINIROOTFS and its URL.
+  decode:
+    name: decode ${{ matrix.arch }} (real gzip layers against gzip -dc)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            minirootfs: cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+            alpine: 0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b
+            debian: 7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            minirootfs: 4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+            alpine: 1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29
+            debian: 24a01011d10eba3a023bc8585b9650b8b29021240d4217c05b905e09ef4a5232
+    env:
+      MINIROOTFS: alpine-minirootfs-3.24.4-${{ matrix.arch }}.tar.gz
+      MINIROOTFS_URL: https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/${{ matrix.arch }}
+      MINIROOTFS_SHA256: ${{ matrix.minirootfs }}
+      ALPINE_MANIFEST: ${{ matrix.alpine }}
+      DEBIAN_MANIFEST: ${{ matrix.debian }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc skopeo
+      - name: Build
+        run: |
+          gcc --version | head -n 1
+          gzip --version | head -n 1
+          skopeo --version
+          ./configure release
+          ninja inflate-speed
+
+      - name: Restore the minirootfs
+        id: minirootfs
+        uses: actions/cache/restore@v5
+        with:
+          path: decode/minirootfs
+          key: decode-minirootfs-${{ matrix.minirootfs }}
+      - name: Fetch the minirootfs
+        if: steps.minirootfs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p decode/minirootfs
+          if ! curl -fsSL --retry 3 -o "decode/minirootfs/$MINIROOTFS" "$MINIROOTFS_URL/$MINIROOTFS"; then
+            echo "::error title=Fetch failed::$MINIROOTFS_URL/$MINIROOTFS could not be fetched"
+            exit 1
+          fi
+      - name: Check the minirootfs against its pin
+        run: |
+          got=$(sha256sum < "decode/minirootfs/$MINIROOTFS" | cut -c1-64) || got=
+          if [ "$got" != "$MINIROOTFS_SHA256" ]; then
+            echo "::error title=Pin mismatch::$MINIROOTFS has the SHA-256 ${got:-of no file}, not its pin $MINIROOTFS_SHA256"
+            exit 1
+          fi
+      - name: Cache the minirootfs
+        if: steps.minirootfs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: decode/minirootfs
+          key: decode-minirootfs-${{ matrix.minirootfs }}
+
+      - name: Restore the Alpine image
+        id: alpine
+        uses: actions/cache/restore@v5
+        with:
+          path: decode/alpine
+          key: decode-alpine-${{ matrix.alpine }}
+      - name: Fetch the Alpine image
+        if: steps.alpine.outputs.cache-hit != 'true'
+        run: |
+          rm -rf decode/alpine
+          if ! skopeo --insecure-policy copy --preserve-digests "docker://docker.io/library/alpine@sha256:$ALPINE_MANIFEST" oci:decode/alpine; then
+            echo "::error title=Fetch failed::alpine@sha256:$ALPINE_MANIFEST could not be copied from Docker Hub"
+            exit 1
+          fi
+      # The manifest is the blob its digest names, and index.json names it.
+      - name: Check the Alpine image against its pin
+        run: |
+          got=$(sha256sum < "decode/alpine/blobs/sha256/$ALPINE_MANIFEST" | cut -c1-64) || got=
+          if [ "$got" != "$ALPINE_MANIFEST" ] || ! grep -q "\"sha256:$ALPINE_MANIFEST\"" decode/alpine/index.json; then
+            echo "::error title=Pin mismatch::decode/alpine does not hold the manifest sha256:$ALPINE_MANIFEST (its blob's SHA-256: ${got:-none})"
+            exit 1
+          fi
+      - name: Cache the Alpine image
+        if: steps.alpine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: decode/alpine
+          key: decode-alpine-${{ matrix.alpine }}
+
+      - name: Restore the Debian image
+        id: debian
+        uses: actions/cache/restore@v5
+        with:
+          path: decode/debian
+          key: decode-debian-${{ matrix.debian }}
+      - name: Fetch the Debian image
+        if: steps.debian.outputs.cache-hit != 'true'
+        run: |
+          rm -rf decode/debian
+          if ! skopeo --insecure-policy copy --preserve-digests "docker://docker.io/library/debian@sha256:$DEBIAN_MANIFEST" oci:decode/debian; then
+            echo "::error title=Fetch failed::debian@sha256:$DEBIAN_MANIFEST could not be copied from Docker Hub"
+            exit 1
+          fi
+      - name: Check the Debian image against its pin
+        run: |
+          got=$(sha256sum < "decode/debian/blobs/sha256/$DEBIAN_MANIFEST" | cut -c1-64) || got=
+          if [ "$got" != "$DEBIAN_MANIFEST" ] || ! grep -q "\"sha256:$DEBIAN_MANIFEST\"" decode/debian/index.json; then
+            echo "::error title=Pin mismatch::decode/debian does not hold the manifest sha256:$DEBIAN_MANIFEST (its blob's SHA-256: ${got:-none})"
+            exit 1
+          fi
+      - name: Cache the Debian image
+        if: steps.debian.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: decode/debian
+          key: decode-debian-${{ matrix.debian }}
+
+      # ci/inflate-check.sh annotates each check that fails. The images'
+      # step also runs when the minirootfs's failed, so one run shows both.
+      - name: Decode the minirootfs, and time it against gzip -dc
+        id: minirootfs-decode
+        run: sh ci/inflate-check.sh --speed "decode/minirootfs/$MINIROOTFS"
+      - name: Decode each layer of the images, held to its diff_id
+        if: ${{ !cancelled() && steps.minirootfs-decode.outcome != 'skipped' }}
+        run: sh ci/inflate-check.sh --oci decode/alpine decode/debian

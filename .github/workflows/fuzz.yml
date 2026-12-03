@@ -3,12 +3,13 @@ name: Nightly fuzzing
 # Each night, each fuzz target of the hosted lane for an hour, on x86_64.
 # ./configure hosted builds the targets of tests/fuzz/ with clang against
 # glibc, under ASan, UBSan and libFuzzer: the library's sources of format,
-# time, string, containers, the io reader and log formatting, unchanged,
-# with tests/fuzz/shim.c in place of the heap and the system calls. Each
-# target checks lightc against an oracle: diff_format lc_format against
-# snprintf, diff_time the calendar against gmtime_r, timegm and strftime,
-# model_hashmap the hashmap against a plain model and its invariants, and
-# fuzz_readline the reader against its input split by hand. A job fails
+# time, string, containers, the io reader, log formatting, the DEFLATE
+# decoder and CRC-32, unchanged, with tests/fuzz/shim.c in place of the
+# heap and the system calls. Each target checks lightc against an oracle:
+# diff_format lc_format against snprintf, diff_time the calendar against
+# gmtime_r, timegm and strftime, model_hashmap the hashmap against a plain
+# model and its invariants, fuzz_readline the reader against its input
+# split by hand, and fuzz_inflate the decoder against zlib. A job fails
 # when an input crashes, trips ASan or UBSan, or makes its target report a
 # difference from its oracle: its annotation names the target and the
 # failure's first line, and the job's artifact holds the inputs that
@@ -198,7 +199,7 @@ jobs:
       # clang, and compiler-rt's runtimes, which hold libFuzzer and the
       # sanitizers.
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev zlib1g-dev
       - name: Describe the runner
         run: |
           uname -a

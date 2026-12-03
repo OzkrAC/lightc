@@ -517,6 +517,8 @@ Each block's codes are made into tables in the state, a lookup of 10 bits for a 
 
 `test_inflate` checks it on streams it writes bit by bit, with what they must decode to: stored, fixed and dynamic blocks, every length and both ends of every distance code up to 32768, codes of up to 15 bits, the two incomplete codes, and each corrupt stream with the offset of its error, each fed in one piece and a byte at a time, into all the room and a byte of room at a time; and on the fixtures of `tests/fixtures/deflate/`, which `tools/deflate-fixtures.py` makes with `gzip` -1 to -9 and zlib's filtered, Huffman-only, RLE, fixed and stored modes, the same four ways and between guard pages. `ninja inflate-speed` builds `build/inflate-speed`, which times it on a gzip file, and with `-c` decodes standard input to standard output, as `gzip -dc` does.
 
+`fuzz_inflate`, a target of the hosted lane, holds the decoder to zlib's `inflate` on every stream libFuzzer makes, in pieces of input and room of random sizes and in one piece, with the contract above checked at each step, and `ci/inflate-check.sh`, in CI's `decode` job on x86_64 and arm64, decodes Alpine's minirootfs and the gzip layers of the images `alpine:3.24.4` and `debian:trixie-slim` to the bytes `gzip -dc` gives, each layer's with the SHA-256 its image names as its diff_id, and the minirootfs in at most twice the time `gzip -dc` takes.
+
 {.source}
 Header: `include/lightc/deflate.h`. Source: `src/inflate.c`.
 
