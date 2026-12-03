@@ -541,9 +541,13 @@ lc_result lc_inflate_step(lc_inflate_state *state, const void *input, size_t inp
                 if (s->length > 0) {
                     size_t n = (size_t)(in_end - in);
                     if (n > s->length) n = s->length;
-                    if (n > 0) s->crc = lc_crc32_add(s->crc, in, n);
-                    in += n;
-                    s->length -= (uint32_t)n;
+                    /* Only past a byte: input may be NULL when its size is
+                     * 0, and NULL + 0 is undefined before C2y. */
+                    if (n > 0) {
+                        s->crc = lc_crc32_add(s->crc, in, n);
+                        in += n;
+                        s->length -= (uint32_t)n;
+                    }
                     if (s->length > 0) goto need_input;
                 }
             }
