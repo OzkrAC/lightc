@@ -1,7 +1,8 @@
 /*
  * internal.h — what more than one of lightc's sources share, and no
- * program may use: the library's own slots of the per-thread block, and
- * the guarded stacks of coroutines.
+ * program may use: the guarded stacks of coroutines. The library's own
+ * per-thread pointers are fields of the thread's control block, in
+ * src/tcb.h.
  *
  * Everything here is static inline or an enumerator, so it adds no symbol
  * to liblightc.a.
@@ -15,20 +16,6 @@
 #include <lightc/string.h>
 #include <lightc/syscall.h>
 #include <lightc/thread.h>
-
-/* --- The library's slots of the per-thread block ---
- *
- * The block that lc_heap_tls_slots gives has LC_TLS_MAX_KEYS slots for the
- * keys of lc_tls_key_create, and these after them, which no key reaches:
- * the library's own per-thread pointers. A program that takes every key
- * therefore cannot make the library share one of its keys. As the keys'
- * slots do, these start NULL in a new thread and in one that reuses the id
- * of a thread that has exited. */
-enum {
-    LC_SLOT_SCHEDULER = LC_TLS_MAX_KEYS,   /* coroutine.c: the current lc_scheduler */
-    LC_SLOT_LIO_LOOP,                      /* lightio.c: the current lio_loop */
-    LC_SLOT_END                            /* the size of the block */
-};
 
 /* --- Guarded coroutine stacks --- */
 

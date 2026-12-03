@@ -13,9 +13,10 @@
  * which asks for a pidfd:
  *   lc_sysret lc_clone_start(int64_t flags, void *stack_top,
  *                            int (*fn)(void *), void *arg,
- *                            void *tls, void (*child_hook)(void));
+ *                            void *tls, void (*child_hook)(void),
+ *                            int32_t *child_tid);
  *
- * AAPCS64 calling convention (6 args, all in registers):
+ * AAPCS64 calling convention (7 args, all in registers):
  *   x0 = flags
  *   x1 = stack_top
  *   x2 = fn
@@ -26,6 +27,9 @@
  *                     CLONE_PIDFD gives the parent (or the child's tid for
  *                     CLONE_PARENT_SETTID), or NULL, and the TLS is 0
  *   x5 = child_hook   (NULL for none)
+ *   x6 = child_tid    clone's child_tid, where CLONE_CHILD_CLEARTID has the
+ *                     kernel clear a word as the child exits or execs, or
+ *                     NULL
  *
  * Returns:
  *   parent: child PID (positive) or -errno (negative)
@@ -63,7 +67,7 @@ lc_clone_start:
      *   clone(flags, newsp, parent_tidptr, tls, child_tidptr)
      * i.e. with CLONE_SETTLS x2 = parent_tid → 0 and x3 = tls (from x4),
      * without it x2 = parent_tid (from x4) and x3 = tls → 0; x4 =
-     * child_tid → 0. */
+     * child_tid (from x6). */
     mov     x2, #0
     mov     x3, x4
     tst     x0, #0x80000            /* CLONE_SETTLS */
@@ -71,7 +75,7 @@ lc_clone_start:
     mov     x2, x4                  /* parent_tid */
     mov     x3, #0
 .Lclone_call:
-    mov     x4, #0
+    mov     x4, x6                  /* child_tid */
     mov     x8, #220
     svc     #0
 

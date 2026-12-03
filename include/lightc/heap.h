@@ -29,9 +29,10 @@
  *
  * The heap works in the child of lc_kernel_fork, and of lc_kernel_clone
  * without CLONE_VM, also when other threads were using it at the fork: the
- * child's thread keeps its heap state, under its new id, and the blocks of
- * the threads the child does not have stay valid, on pages that the
- * child's allocations adopt as they adopt those of threads that exited.
+ * child's thread keeps its heap state, on its copy of the forking thread's
+ * control block, and the blocks of the threads the child does not have
+ * stay valid, on pages that the child's allocations adopt as they adopt
+ * those of threads that exited.
  * <lightc/syscall.h> gives what each clone flag does to the heap.
  */
 
@@ -72,7 +73,9 @@ void lc_heap_free(void *ptr);
 /* Give back the calling thread's slab pages that hold no block once the
  * frees of other threads into them are applied, and the pages of exited
  * threads that such frees emptied. Returns the bytes given back, 64 KiB a
- * page. Pages of other live threads are theirs to give back. */
+ * page. Pages of other live threads are theirs to give back. The heap
+ * state of each child of lc_kernel_clone that shared the memory and has
+ * exited or execed goes back too, with the frees into its pages. */
 size_t lc_heap_collect(void);
 
 /* Give back the calling thread's reserve pages, and unmap the oldest
@@ -130,9 +133,11 @@ void lc_heap_reset_stats(void);
 
 /* Return per-thread TLS slot array (used by lc_tls_get/set). A thread's
  * slots start NULL, also when it reuses the id of a thread that has exited.
- * The array is valid until the thread exits: a thread of lc_thread_create
- * gives it back, with the rest of its heap state, when its function
- * returns, so no other thread may keep a pointer into it past then. */
+ * The array is in the thread's control block, and valid as long as that
+ * is: main's for the life of the process; a thread of lc_thread_create's,
+ * at the top of its stack's mapping, until its join unmaps it; a child of
+ * lc_kernel_clone's, at the top of the stack its caller gave, until the
+ * caller unmaps that. */
 void **lc_heap_tls_slots(void);
 
 #endif /* LIGHTC_HEAP_H */

@@ -3,12 +3,14 @@
  * from the review's e14_fork_lock, as a lifecycle program of ninja
  * torture.
  *
- * Churn threads keep the heap's three locks busy: one takes a fresh page of
+ * Churn threads keep the heap's locks busy: one takes a fresh page of
  * a small class and gives it back each round, under heap_global_lock; one
  * allocates and frees a large block, under large_cache_lock; and one starts
  * threads that allocate and exit holding a block, which it frees after the
- * join, so heap_local_table_lock is taken at each thread's first
- * allocation and its exit. Meanwhile the main thread makes CHILDREN
+ * join, so heap_global_lock is taken at each thread's exit too. (The heap
+ * had a third lock, heap_local_table_lock, for its table of thread ids,
+ * which each thread's first allocation and exit took; it went with the
+ * table, as each thread's heap state is in its control block now.) Meanwhile the main thread makes CHILDREN
  * children one after another, with lc_kernel_fork in one test and with
  * lc_kernel_clone without CLONE_VM in the other. Each child allocates a
  * block of a class that only the children use and a large block, starts a
@@ -26,7 +28,7 @@
  * heap's doing. So where a vfork does not hold its parent, as under
  * qemu-user, the thread churner is left out and the children start no
  * thread, and the tests say so; the other two churners still hold the
- * heap's other two locks at the forks.
+ * heap's two locks at the forks.
  */
 
 #include "test.h"
@@ -113,7 +115,7 @@ static int child_work(void *arg) {
     if (!emulated) {
         _Atomic(int32_t) allocated = 0;
         lc_thread t;
-        if (lc_is_ok(lc_thread_create(&t, child_thread, &allocated))) {   /* heap_local_table_lock */
+        if (lc_is_ok(lc_thread_create(&t, child_thread, &allocated))) {
             lc_thread_join(&t);
             if (atomic_load_explicit(&allocated, memory_order_acquire) != 1) status = 1;
         } else {

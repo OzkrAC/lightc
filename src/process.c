@@ -18,14 +18,15 @@
  *   parent    the heap's; then the program's, in the order of registration
  *   child     the heap's; then the program's, in the order of registration
  *
- * process.c names the heap's hooks as weak references. A program that
- * never allocates links no heap.o for them, and then none runs: a fork or
- * clone then touches no state of the library but the program's hooks. A
- * program that allocates nothing links neither heap.o nor thread.o, on
- * both arches, as _start too reaches the heap's setup through a weak
- * reference. lc_atfork references nothing outside this file but
- * inline system calls, so it links nothing more into a program that
- * forks.
+ * process.c names the heap's hooks, and the control block's part of
+ * lc_kernel_clone, as weak references. A program that never allocates
+ * links no heap.o for them, and then none runs: a fork or clone then
+ * touches no state of the library but the program's hooks. A program that
+ * allocates nothing and starts no thread links neither heap.o nor
+ * thread.o, nor tcb.o, on both arches, as _start too reaches the control
+ * block's setup through a weak reference. lc_atfork references nothing
+ * outside this file but inline system calls, so it links nothing more into
+ * a program that forks.
  *
  * The child's hook of the library has a third part, the lifecycle's
  * (src/lifecycle.c), after the heap's and the thread module's: it hands an
@@ -47,11 +48,20 @@
 #include <stdatomic.h>
 #include "kernel.h"          /* CLONE_* */
 
-/* The heap's fork hooks and its TLS sentinel, in heap.c. */
+/* The heap's fork hooks, its release of the calling thread's heap state,
+ * and the heap state of a child of lc_kernel_clone that shares the
+ * memory, in heap.c. */
 [[gnu::weak]] void lc_heap_fork_prepare(void);
 [[gnu::weak]] void lc_heap_fork_parent(void);
 [[gnu::weak]] void lc_heap_fork_child(void);
-[[gnu::weak]] void *lc_heap_tls_sentinel(void);
+[[gnu::weak]] void lc_heap_thread_exit(void);
+[[gnu::weak]] int32_t *lc_heap_clone_child(void *tls);
+
+/* The block of a child of lc_kernel_clone with CLONE_SETTLS, in tcb.c:
+ * src/tcb.h. Weak, as including that header would link tcb.o into every
+ * program that forks: a program that links no tcb.o has no thread that
+ * reads the thread pointer, and its child gets 0 there, as before. */
+[[gnu::weak]] void *lc_tcb_clone_child(void *stack_top, void **tls);
 
 /* The thread module's fork hook, in thread.c: src/thread_internal.h. */
 [[gnu::weak]] void lc_thread_fork_child(void);
@@ -65,13 +75,14 @@
 
 /*
  * The clone trampoline, in arch/<arch>/clone.S: makes clone(flags, the
- * stack at stack_top, tls); the parent gets the child's pid or -errno, and
- * the child calls child_hook() unless it is NULL, then fn(arg), then
- * exit_group with what fn returned. In the faultinject build, src/fault.c
- * defines it as a shim that checks the SYS_clone rules first.
+ * stack at stack_top, tls, child_tid); the parent gets the child's pid or
+ * -errno, and the child calls child_hook() unless it is NULL, then
+ * fn(arg), then exit_group with what fn returned. In the faultinject
+ * build, src/fault.c defines it as a shim that checks the SYS_clone rules
+ * first.
  */
 lc_sysret lc_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
-                         void *tls, void (*child_hook)(void));
+                         void *tls, void (*child_hook)(void), int32_t *child_tid);
 
 /* --- The program's hooks: lc_atfork --- */
 
@@ -242,6 +253,25 @@ static int clone_entry(void *arg) {
     return start->fn(start->arg);
 }
 
+/*
+ * What the child of lc_kernel_clone that shares the memory on a control
+ * block of its own calls instead of fn, from the same 32 bytes at the top
+ * of its stack: fn, then, as a thread of lc_thread_create does at its end,
+ * it blocks every signal, so that no handler starts a heap state again,
+ * and gives back the pages of the heap state it runs on
+ * (lc_heap_thread_exit). The heap gives back the state itself, and the
+ * pages of a child that ends another way, by an exec or its own exit, once
+ * the kernel has cleared its word (lc_heap_clone_child).
+ */
+static int clone_vm_entry(void *arg) {
+    const clone_start *start = arg;
+    int status = start->fn(start->arg);
+    uint64_t every_signal = UINT64_MAX;
+    (void)lc_kernel_set_signal_mask(LC_SIG_BLOCK, &every_signal, NULL);
+    lc_heap_thread_exit();
+    return status;
+}
+
 lc_sysret lc_kernel_fork(void) {
     uint32_t hooks = fork_prepare();
     lc_sysret pid = lc_syscall5(SYS_clone, SIGCHLD, 0, 0, 0, 0);
@@ -280,38 +310,60 @@ lc_sysret lc_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), voi
      * would end the caller's whole process: lc_thread_create makes one. */
     if (flags & CLONE_THREAD) return -LC_ERR_INVAL;
 
-    /* A child that shares the memory and runs beside its parent makes its
-     * heap state at its first allocation, keyed by its thread id, which
-     * gettid gives in the child's own pid namespace. In a new one that is 1,
-     * or an id that a live thread of the caller's namespace holds, and the
-     * child would take over that thread's local in the table they share. A
-     * caller that moved its children into another pid namespace with
-     * unshare or setns cannot be told apart without system calls, and is
-     * left to the comment of lc_kernel_clone. */
+    /* Refused when the heap kept each thread's state in a table of thread
+     * ids, which a child in a new pid namespace, whose id there is 1, or
+     * that of a live thread of the caller's namespace, would have shared.
+     * The heap finds a thread's state through its control block now, which
+     * such a child has of its own (below), so the reason is gone; the
+     * refusal stays, as lc_kernel_clone's comment gives it, until it is
+     * lifted with that comment. */
     if ((flags & (CLONE_VM | CLONE_VFORK | CLONE_NEWPID)) == (CLONE_VM | CLONE_NEWPID))
         return -LC_ERR_INVAL;
 
-    /* A child that shares the memory but runs beside its parent starts with
-     * the heap's sentinel as its TLS, so its first allocation gives it a
-     * heap state of its own instead of the caller's thread's. A vfork child,
-     * which runs while its parent waits, keeps the caller's, which it can
-     * use while the caller does not: forced onto one of its own, it would
-     * leave that behind at its exec or exit. lc_kernel_clone has no TLS
-     * argument, so a CLONE_SETTLS the caller asks for gets the sentinel too.
-     * Without heap.o there is no sentinel and nothing reads the TLS
-     * register, and the child gets 0. */
+    /* A child that shares the memory but runs beside its parent gets a
+     * control block of its own, carved from the top of its stack, so that
+     * its first allocation gives it a heap state of its own, and its TLS
+     * slots start NULL, instead of its running on the caller's thread's. A
+     * vfork child, which runs while its parent waits, keeps the caller's,
+     * which it can use while the caller does not: forced onto one of its
+     * own, it would leave that behind at its exec or exit. lc_kernel_clone
+     * has no TLS argument, so a CLONE_SETTLS the caller asks for gets a
+     * block of its own too, also without CLONE_VM. Without tcb.o nothing
+     * reads the thread pointer, and the child gets 0. */
     if ((flags & (CLONE_VM | CLONE_VFORK)) == CLONE_VM) flags |= CLONE_SETTLS;
     void *tls = NULL;
-    if ((flags & CLONE_SETTLS) && lc_heap_tls_sentinel) tls = lc_heap_tls_sentinel();
+    if ((flags & CLONE_SETTLS) && lc_tcb_clone_child) stack_top = lc_tcb_clone_child(stack_top, &tls);
 
     /* The hooks are for a child with a copy of the memory: with CLONE_VM,
-     * the child's locks are the caller's own. */
-    if (flags & CLONE_VM) return lc_clone_start(flags, stack_top, fn, arg, tls, NULL);
+     * the child's locks are the caller's own. A child with a block of its
+     * own runs on a heap state that the heap makes for it now, in a
+     * mapping of its own: the kernel clears the word the heap gives for it
+     * as the child exits or execs (CLONE_CHILD_CLEARTID), however it ends,
+     * and the heap then gives the state back, with its pages; the child
+     * gives the pages back itself when fn returns (clone_vm_entry). With
+     * no clone, the word is cleared here. lc_kernel_clone has no child_tid
+     * argument, so the caller's CLONE_CHILD_CLEARTID names no word of its
+     * own: the clone's is the heap's, or NULL, as without the heap. */
+    if (flags & CLONE_VM) {
+        if (tls == NULL || !lc_heap_clone_child)
+            return lc_clone_start(flags, stack_top, fn, arg, tls, NULL, NULL);
+        int32_t *alive = lc_heap_clone_child(tls);
+        if (alive == NULL) return -LC_ERR_NOMEM;
+        uintptr_t top = ((uintptr_t)stack_top & ~(uintptr_t)15) - CLONE_START_SIZE;
+        clone_start *start = (clone_start *)top;
+        start->fn = fn;
+        start->arg = arg;
+        start->hooks = 0;
+        lc_sysret pid = lc_clone_start(flags | CLONE_CHILD_CLEARTID, (void *)top, clone_vm_entry, start,
+                                       tls, NULL, alive);
+        if (pid < 0) __atomic_store_n(alive, 0, __ATOMIC_RELEASE);
+        return pid;
+    }
 
     uint32_t hooks = fork_prepare();
     lc_sysret pid;
     if (hooks == 0) {
-        pid = lc_clone_start(flags, stack_top, fn, arg, tls, fork_child);
+        pid = lc_clone_start(flags, stack_top, fn, arg, tls, fork_child, NULL);
     } else {
         /* Stored in the caller's memory before the clone copies it, so the
          * child finds it in its copy of its own stack. */
@@ -320,7 +372,7 @@ lc_sysret lc_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), voi
         start->fn = fn;
         start->arg = arg;
         start->hooks = hooks;
-        pid = lc_clone_start(flags, (void *)top, clone_entry, start, tls, fork_child);
+        pid = lc_clone_start(flags, (void *)top, clone_entry, start, tls, fork_child, NULL);
     }
     fork_parent(hooks);
     return pid;

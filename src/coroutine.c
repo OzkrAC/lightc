@@ -4,7 +4,8 @@
 #include <lightc/heap.h>
 #include <lightc/thread.h>
 #include <lightc/memory.h>
-#include "internal.h"          /* LC_SLOT_SCHEDULER, guarded_stack_map */
+#include "internal.h"          /* guarded_stack_map */
+#include "tcb.h"               /* the thread's control block, which holds its scheduler */
 
 /*
  * Verify that the assembly context-switch offsets match the C struct layout.
@@ -25,18 +26,16 @@ extern void lc_coroutine_switch(lc_coroutine_context *save,
 
 /*
  * Per-thread pointer to the currently active scheduler, so each thread can
- * run its own. It is in the library's slot of the per-thread block, not in
- * a TLS key: with every key taken, the key the scheduler failed to get was
- * 0, the program's own.
+ * run its own. It is a field of the thread's control block, not a TLS key:
+ * with every key taken, the key the scheduler failed to get was 0, the
+ * program's own.
  */
 static lc_scheduler *get_current_scheduler(void) {
-    void **slots = lc_heap_tls_slots();
-    return slots ? (lc_scheduler *)slots[LC_SLOT_SCHEDULER] : NULL;
+    return (lc_scheduler *)lc_tcb_self()->scheduler;
 }
 
 static void set_current_scheduler(lc_scheduler *sched) {
-    void **slots = lc_heap_tls_slots();
-    if (slots) slots[LC_SLOT_SCHEDULER] = sched;
+    lc_tcb_self()->scheduler = sched;
 }
 
 /*

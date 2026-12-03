@@ -29,7 +29,8 @@
  *                         IRELATIVE relocation, or one against an IFUNC
  *                         symbol) and symbol versions (DT_VERSYM); and for
  *                         a library with its own copy of lightc, one that
- *                         defines lc_heap_*, lc_tls_* or lc_abi_* symbols;
+ *                         defines lc_heap_*, lc_tls_*, lc_tcb_* or
+ *                         lc_abi_* symbols;
  *   LC_ERR_RELOC_FAILED   for a relocation against an undefined symbol that
  *                         is not weak (a weak one is 0), of a type no
  *                         psABI of the arch gives a shared object (COPY,

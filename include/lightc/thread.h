@@ -66,19 +66,30 @@ typedef struct {
  * mapping does not fit in a size_t, fails with LC_ERR_INVAL.
  *
  * lightc maps the stack itself, with a guard page below it, and the
- * mapping holds two more things beside it, neither taken from stack_size:
- * above the stack, the block that keeps the thread's result; below its
- * guard page, the thread's alternate signal stack, which the thread sets
- * with sigaltstack before func runs, with a guard page of its own below
- * it. That stack is max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB, rounded up to a
- * page, and the crash handler of lc_on_crash runs on it, so it runs on an
+ * mapping holds more beside it, none taken from stack_size: above the
+ * stack, about 2.7 KiB of room for the thread's heap state, its control
+ * block, which holds its TLS slots, and the block that keeps its result,
+ * with no guard page between them and the stack's top; below its guard
+ * page, the thread's alternate signal stack, which the thread sets with
+ * sigaltstack before func runs, with a guard page of its own below it.
+ * That stack is max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB, rounded up to a page,
+ * and the crash handler of lc_on_crash runs on it, so it runs on an
  * overflow of the thread's stack too. As with lc_thread_create, a failed
  * create leaves *thread all zeros.
  */
 [[nodiscard]] lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, void *arg,
                                  size_t stack_size);
 
-/* Wait for a thread to finish. Frees the thread's stack. */
+/*
+ * Wait for a thread to finish. Frees the thread's stack. The join of a
+ * thread that ended itself with its own SYS_exit first gives back the heap
+ * state the thread left in its control block, as the thread's return
+ * would have: it takes the heap's lock and makes madvise, and munmap for a
+ * segment it empties, and in a debug build may write a heap diagnostic. So
+ * a signal handler that allocates must not interrupt such a join, as it
+ * must not interrupt a heap call. A join in a fork's child, of a thread
+ * created before the fork, gives back nothing: the fork did.
+ */
 void lc_thread_join(lc_thread *thread);
 
 /*
@@ -86,8 +97,9 @@ void lc_thread_join(lc_thread *thread);
  * return what its function returned, in .value. The result is kept in a
  * block at the top of the thread's stack mapping, of either create, which
  * the join reads before it unmaps the mapping. A thread that ended itself
- * with its own SYS_exit returned nothing: it is joined all the same, and
- * the error is LC_ERR_NODATA. A handle that holds no thread, because its
+ * with its own SYS_exit returned nothing: it is joined all the same, with
+ * the heap state it left, as lc_thread_join says, and the error is
+ * LC_ERR_NODATA. A handle that holds no thread, because its
  * create failed or it was joined already, gives LC_ERR_SRCH at once, so
  * only the first join of a thread gets its result.
  */

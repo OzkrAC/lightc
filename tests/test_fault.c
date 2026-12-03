@@ -560,9 +560,10 @@ static void test_chaos_init_stops_on_a_bad_value(void) {
 /* ===== The heap at a thread's exit, when its system calls fail =====
  *
  * When a thread of lc_thread_create returns, lc_heap_thread_exit gives its
- * heap state back: it madvises the pages it returns, unmaps a segment they
- * empty, points the TLS register at the sentinel (arch_prctl on x86_64) and
- * unmaps the thread's local. Each worker below arms its rule just before it
+ * heap state back: it madvises the pages it returns and unmaps a segment
+ * they empty. The thread's local is in its stack's mapping, beside its
+ * control block, which the join unmaps, so the exit unmaps no local and
+ * leaves the thread pointer as it is. Each worker below arms its rule just before it
  * returns, so that the rule sees the calls of its exit, and main resets the
  * table once the kernel has cleared the thread's `alive`, after the exit and
  * before lc_thread_join unmaps the stack.
@@ -661,9 +662,9 @@ static int32_t allocate_with_mmap_failing(void *arg) {
 }
 
 /* A segment whose munmap fails stays on the heap's list with every page
- * free, and a local whose munmap fails is kept for the next thread, so a
- * later thread needs no mmap for either, rather than both staying mapped
- * where nothing reaches them. */
+ * free, so a later thread needs no mmap for it, rather than its staying
+ * mapped where nothing reaches it. The threads' locals, in their stacks'
+ * mappings, take neither an mmap nor a munmap of their own. */
 static void test_heap_exit_keeps_what_munmap_failed_to_unmap(void) {
     lc_result_ptr mine = lc_heap_allocate(SEGMENT_BLOCK_SIZE);   /* holds a page of a segment */
     TEST_REQUIRE_PTR_OK(mine);
@@ -691,14 +692,14 @@ static void test_heap_exit_keeps_what_munmap_failed_to_unmap(void) {
     uint64_t failed = first->rule >= 0 ? lc_fault_hits(first->rule) : 0;
     lc_fault_reset();
     lc_thread_join(&t);
-    TEST_ASSERT(failed >= 2u);   /* a new segment at least, and the local */
+    TEST_ASSERT(failed >= 1u);   /* a new segment at least */
 
     exit_fault_work *second = &exit_fault_second;
     second->rule = -1;
     TEST_REQUIRE(run_then_reset(allocate_with_mmap_failing, second));
     TEST_ASSERT(second->allocated);
     TEST_ASSERT_EQ(second->got, (uint32_t)SEGMENT_BLOCKS);
-    TEST_ASSERT(second->slots == first->slots);   /* the kept local */
+    TEST_ASSERT_NOT_NULL(second->slots);   /* its block's, which needs no mmap */
 
     lc_heap_free(mine.value);
 }
@@ -743,10 +744,12 @@ static void test_heap_exit_survives_failed_madvise(void) {
     TEST_ASSERT_EQ(again.error, 0);
 }
 
-/* With every mmap failing from its start, a thread gets no local: its
- * allocation fails with LC_ERR_NOMEM, it has no TLS slots, its free of a
- * block of another thread still goes onto that page's remote list, and its
- * exit has nothing to give back. */
+/* With every mmap failing from its start, a thread of lc_thread_create
+ * still has its local, in the room carved beside its control block, and
+ * its TLS slots, in the block: its allocation takes a page of the segment
+ * main's block is in, with no mmap, and its free of a block of another
+ * thread still goes onto that page's remote list. The heap kept its locals
+ * in mappings of their own, and such a thread had none, nor any slot. */
 static int32_t no_local_at_all(void *arg) {
     exit_fault_small *w = arg;
     w->rule = arm(SYS_mmap, 1, 0, LC_ERR_NOMEM);
@@ -763,8 +766,10 @@ static void test_heap_thread_without_a_local(void) {
     TEST_REQUIRE_PTR_OK(mine);
     exit_fault_small w = { .rule = -1, .theirs = mine.value };
     TEST_REQUIRE(run_then_reset(no_local_at_all, &w));
-    TEST_ASSERT_EQ(w.error, LC_ERR_NOMEM);
-    TEST_ASSERT_NULL(w.slots);
+    TEST_ASSERT_EQ(w.error, 0);
+    TEST_ASSERT_NOT_NULL(w.slots);
+    TEST_ASSERT(w.slots != (void *)lc_heap_tls_slots());
+    TEST_ASSERT(w.rule >= 0);
 
     /* The free above went onto this thread's page, which drains it. */
     lc_result_ptr again = lc_heap_allocate(64);
@@ -775,10 +780,11 @@ static void test_heap_thread_without_a_local(void) {
 
 /* ===== The heap's fork hooks, when the clone or the child's calls fail =====
  *
- * lc_kernel_fork, and lc_kernel_clone without CLONE_VM, run the heap's fork
- * hooks around their clone: the prepare hook takes the heap's three locks,
- * the parent's releases them, and the child's gives the child's thread its
- * new id (gettid) and unmaps the other threads' locals (munmap).
+ * lc_kernel_fork, and lc_kernel_clone without CLONE_VM, run the fork hooks
+ * around their clone: the heap's prepare hook takes the heap's two locks,
+ * the parent's releases them; in the child, the heap's unmaps the mapped
+ * locals of the children of lc_kernel_clone that the child does not have
+ * (munmap). No hook asks for the child's thread id.
  */
 
 #define FORK_FAULT_STACK (64 * 1024)
@@ -805,9 +811,8 @@ typedef struct {
     bool             allocated;
 } lock_check;
 
-/* Takes each of the heap's locks: its first allocation makes its local,
- * under heap_local_table_lock; a class it has no page of takes a page under
- * heap_global_lock; a large block takes large_cache_lock. */
+/* Takes each of the heap's locks: a class it has no page of takes a page
+ * under heap_global_lock; a large block takes large_cache_lock. */
 static int32_t take_each_heap_lock(void *arg) {
     lock_check *c = arg;
     lc_result_ptr a = lc_heap_allocate(64);
@@ -870,9 +875,10 @@ static int32_t fork_fault_prober(void *arg) {
     return 0;
 }
 
-/* When the child's gettid fails, as only a rule makes it, the hook keys the
- * forking thread's local by an id no thread has: the child goes on
- * allocating and freeing on it, and a thread it starts once gettid works
+/* No hook of the fork asks for the child's id, so a gettid that fails,
+ * as only a rule makes it, fails none of them: the child goes on
+ * allocating and freeing on the forking thread's local, which the heap
+ * finds through the block and names its pages by, and a thread it starts
  * has a local of its own, whose free of the main thread's block is a
  * remote one, which the main thread's next allocation drains. */
 static void test_fork_child_when_gettid_fails(void) {
@@ -882,7 +888,7 @@ static void test_fork_child_when_gettid_fails(void) {
     TEST_REQUIRE(id >= 0);
     lc_sysret pid = lc_kernel_fork();
     if (pid == 0) {
-        int32_t status = lc_fault_hits(id) >= 1 ? 0 : 2;   /* the hook asked */
+        int32_t status = lc_fault_hits(id) == 0 ? 0 : 2;   /* no hook asked */
         lc_fault_reset();
         lc_result_ptr theirs = lc_heap_allocate(300);
         if (lc_ptr_is_err(theirs)) lc_kernel_exit(3);
@@ -902,65 +908,131 @@ static void test_fork_child_when_gettid_fails(void) {
 }
 
 typedef struct {
-    void            *slots;
     _Atomic(int32_t) ready;
     _Atomic(int32_t) done;
+    bool             allocated;
 } fork_fault_other;
 
-static int32_t fork_fault_other_thread(void *arg) {
+/* A child of lc_kernel_clone that shares the memory, whose local main
+ * mapped for it before the clone, as its block has no room carved for
+ * one: it holds the local, and a block, until main is done. */
+static int fork_fault_vm_child(void *arg) {
     fork_fault_other *o = arg;
-    o->slots = lc_heap_tls_slots();
+    lc_result_ptr r = lc_heap_allocate(64);
+    o->allocated = lc_ptr_is_ok(r);
     atomic_store_explicit(&o->ready, 1, memory_order_release);
     (void)wait_flag_set(&o->done);
+    lc_heap_free(r.value);
     return 0;
 }
 
-typedef struct {
-    void   *slots;
-    int64_t rule;
-} fork_fault_spare;
-
-/* With every mmap failing, a thread can make its local only from a spare. */
-static int32_t take_a_spare_local(void *arg) {
-    fork_fault_spare *s = arg;
-    s->rule = arm(SYS_mmap, 1, 0, LC_ERR_NOMEM);
-    s->slots = lc_heap_tls_slots();
-    lc_fault_disarm(s->rule);
+/* With every mmap failing, a child that shares the memory allocates on
+ * the local its caller took for it. */
+static int allocate_with_mmap_failing_too(void *arg) {
+    bool *allocated = arg;
+    lc_result_ptr r = lc_heap_allocate(64);
+    *allocated = lc_ptr_is_ok(r);
+    if (*allocated) lc_heap_free(r.value);
     return 0;
 }
 
-/* When the child's munmap of another thread's local fails, the local is
- * kept as a spare, which a thread of the child then takes, with no mmap. */
+/* When the child's munmap of the mapped local of a child of lc_kernel_clone
+ * that it does not have fails, the local is kept as a spare, which the
+ * fork child's lc_kernel_clone then takes for a child that shares its
+ * memory, with no mmap. qemu-user refuses CLONE_VM without CLONE_THREAD,
+ * so the test skips there. */
 static void test_fork_child_keeps_a_local_whose_munmap_failed(void) {
+    lc_result_ptr mine = lc_heap_allocate(64);   /* a segment with free pages, for the children */
+    TEST_REQUIRE_PTR_OK(mine);
+    uint8_t *stacks = lc_kernel_map_memory(NULL, 2 * FORK_FAULT_STACK, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(stacks != MAP_FAILED);
     fork_fault_other o = { 0 };
-    lc_thread other;
-    TEST_REQUIRE_OK(lc_thread_create(&other, fork_fault_other_thread, &o));
+    lc_sysret other = lc_kernel_clone(CLONE_VM | SIGCHLD, stacks + FORK_FAULT_STACK, fork_fault_vm_child, &o);
+    if (other == -LC_ERR_INVAL) TEST_SKIP("clone refuses CLONE_VM without CLONE_THREAD: qemu-user does");
+    TEST_REQUIRE(other > 0);
     TEST_REQUIRE(wait_flag_set(&o.ready));
+    TEST_ASSERT(o.allocated);
     int64_t id = arm(SYS_munmap, 1, 0, LC_ERR_NOMEM);
     TEST_REQUIRE(id >= 0);
     lc_sysret pid = lc_kernel_fork();
     if (pid == 0) {
         int32_t status = lc_fault_hits(id) >= 1 ? 0 : 2;
         lc_fault_reset();
-        fork_fault_spare s = { 0 };
-        lc_thread t;
-        if (lc_is_err(lc_thread_create(&t, take_a_spare_local, &s))) lc_kernel_exit(3);
-        lc_thread_join(&t);
-        if (s.slots == NULL) status = 4;
-        else if (s.slots != o.slots) status = 5;   /* the other thread's, kept */
+        int64_t no_mmap = arm(SYS_mmap, 1, 0, LC_ERR_NOMEM);
+        bool allocated = false;
+        lc_sysret child = lc_kernel_clone(CLONE_VM | SIGCHLD, stacks + 2 * FORK_FAULT_STACK,
+                                          allocate_with_mmap_failing_too, &allocated);
+        if (child == -LC_ERR_NOMEM) lc_kernel_exit(5);   /* the other child's local was not kept */
+        if (child <= 0) lc_kernel_exit(3);
+        if (wait_child_status(child) != 0) status = 4;
+        else if (!allocated) status = 6;
+        if (lc_fault_hits(no_mmap) != 0) status = 7;
         lc_kernel_exit(status);
     }
     lc_fault_reset();
     TEST_ASSERT(pid > 0);
     TEST_ASSERT_EQ(wait_child_status(pid), 0);
     atomic_store_explicit(&o.done, 1, memory_order_release);
-    lc_thread_join(&other);
+    TEST_ASSERT_EQ(wait_child_status(other), 0);
+    lc_kernel_unmap_memory(stacks, 2 * FORK_FAULT_STACK);
+    lc_heap_free(mine.value);
+}
+
+static int return_seven(void *arg) {
+    (void)arg;
+    return 7;
+}
+
+/* lc_kernel_clone takes the heap state of a child that shares the memory
+ * before the clone: when its mmap fails, the call gives -ENOMEM and makes
+ * no child; when the clone fails, the state is a dead child's, which the
+ * next such clone takes back, with no mmap. qemu-user refuses CLONE_VM
+ * without CLONE_THREAD, so the test skips there, after the first. */
+static void test_clone_vm_child_state_when_its_calls_fail(void) {
+    uint8_t *stack = lc_kernel_map_memory(NULL, FORK_FAULT_STACK, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(stack != MAP_FAILED);
+    uint8_t *top = stack + FORK_FAULT_STACK;
+
+    /* No spare, and no dead child's state to take: the mmap fails. */
+    int64_t no_mmap = arm(SYS_mmap, 1, 0, LC_ERR_NOMEM);
+    TEST_REQUIRE(no_mmap >= 0);
+    TEST_ASSERT_EQ(lc_kernel_clone(CLONE_VM | SIGCHLD, top, return_seven, NULL), -LC_ERR_NOMEM);
+    TEST_ASSERT(lc_fault_hits(no_mmap) >= 1u);
+    lc_fault_reset();
+
+    lc_sysret pid = lc_kernel_clone(CLONE_VM | SIGCHLD, top, return_seven, NULL);
+    if (pid == -LC_ERR_INVAL) {
+        lc_kernel_unmap_memory(stack, FORK_FAULT_STACK);
+        TEST_SKIP("clone refuses CLONE_VM without CLONE_THREAD: qemu-user does");
+    }
+    TEST_REQUIRE(pid > 0);
+    TEST_ASSERT_EQ(exit_status(wait_child_status(pid)), 7);
+
+    /* The clone that a rule fails takes the dead child's state ... */
+    int64_t clone_fails = arm(SYS_clone, 1, 1, LC_ERR_AGAIN);
+    TEST_REQUIRE(clone_fails >= 0);
+    TEST_ASSERT_EQ(lc_kernel_clone(CLONE_VM | SIGCHLD, top, return_seven, NULL), -LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(lc_fault_hits(clone_fails), 1u);
+    lc_fault_reset();
+
+    /* ... and leaves it a dead child's, which the next clone takes back. */
+    no_mmap = arm(SYS_mmap, 1, 0, LC_ERR_NOMEM);
+    TEST_REQUIRE(no_mmap >= 0);
+    pid = lc_kernel_clone(CLONE_VM | SIGCHLD, top, return_seven, NULL);
+    TEST_ASSERT(pid > 0);
+    TEST_ASSERT_EQ(lc_fault_hits(no_mmap), 0u);
+    lc_fault_reset();
+    if (pid > 0) TEST_ASSERT_EQ(exit_status(wait_child_status(pid)), 7);
+    lc_kernel_unmap_memory(stack, FORK_FAULT_STACK);
 }
 
 #if defined(__x86_64__)
-/* When arch_prctl fails at the exit, FS still points at the local, which
- * then stays mapped, out of the table and with no page; the next thread
- * maps a local of its own. */
+/* The exit makes no arch_prctl: the thread pointer stays the thread's
+ * control block, from the clone's CLONE_SETTLS to its SYS_exit. It made
+ * one, which pointed FS at the heap's TLS sentinel, and kept the thread's
+ * local mapped when that failed. */
 static int32_t arch_prctl_fails_at_exit(void *arg) {
     exit_fault_small *w = arg;
     lc_result_ptr r = lc_heap_allocate(64);
@@ -971,7 +1043,7 @@ static int32_t arch_prctl_fails_at_exit(void *arg) {
     return 0;
 }
 
-static void test_heap_exit_survives_failed_arch_prctl(void) {
+static void test_heap_exit_makes_no_arch_prctl(void) {
     exit_fault_small first = { .rule = -1 };
     lc_thread t;
     TEST_REQUIRE_OK(lc_thread_create(&t, arch_prctl_fails_at_exit, &first));
@@ -980,7 +1052,7 @@ static void test_heap_exit_survives_failed_arch_prctl(void) {
            lc_time_elapsed_milliseconds(start) < EXIT_WAIT_MS)
         lc_time_sleep_microseconds(100);
     TEST_ASSERT(first.rule >= 0);
-    TEST_ASSERT_EQ(first.rule >= 0 ? lc_fault_hits(first.rule) : 0, 1u);
+    TEST_ASSERT_EQ(first.rule >= 0 ? lc_fault_hits(first.rule) : 1, 0u);
     lc_fault_reset();
     lc_thread_join(&t);
     TEST_ASSERT_EQ(first.error, 0);
@@ -988,7 +1060,7 @@ static void test_heap_exit_survives_failed_arch_prctl(void) {
     exit_fault_small second = { .rule = -1 };
     TEST_REQUIRE(run_then_reset(arch_prctl_fails_at_exit, &second));
     TEST_ASSERT_EQ(second.error, 0);
-    TEST_ASSERT(second.slots != first.slots);
+    TEST_ASSERT_NOT_NULL(second.slots);
 }
 #endif
 
@@ -1027,13 +1099,14 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_exit_survives_failed_madvise);
     TEST_RUN(test_heap_thread_without_a_local);
 #if defined(__x86_64__)
-    TEST_RUN(test_heap_exit_survives_failed_arch_prctl);
+    TEST_RUN(test_heap_exit_makes_no_arch_prctl);
 #endif
 
     /* The heap's fork hooks, when the clone or the child's calls fail */
     TEST_RUN(test_failed_fork_and_clone_release_the_heap_locks);
     TEST_RUN(test_fork_child_when_gettid_fails);
     TEST_RUN(test_fork_child_keeps_a_local_whose_munmap_failed);
+    TEST_RUN(test_clone_vm_child_state_when_its_calls_fail);
 
     return test_main();
 }

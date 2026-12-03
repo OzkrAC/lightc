@@ -13,9 +13,10 @@
  * which asks for a pidfd:
  *   lc_sysret lc_clone_start(int64_t flags, void *stack_top,
  *                            int (*fn)(void *), void *arg,
- *                            void *tls, void (*child_hook)(void));
+ *                            void *tls, void (*child_hook)(void),
+ *                            int32_t *child_tid);
  *
- * C calling convention (6 args, all in registers):
+ * C calling convention (6 args in registers, the 7th on the stack):
  *   rdi = flags
  *   rsi = stack_top
  *   rdx = fn
@@ -26,6 +27,9 @@
  *                      CLONE_PIDFD gives the parent (or the child's tid for
  *                      CLONE_PARENT_SETTID), or NULL, and the TLS is 0
  *   r9  = child_hook   (NULL for none)
+ *   8(%rsp) = child_tid  clone's child_tid, where CLONE_CHILD_CLEARTID has
+ *                      the kernel clear a word as the child exits or
+ *                      execs, or NULL
  *
  * Returns:
  *   parent: child PID (positive) or -errno (negative)
@@ -61,7 +65,7 @@ lc_clone_start:
      *   rdi = flags       (already set)
      *   rsi = child_stack (already set)
      *   rdx = parent_tid  → 0 with CLONE_SETTLS, else r8
-     *   r10 = child_tid   → 0
+     *   r10 = child_tid   (from the stack)
      *   r8  = tls         (already set) with CLONE_SETTLS, else 0 */
     xorl    %edx, %edx
     testl   $0x80000, %edi      /* CLONE_SETTLS */
@@ -69,7 +73,7 @@ lc_clone_start:
     movq    %r8, %rdx           /* parent_tid */
     xorl    %r8d, %r8d
 .Lclone_call:
-    xorl    %r10d, %r10d
+    movq    8(%rsp), %r10       /* child_tid */
     movl    $56, %eax
     syscall
 

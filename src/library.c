@@ -569,15 +569,15 @@ static bool name_has_prefix(const char *name, const char *end, const char *prefi
 }
 
 /* Whether the library defines a function or variable of lightc's heap, of
- * its TLS keys or its ABI tag: it has a copy of liblightc.a linked in. That
- * copy keeps globals of its own, such as the count of TLS keys made and
- * the heap's segments, but finds its per-thread block through the thread
- * pointer, which is the host's: its first TLS key is the host's key 0, and
- * its heap runs on the host's per-thread heap state. This is best effort:
- * a copy linked with --exclude-libs, or built with hidden visibility,
- * exports none of these names. */
+ * its TLS keys, its per-thread control block or its ABI tag: it has a copy
+ * of liblightc.a linked in. That copy keeps globals of its own, such as the
+ * count of TLS keys made and the heap's segments, but finds its per-thread
+ * block through the thread pointer, which is the host's: its first TLS key
+ * is the host's key 0, and its heap runs on the host's per-thread heap
+ * state. This is best effort: a copy linked with --exclude-libs, or built
+ * with hidden visibility, exports none of these names. */
 static bool embeds_lightc(lc_library *lib) {
-    static const char *const prefixes[] = { "lc_heap_", "lc_tls_", "lc_abi_" };
+    static const char *const prefixes[] = { "lc_heap_", "lc_tls_", "lc_tcb_", "lc_abi_" };
     if (!lib->symtab || !lib->strtab) return false;
     size_t count = get_symbol_count(lib);
     const char *str_end = lib->strtab + lib->strtab_size;

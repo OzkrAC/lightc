@@ -2,13 +2,13 @@
  * HEAP-fork-locks — the child of a fork, made while other threads allocate
  * and free, can use the heap.
  *
- * The heap's three locks are spinlocks, and a fork copies only the thread
+ * The heap's locks are spinlocks, and a fork copies only the thread
  * that makes it. So when another thread held one of them at that moment,
  * the child's copy of the lock stayed held by a thread the child does not
  * have, and the child's first call that needed it spun for ever: the first
  * allocation of a size class it had no page of, or of a large block, or the
  * first allocation of a thread it started. lc_kernel_fork, and
- * lc_kernel_clone without CLONE_VM, now take the three locks before the
+ * lc_kernel_clone without CLONE_VM, now take the heap's locks before the
  * clone and release them after it, in the parent and in the child.
  *
  * Churn threads keep the locks busy while the main thread makes CHILDREN
@@ -17,20 +17,20 @@
  * allocates and frees a large block, which takes large_cache_lock twice;
  * and THREAD_CHURNERS start threads that allocate and exit, each leaving a
  * block on an abandoned page that the churn thread then frees, which takes
- * heap_local_table_lock at the thread's first allocation and at its exit,
- * and heap_global_lock at its exit and at that free. Each child allocates a
+ * heap_global_lock at its exit and at that free. (A third lock,
+ * heap_local_table_lock, which each thread's first allocation and exit
+ * took, went with the table of thread ids, as each thread's heap state is
+ * in its control block now.) Each child allocates a
  * block of a class nothing else uses and a large block, starts a thread
  * that allocates, and exits 0. A child still running CHILD_LIMIT_MS after
  * it was made is hung: the parent kills it and counts it, and after
  * MAX_HUNG of them stops. Each test fails unless every child exited 0.
  *
  * A thread holds heap_global_lock and large_cache_lock often enough that a
- * fork without the hooks hangs most children, but heap_local_table_lock
- * only for a few instructions of each thread's start and exit, so a fork
- * seldom comes while it is held. In the faultinject build, LC_CHAOS seeds
- * chaos points that yield or spin with each lock held, and then a fork
- * that left out that lock hangs children too: CI runs this program so as
- * well.
+ * fork without the hooks hangs most children. In the faultinject build,
+ * LC_CHAOS seeds chaos points that yield or spin with each lock held, and
+ * then a fork that left out a lock held briefly hangs children too: CI
+ * runs this program so as well.
  *
  * Under qemu-user both tests skip, as ci/qemu-skips.txt counts, and the
  * native aarch64 jobs run them. qemu-user 8.2, CI's, hangs the child of a
@@ -66,7 +66,7 @@
 #define LARGE_SIZE      100000
 #define CHILD_SIZE      700     /* the 768-byte class, which only the children use */
 #define CHILD_STACK     (64 * 1024)
-#define THREAD_CHURNERS 4       /* heap_local_table_lock is held briefly: several keep it busy */
+#define THREAD_CHURNERS 4       /* threads that start, allocate and exit */
 
 static _Atomic(int32_t) churn_stop;
 static _Atomic(uint64_t) churn_rounds;
@@ -137,7 +137,7 @@ static int child_work(void *arg) {
     int status = lc_ptr_is_ok(a) && lc_ptr_is_ok(b) ? 0 : 1;
     _Atomic(int32_t) allocated = 0;
     lc_thread t;
-    if (lc_is_ok(lc_thread_create(&t, child_thread, &allocated))) {   /* heap_local_table_lock */
+    if (lc_is_ok(lc_thread_create(&t, child_thread, &allocated))) {
         lc_thread_join(&t);
         if (atomic_load_explicit(&allocated, memory_order_acquire) != 1) status = 1;
     } else {

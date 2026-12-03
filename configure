@@ -442,8 +442,21 @@ LINE
                     exit 1 ;;
             esac
         fi
+        # tests/regress/<id>.cflags, when there is one, holds compile flags
+        # of that program's own, such as -fstack-protector-all, for every
+        # function of it. The same characters only may be in it.
+        compile_flags=""
+        if [ -f "tests/regress/$id.cflags" ]; then
+            compile_flags=$(cat "tests/regress/$id.cflags")
+            case $compile_flags in
+                *[!A-Za-z0-9_=,.\ -]*)
+                    echo "tests/regress/$id.cflags: only letters, digits, spaces and _=,.- may be in it"
+                    exit 1 ;;
+            esac
+        fi
         regress_ids="$regress_ids$id "
         REGRESS_BUILDS="${REGRESS_BUILDS}build \$builddir/regress/$id.o: cc_test tests/regress/$id.c
+${compile_flags:+  cflags = \$cflags $compile_flags}
 build \$builddir/regress/$id: link \$builddir/regress/$id.o \$builddir/liblightc.a | \$ldscript || $TEST_PLUGINS
 ${link_flags:+  ldflags = \$ldflags $link_flags
 }
@@ -718,6 +731,9 @@ build \$builddir/print.o: cc src/print.c
 build \$builddir/memory.o: cc src/memory.c
 build \$builddir/heap.o: cc src/heap.c
 build \$builddir/thread.o: cc src/thread.c
+# The per-thread control block: main's, and the startup hook that installs
+# it (src/tcb.h). Every object that reads the thread pointer links it.
+build \$builddir/tcb.o: cc src/tcb.c
 build \$builddir/io.o: cc src/io.c
 build \$builddir/async.o: cc src/async.c
 build \$builddir/socket.o: cc src/socket.c
@@ -764,7 +780,7 @@ build \$builddir/inflate.o: cc src/inflate.c
 
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o \$builddir/inflate.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/tcb.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o \$builddir/inflate.o
 
 # --- Math objects ---
 
@@ -1142,8 +1158,17 @@ build \$builddir/test_start_heap: link \$builddir/test_start_heap.o \$builddir/l
 # and tools/deflate-fixtures.py makes with gzip and zlib.
 build \$builddir/test_inflate.o: cc_test tests/test_inflate.c
 build \$builddir/test_inflate: link \$builddir/test_inflate.o \$builddir/liblightc.a | \$ldscript
+# test_tcb checks the per-thread control block of src/tcb.h: where each
+# thread's is and what it holds, the children of a fork and of
+# lc_kernel_clone, and the cost of 10,000 creates and joins. Its second
+# object is built with the stack protector, whose canary the block keeps
+# at %fs:0x28 on x86_64.
+build \$builddir/test_tcb.o: cc_test tests/test_tcb.c
+build \$builddir/test_tcb_ssp.o: cc_test tests/test_tcb_ssp.c
+  cflags = \$cflags -fstack-protector-all
+build \$builddir/test_tcb: link \$builddir/test_tcb.o \$builddir/test_tcb_ssp.o \$builddir/liblightc.a | \$ldscript
 ${FAULT_SUITE_EDGES}
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate${FAULT_SUITES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -1154,7 +1179,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 

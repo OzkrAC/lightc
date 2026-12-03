@@ -5,6 +5,7 @@
 #include "kernel.h"          /* CLONE_* */
 #include "thread_internal.h" /* lc_thread_live_count, lc_thread_fork_child */
 #include "signal_internal.h" /* lc_signal_stack_size */
+#include "tcb.h"             /* the thread's control block, which holds its TLS slots */
 
 /*
  * clone flags for thread creation:
@@ -16,7 +17,7 @@
  *   CLONE_SYSVSEM       — share SysV semaphore undo
  *   CLONE_PARENT_SETTID — kernel stores tid at parent_tid before returning to parent
  *   CLONE_CHILD_CLEARTID — kernel clears child_tid to 0 on exit + futex wake
- *   CLONE_SETTLS        — kernel sets the child's TLS register
+ *   CLONE_SETTLS        — kernel sets the child's thread pointer to its control block
  */
 #define CLONE_THREAD_FLAGS (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | \
                             CLONE_THREAD | CLONE_SYSVSEM | \
@@ -29,14 +30,10 @@ extern int64_t lc_thread_start(uint64_t flags, uint8_t *stack_top,
                                void *tls,
                                lc_thread_func func, void *arg);
 
-/* From heap.c — the null TLS sentinel so child threads can safely read %fs:0 */
-extern void *lc_heap_tls_sentinel(void);
-
-/* From heap.c — gives back the calling thread's heap state as it exits */
+/* From heap.c — gives back the calling thread's heap state as it exits,
+ * or that of a dead thread's block, for its join */
 extern void lc_heap_thread_exit(void);
-
-/* From heap.c — returns pointer to per-thread TLS slots */
-extern void **lc_heap_tls_slots(void);
+extern void lc_heap_local_release(lc_tcb *tcb);
 
 static void tls_run_destructors(void);
 
@@ -53,12 +50,12 @@ static _Atomic(uint32_t) thread_live = 0;
 static _Atomic(uint32_t) thread_generation = 0;
 
 /*
- * The block at the top of each thread's stack mapping, above the stack.
- * lc_thread_create_with_stack writes func, arg, generation and the
- * alternate signal stack before the clone and starts the thread in
- * thread_entry with its address; the thread writes result and state as it
- * ends; the join reads them once the kernel has cleared `alive`, and then
- * unmaps the mapping, block and all.
+ * The start block at the top of each thread's stack mapping, above the
+ * thread's control block. lc_thread_create_with_stack writes func, arg and
+ * generation before the clone and starts the thread in thread_entry with
+ * its address; the thread writes result and state as it ends; the join
+ * reads them once the kernel has cleared `alive`, and then unmaps the
+ * mapping, block and all.
  */
 typedef struct {
     lc_thread_func    func;
@@ -66,8 +63,6 @@ typedef struct {
     uint32_t          generation;  /* thread_generation at the create */
     _Atomic(uint32_t) state;       /* THREAD_RETURNED and THREAD_UNCOUNTED, set by the thread */
     int32_t           result;      /* what func returned, once THREAD_RETURNED is set */
-    void             *signal_stack;       /* the alternate signal stack, in the mapping */
-    size_t            signal_stack_size;
 } thread_start;
 
 enum {
@@ -75,19 +70,36 @@ enum {
     THREAD_UNCOUNTED = 2,   /* the thread has taken itself off thread_live */
 };
 
-/* The size the start block takes at the top of the mapping, a multiple of
- * 16 so that the stack below it starts 16-byte aligned. */
+/*
+ * The top of the mapping, from its end down: the start block, the
+ * thread's control block, aligned as it must be, and the room for its heap
+ * local (LC_TCB_HEAP_SPACE), 64-byte aligned, whose bottom is the stack's
+ * top. THREAD_TOP_SIZE bounds the three with their padding, so that the
+ * stack below them is at least what the create was asked for; it is under
+ * a page, which the thread touches anyway.
+ */
 #define THREAD_START_SIZE ((sizeof(thread_start) + 15) & ~(size_t)15)
+#define THREAD_TOP_SIZE   (THREAD_START_SIZE + sizeof(lc_tcb) + _Alignof(lc_tcb) + LC_TCB_HEAP_SPACE + 64)
+
+static_assert(THREAD_TOP_SIZE <= 4096, "the top of a thread's mapping fits a page");
 
 /* The start block of the mapping at [base, base + size). */
 static thread_start *thread_start_of(void *base, size_t size) {
     return (thread_start *)((uint8_t *)base + size - THREAD_START_SIZE);
 }
 
+/* The control block of the mapping at [base, base + size), below its
+ * start block. */
+static lc_tcb *thread_tcb_of(void *base, size_t size) {
+    uintptr_t below = (uintptr_t)thread_start_of(base, size) - sizeof(lc_tcb);
+    return (lc_tcb *)(below & ~(uintptr_t)(_Alignof(lc_tcb) - 1));
+}
+
 /*
- * The entry of every thread of lc_thread_create: set the thread's
- * alternate signal stack, which a thread of a CLONE_VM clone starts
- * without, so that the crash handler of lc_on_crash runs on it; run the
+ * The entry of every thread of lc_thread_create, which runs on the control
+ * block the create carved for it: set the thread's alternate signal stack,
+ * recorded there, which a thread of a CLONE_VM clone starts without, so
+ * that the crash handler of lc_on_crash runs on it; run the
  * thread's function and keep what it returned in the start block; run the
  * TLS destructors, which may still allocate, free and use every key; block
  * every signal, so that no handler runs on the thread after it has given
@@ -95,15 +107,16 @@ static thread_start *thread_start_of(void *base, size_t size) {
  * from here on; give the heap state back; and take the thread off the live
  * count, the last thing it does before thread.S makes SYS_exit with the
  * status the function returned. A thread that makes its own SYS_exit skips
- * all of this after its function, and the heap keeps its local, for the
- * next thread of that id to take over.
+ * all of this after its function, and leaves its heap state in its block,
+ * for the join to give back before it unmaps the mapping.
  */
 static int32_t thread_entry(void *arg) {
     thread_start *start = arg;
+    lc_tcb *tcb = lc_tcb_self();
     /* When a fault rule fails it, the thread runs without one, as a raw
      * clone's does: a crash handler then runs on the thread's stack. */
     lc_signal_stack alternate = {
-        .base = start->signal_stack, .flags = 0, .size = start->signal_stack_size,
+        .base = tcb->signal_stack, .flags = 0, .size = tcb->signal_stack_size,
     };
     (void)lc_kernel_set_signal_stack(&alternate, NULL);
 
@@ -173,17 +186,20 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
 
     /*
      * The mapping, from its lowest address: a guard page, the alternate
-     * signal stack, a guard page, the stack, and the start block. Each
+     * signal stack, a guard page, the stack, the room for the thread's heap
+     * local, its control block, and the start block. Each
      * guard is one real page: mprotect rounds a sub-page length up to a
      * full page, so using the kernel's actual page size keeps a guard from
      * eating into a stack on 16K/64K-page aarch64 kernels. The stack's
      * overflow faults in the guard between the two stacks, and the
      * handler of that fault, on the alternate stack, faults in the bottom
-     * one if it runs past its stack. The start block comes on top of the
+     * one if it runs past its stack. The top blocks come on top of the
      * stack, and the alternate stack and its guard below it, not out of
      * it, so the stack is at least stack_size. The total is a whole number
-     * of pages, so the stack's top is aligned to a page, and a size near
-     * SIZE_MAX, whose total would wrap to a small one, fails.
+     * of pages, so the mapping's end is aligned to a page, and the stack's
+     * top, the bottom of the room for the heap local, to 64 bytes, with no
+     * guard page between them. A size near SIZE_MAX, whose total would
+     * wrap to a small one, fails.
      */
     size_t guard_size = lc_runtime_page_size();
     size_t signal_size = lc_signal_stack_size();      /* whole pages */
@@ -191,7 +207,7 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
     if (__builtin_add_overflow(stack_size, guard_size, &total_size) ||
         __builtin_add_overflow(total_size, signal_size, &total_size) ||
         __builtin_add_overflow(total_size, guard_size, &total_size) ||
-        __builtin_add_overflow(total_size, THREAD_START_SIZE, &total_size) ||
+        __builtin_add_overflow(total_size, THREAD_TOP_SIZE, &total_size) ||
         __builtin_add_overflow(total_size, guard_size - 1, &total_size))
         return lc_err(LC_ERR_INVAL);
     total_size &= ~(guard_size - 1);
@@ -213,16 +229,23 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
     thread->stack_base = stack;
     thread->stack_size = total_size;
 
-    /* Stack grows downward — pass the top, below the start block, which the
-     * fresh mapping has all zeros but what is written here; the clone makes
-     * these stores visible to the child. */
+    /* The start block, the control block and the room for the heap local,
+     * at the top. The fresh mapping has all zeros but what is written
+     * here; the clone makes these stores visible to the child. The block
+     * is a new thread's (lc_tcb_init), with its alternate stack and the
+     * room for its local, and its thread pointer goes to the clone's
+     * CLONE_SETTLS, so the thread runs on it from its first instruction.
+     * Stack grows downward — pass the top, below the room. */
     thread_start *start = thread_start_of(stack, total_size);
     start->func = func;
     start->arg = arg;
     start->generation = atomic_load_explicit(&thread_generation, memory_order_relaxed);
-    start->signal_stack = stack + guard_size;
-    start->signal_stack_size = signal_size;
-    uint8_t *stack_top = (uint8_t *)start;
+    lc_tcb *tcb = thread_tcb_of(stack, total_size);
+    lc_tcb_init(tcb);
+    tcb->signal_stack = stack + guard_size;
+    tcb->signal_stack_size = signal_size;
+    uint8_t *stack_top = (uint8_t *)(((uintptr_t)tcb - LC_TCB_HEAP_SPACE) & ~(uintptr_t)63);
+    tcb->heap_space = stack_top;
 
     /* Counted before the clone, so that the thread, which may run and end
      * before the clone returns here, never takes off a count not yet
@@ -235,7 +258,7 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
     int64_t tid = lc_thread_start(CLONE_THREAD_FLAGS, stack_top,
                                   (int32_t *)&thread->alive,
                                   (int32_t *)&thread->alive,
-                                  lc_heap_tls_sentinel(),
+                                  (void *)lc_tcb_thread_pointer(tcb),
                                   thread_entry, start);
     if (tid < 0) {
         atomic_fetch_sub_explicit(&thread_live, 1, memory_order_relaxed);
@@ -253,7 +276,10 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
  * Waits until the kernel has cleared alive to 0 (CLONE_CHILD_CLEARTID), and
  * claims the stack. With the claim, reads the start block and takes the
  * thread off the live count if it ended without doing so itself, as one
- * that made its own SYS_exit, then unmaps the mapping. Returns what a join
+ * that made its own SYS_exit, gives back the heap state such a thread left
+ * in its control block (lc_heap_local_release), unless the join is in a
+ * fork's child and the create was before the fork, then unmaps the
+ * mapping, where that state was. Returns what a join
  * gives: the function's value, LC_ERR_NODATA when the thread did not return
  * from it, or LC_ERR_SRCH when the handle holds no stack to claim.
  */
@@ -274,9 +300,22 @@ static lc_result thread_join(lc_thread *thread) {
     thread_start *start = thread_start_of(stack, thread->stack_size);
     uint32_t state = atomic_load_explicit(&start->state, memory_order_acquire);
     int32_t result = start->result;
-    if (!(state & THREAD_UNCOUNTED) &&
-        start->generation == atomic_load_explicit(&thread_generation, memory_order_relaxed))
+    bool this_generation =
+        start->generation == atomic_load_explicit(&thread_generation, memory_order_relaxed);
+    if (!(state & THREAD_UNCOUNTED) && this_generation)
         atomic_fetch_sub_explicit(&thread_live, 1, memory_order_release);
+
+    /* NULL unless the thread used the heap after its exit's release, or
+     * made no exit of thread_entry's: no page then names the local, whose
+     * room the munmap takes, nor can a later thread's local there be taken
+     * for this one's (src/heap.c). Only in the generation of the create:
+     * in a fork's child, the heap's fork hook has already orphaned the
+     * pages of every thread but the forking one and given back their
+     * reserves, so that no page names this local, which still lists them,
+     * and a release would give them back a second time, under the child's
+     * own blocks. */
+    lc_tcb *tcb = thread_tcb_of(stack, thread->stack_size);
+    if (tcb->heap != NULL && this_generation) lc_heap_local_release(tcb);
 
     lc_kernel_unmap_memory(stack, thread->stack_size);
     if (!(state & THREAD_RETURNED)) return lc_err(LC_ERR_NODATA);
@@ -633,10 +672,8 @@ bool lc_tls_key_create_with_destructor(lc_tls_key *key, lc_tls_destructor destru
  * one that called no destructor, or after LC_TLS_DESTRUCTOR_ITERATIONS. A
  * value left then is dropped with the slots, as POSIX leaves it.
  *
- * lc_heap_tls_slots makes the thread's local if it has none, as for a
- * thread that never allocated or used a key: when a key has a destructor,
- * such a thread's exit makes and gives back a local whose slots are all
- * NULL. When it cannot make one, no slot was ever set, and nothing runs.
+ * The slots are in the thread's control block, which every thread of
+ * lc_thread_create has from its first instruction, all NULL then.
  */
 static void tls_run_destructors(void) {
     if (!atomic_load_explicit(&tls_any_destructor, memory_order_acquire)) return;
@@ -648,8 +685,7 @@ static void tls_run_destructors(void) {
             lc_tls_destructor destructor =
                 atomic_load_explicit(&tls_destructors[k], memory_order_acquire);
             if (destructor == NULL) continue;
-            void **slots = lc_heap_tls_slots();   /* the same block every time */
-            if (slots == NULL) return;
+            void **slots = lc_tcb_self()->tls_slots;
             void *value = slots[k];
             if (value == NULL) continue;
             slots[k] = NULL;
@@ -662,12 +698,10 @@ static void tls_run_destructors(void) {
 
 void lc_tls_set(lc_tls_key key, void *value) {
     if (key >= LC_TLS_MAX_KEYS) return;
-    void **slots = lc_heap_tls_slots();
-    if (slots) slots[key] = value;
+    lc_tcb_self()->tls_slots[key] = value;
 }
 
 void *lc_tls_get(lc_tls_key key) {
     if (key >= LC_TLS_MAX_KEYS) return NULL;
-    void **slots = lc_heap_tls_slots();
-    return slots ? slots[key] : NULL;
+    return lc_tcb_self()->tls_slots[key];
 }

@@ -7,11 +7,9 @@
  * The startup hooks are those of arch/x86_64/start.S, which says what each
  * does, why each is a weak reference and why it is never 0 where the
  * program needs it, and where what comes later attaches. Each gets the
- * stack as the kernel left it, at argc, in x0. lc_heap_bootstrap_main_tls
- * has nothing to do here yet: TPIDR_EL0 starts at 0, which the heap's read
- * of it takes for a thread with no heap state, so it never faults. It is
- * called so that both arches start the same way, and a main thread's setup
- * of the thread pointer has its place on both.
+ * stack as the kernel left it, at argc, in x0. lc_tcb_bootstrap_main sets
+ * TPIDR_EL0 to main's control block, which is below the thread pointer
+ * here (src/tcb.h), with no system call.
  */
 
 .section .text
@@ -36,7 +34,7 @@ _start:
     mov     x29, #0
     mov     x30, #0
 
-    START_HOOK lc_heap_bootstrap_main_tls
+    START_HOOK lc_tcb_bootstrap_main
     START_HOOK lc_runtime_init
 
     /* argc = *sp */
@@ -75,8 +73,8 @@ _start:
 
 .size _start, . - _start
 
-/* The startup hooks, in heap.o and memory.o when the program links them. */
-.weak lc_heap_bootstrap_main_tls
+/* The startup hooks, in tcb.o and memory.o when the program links them. */
+.weak lc_tcb_bootstrap_main
 .weak lc_runtime_init
 
 /* In lifecycle.o, when the program links it. */

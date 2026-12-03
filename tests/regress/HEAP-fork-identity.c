@@ -23,6 +23,14 @@
  * holds, so lc_kernel_clone refuses CLONE_VM with CLONE_NEWPID and
  * without CLONE_VFORK too.
  *
+ * Since then the heap keeps each thread's local in the thread's control
+ * block (src/tcb.h), and a page names its owner by the local's address,
+ * not by a thread id: the child of a fork runs on its copy of the forking
+ * thread's block, at the same address, and a CLONE_VM child of
+ * lc_kernel_clone on a block of its own. No id is looked up, so none can
+ * collide; the tests below keep checking that none does. The refusal of
+ * CLONE_VM with CLONE_NEWPID stays, though its reason is gone.
+ *
  * The first four tests make the id collide at once: in a sandbox of
  * tests/sandbox.h, pid 1 of a new pid namespace with every capability in
  * its user namespace, ns_last_pid sets the id the next thread gets. Each
@@ -411,7 +419,8 @@ static uint64_t hammer(uint8_t tag, int rounds) {
 }
 
 /* The child ends with its own SYS_exit, as a thread that ends itself does:
- * its local stays, for a later thread of its id. */
+ * its local stayed, for a later thread of its id. Now the heap gives it
+ * back once the kernel has cleared its word. */
 static int vm_child(void *arg) {
     vm_state *s = arg;
     s->slots = lc_heap_tls_slots();

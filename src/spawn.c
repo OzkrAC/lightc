@@ -9,9 +9,10 @@
  * arch/<arch>/clone.S, on a stack it maps for the call, above a guard
  * page. In the faultinject build lc_clone_start is src/fault.c's shim,
  * which checks the SYS_clone rules first. The clone is made here, not
- * through lc_kernel_clone, whose fork hooks and TLS sentinel a CLONE_VM
- * child takes no part in, so that what this file reaches, which
- * api/index.md lists, is what the spawn does.
+ * through lc_kernel_clone, which runs no fork hook for a CLONE_VM child
+ * and gives a control block and heap state of its own only to one without
+ * CLONE_VFORK or with CLONE_SETTLS, so that what this file reaches, which api/index.md lists,
+ * is what the spawn does.
  *
  * The child shares the caller's memory and its thread pointer. The calling
  * thread waits until the child has execed or exited, but the caller's
@@ -83,10 +84,11 @@
  * it: makes clone(flags, the stack at stack_top), the child calls
  * child_hook() unless it is NULL, then fn(arg), then exit_group with what
  * fn returned. Without CLONE_SETTLS in flags, tls is clone's parent_tid,
- * where CLONE_PIDFD has the kernel write the pidfd.
+ * where CLONE_PIDFD has the kernel write the pidfd; child_tid is clone's
+ * child_tid, NULL here.
  */
 lc_sysret lc_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
-                         void *tls, void (*child_hook)(void));
+                         void *tls, void (*child_hook)(void), int32_t *child_tid);
 
 /* The shutdown signals that lightc blocked, in src/lifecycle.c
  * (src/lifecycle_internal.h): a weak reference, so that a program that
@@ -445,7 +447,7 @@ lc_result lc_process_spawn(const lc_spawn_options *options, const lc_spawn_actio
         uint64_t blocked = lc_lifecycle_blocked_signals ? lc_lifecycle_blocked_signals() : 0;
         ctx.mask = (options->flags & LC_SPAWN_SET_MASK) ? options->mask : old_mask & ~blocked;
         int64_t flags = CLONE_VM | CLONE_VFORK | SIGCHLD | (want_pidfd ? CLONE_PIDFD : 0);
-        pid = lc_clone_start(flags, stack + size, spawn_child, &ctx, want_pidfd ? &pidfd : NULL, NULL);
+        pid = lc_clone_start(flags, stack + size, spawn_child, &ctx, want_pidfd ? &pidfd : NULL, NULL, NULL);
         (void)lc_kernel_set_signal_mask(LC_SIG_SETMASK, &old_mask, NULL);
     }
     /* The child has execed or exited, or under qemu-user has a copy of

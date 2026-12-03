@@ -33,10 +33,11 @@
 #   - a program that forks and clones but never allocates must link no
 #     heap.o for lc_kernel_fork and lc_kernel_clone, which reach the heap's
 #     fork hooks through weak references: the installed process.o must name
-#     each hook, the thread module's lc_thread_fork_child among them, and
-#     the heap's TLS sentinel as a weak reference (nm type w),
-#     and the program's link map must have neither heap.o nor thread.o.
-#     It must run and exit 0.
+#     each hook, the thread module's lc_thread_fork_child among them, the
+#     heap's lc_heap_thread_exit and lc_heap_clone_child, and the control
+#     block's lc_tcb_clone_child as a weak reference (nm type w),
+#     and the program's link map must have neither heap.o nor thread.o,
+#     nor tcb.o. It must run and exit 0.
 #   - a program that forks, clones and execs but never uses the lifecycle
 #     must link no lifecycle.o, on every arch: process.o must name the
 #     lifecycle's fork hook and the signals its shutdown setup blocked as
@@ -46,7 +47,7 @@
 #     no thread links no thread.o; it must run its exit handler and end by
 #     the SIGTERM it reads from its fd.
 #   - --gc-sections, which Libs pass: hello's link map must hold no
-#     heap.o, thread.o or memory.o of liblightc.a, and hello keep nothing
+#     heap.o, thread.o, tcb.o or memory.o of liblightc.a, and hello keep nothing
 #     of thread_asm.o, as _start reaches the heap's and the startup data's
 #     setup through weak references; hello must run under a seccomp filter
 #     that kills it on any system call but execve, write and exit_group,
@@ -57,9 +58,10 @@
 #     the library's assembly objects must define each and run;
 #     tests/test_start.c, built as the suite that reads the startup data
 #     and never allocates and as the one that allocates, must pass, the
-#     first linking memory.o and no heap.o or thread.o, the second heap.o;
-#     and in each program built here, nm must show each startup hook
-#     defined where a symbol of its object is.
+#     first linking memory.o and no heap.o, thread.o or tcb.o, the second
+#     heap.o and tcb.o; and in each program built here, nm must show each
+#     startup hook defined where a symbol of its object is, or of an object
+#     that reads the thread pointer, for tcb.o's.
 #   - the intrinsics headers, <immintrin.h>, <x86intrin.h> and <cpuid.h> on
 #     x86_64 and <arm_neon.h> on aarch64, with each compiler of
 #     INTRINSICS_CC: ninja install must put lightc's mm_malloc.h in the
@@ -462,25 +464,28 @@ member() {
     grep "^[^ ]*liblightc\.a($1) " "$work/forker.members" || true
 }
 [ -n "$(member process.o)" ] || fail "the program that forks and clones links no process.o"
-# _start reaches the heap's setup through a weak reference too, so on
-# every arch the map shows what process.o refers to.
-if [ -n "$(member heap.o)$(member thread.o)" ]; then
+# _start reaches the setup of main's control block through a weak
+# reference too, so on every arch the map shows what process.o refers to.
+if [ -n "$(member heap.o)$(member thread.o)$(member tcb.o)" ]; then
     cat "$work/forker.members" >&2
-    fail "a program that forks and clones but never allocates links heap.o or thread.o"
+    fail "a program that forks and clones but never allocates links heap.o, thread.o or tcb.o"
 fi
-echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o"
-# process.o names the heap's fork hooks and its TLS sentinel as weak
-# references (nm type w), which pull in no heap.o; a strong one (U) would.
-# The same for the thread module's fork hook, which would pull in thread.o.
+echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o nor tcb.o"
+# process.o names the heap's fork hooks, its release of a thread's heap
+# state and its state for a child of lc_kernel_clone as weak references
+# (nm type w), which pull in no heap.o; a strong one (U) would. The same
+# for the thread module's fork hook, which would pull in thread.o, and the
+# control block's block for such a child, which would pull in tcb.o.
 nm_tool=${NM:-$($CC -print-prog-name=nm)}
 "$nm_tool" "$lib" > "$work/lib.nm" 2>/dev/null || fail "$nm_tool cannot read $lib"
-for hook in lc_heap_fork_prepare lc_heap_fork_parent lc_heap_fork_child lc_heap_tls_sentinel lc_thread_fork_child; do
+for hook in lc_heap_fork_prepare lc_heap_fork_parent lc_heap_fork_child lc_heap_thread_exit lc_heap_clone_child \
+            lc_thread_fork_child lc_tcb_clone_child; do
     type=$(awk -v hook="$hook" '/^process\.o:$/ { on = 1; next }
                                 /^[^ ].*:$/ { on = 0 }
                                 on && $NF == hook { print $(NF - 1) }' "$work/lib.nm")
     [ "$type" = w ] || fail "process.o refers to $hook as '${type:-nothing}', not as a weak reference (w)"
 done
-echo "ok: process.o refers to the fork hooks of the heap and the thread module, and the heap's TLS sentinel, by weak references"
+echo "ok: process.o refers to the fork hooks of the heap and the thread module, and to lc_heap_thread_exit, lc_heap_clone_child and lc_tcb_clone_child, by weak references"
 "$work/forker" || fail "the program that forks and clones exited with status $?"
 echo "ok: the program that forks and clones runs"
 
@@ -586,10 +591,10 @@ echo "ok: it runs its exit handler and ends by the SIGTERM it read"
 
 # Libs link with --gc-sections, and liblightc.a puts each function and each
 # variable in a section of its own, so a program keeps what _start reaches
-# and nothing else. _start reaches the heap's setup of the thread pointer
-# and the keeping of the startup data through weak references
-# (arch/x86_64/start.S), so hello, which only writes, links neither: no
-# heap.o, so no thread.o, and no memory.o; and it keeps nothing of
+# and nothing else. _start reaches the setup of main's control block and
+# thread pointer and the keeping of the startup data through weak
+# references (arch/x86_64/start.S), so hello, which only writes, links
+# neither: no tcb.o, so no heap.o or thread.o, and no memory.o; and it keeps nothing of
 # thread_asm.o. The link map lists the archive members the link took,
 # before --gc-sections dropped what nothing reached: in the faultinject
 # build fault.o, which defines lc_syscallN there, names thread_asm.o's and
@@ -620,14 +625,14 @@ kept_of() {
 $CC $cflags examples/hello.c $libs -Wl,-Map,"$work/hello.map" -o "$work/hello-map" ||
     fail "hello did not build with a link map"
 link_members "$work/hello.map" > "$work/hello.members"
-for object in heap.o thread.o memory.o; do
+for object in heap.o thread.o tcb.o memory.o; do
     if has_member "$work/hello.members" "$object"; then
         cat "$work/hello.members" >&2
         fail "hello links $object"
     fi
 done
 [ -z "$(kept_of thread_asm.o "$work/hello-map")" ] || fail "hello keeps $(kept_of thread_asm.o "$work/hello-map") of thread_asm.o"
-echo "ok: hello links no heap.o, thread.o or memory.o and keeps nothing of thread_asm.o; its members:" \
+echo "ok: hello links no heap.o, thread.o, tcb.o or memory.o and keeps nothing of thread_asm.o; its members:" \
     $(sed 's/^[^(]*(\([^)]*\)).*/\1/' "$work/hello.members")
 
 # Nor does hello make a system call before main, as the heap's setup did
@@ -820,9 +825,9 @@ echo "ok: a program that reaches the $asm_symbols functions of the assembly obje
 # The startup hooks: tests/test_start.c, built as the suite that reads the
 # startup data and never allocates, and as the one that allocates. Each
 # must pass. The first links memory.o, whose lc_runtime_init _start called,
-# and no heap.o or thread.o, and keeps nothing of thread_asm.o (see hello
-# above); the second heap.o, whose lc_heap_bootstrap_main_tls _start
-# called, and memory.o.
+# and no heap.o, thread.o or tcb.o, and keeps nothing of thread_asm.o (see
+# hello above); the second heap.o, and tcb.o, whose lc_tcb_bootstrap_main
+# _start called, and memory.o.
 for suite in data heap; do
     case $suite in
         data) define= ;;
@@ -839,7 +844,7 @@ for suite in data heap; do
     has_member "$exe.members" memory.o || fail "test_start_$suite links no memory.o"
     case $suite in
         data)
-            for object in heap.o thread.o; do
+            for object in heap.o thread.o tcb.o; do
                 if has_member "$exe.members" "$object"; then
                     cat "$exe.members" >&2
                     fail "test_start_data, which never allocates, links $object"
@@ -849,24 +854,30 @@ for suite in data heap; do
             ;;
         heap)
             has_member "$exe.members" heap.o || fail "test_start_heap links no heap.o"
+            has_member "$exe.members" tcb.o || fail "test_start_heap links no tcb.o"
             ;;
     esac
 done
-echo "ok: test_start_data passes with memory.o and no heap.o, and test_start_heap with heap.o"
+echo "ok: test_start_data passes with memory.o and no heap.o or tcb.o, and test_start_heap with heap.o and tcb.o"
 
 # Each startup hook is a weak reference of _start, which is 0 where the
 # program does not link the hook's object: then nothing the hook sets up
-# may be read. Only the hook's own object reads it, so wherever nm shows a
-# symbol of that object in a program, it must show the hook defined too.
-# The objects' global symbols come from the installed library.
-object_symbols heap.o > "$work/heap.syms"
-object_symbols memory.o > "$work/memory.syms"
-[ -s "$work/heap.syms" ] && [ -s "$work/memory.syms" ] || fail "the installed heap.o or memory.o defines no symbol"
+# may be read. Only the hook's own object reads it, or, for the thread
+# pointer, which lc_tcb_bootstrap_main sets, an object whose source
+# includes src/tcb.h and so refers to the hook: heap.o, thread.o,
+# coroutine.o and lightio.o. Wherever nm shows a symbol of such an object
+# in a program, it must show the hook defined too. The objects' global
+# symbols come from the installed library.
+for object in heap thread tcb coroutine lightio memory; do
+    object_symbols $object.o > "$work/$object.syms"
+    [ -s "$work/$object.syms" ] || fail "the installed $object.o defines no symbol"
+done
 hook_programs=0
 for exe in "$work/hello-map" "$work/forker" "$work/execer" "$work/stopper" "$work/asm" \
            "$work/test_start_data" "$work/test_start_heap" "$work/host" "$work/arena"; do
     program_symbols "$exe" > "$work/exe.syms"
-    for pair in heap:lc_heap_bootstrap_main_tls memory:lc_runtime_init; do
+    for pair in heap:lc_tcb_bootstrap_main thread:lc_tcb_bootstrap_main tcb:lc_tcb_bootstrap_main \
+                coroutine:lc_tcb_bootstrap_main lightio:lc_tcb_bootstrap_main memory:lc_runtime_init; do
         object=${pair%%:*}
         hook=${pair#*:}
         if [ -n "$(comm -12 "$work/$object.syms" "$work/exe.syms")" ] && ! grep -qx "$hook" "$work/exe.syms"; then

@@ -11,7 +11,8 @@
 #include <lightc/time.h>
 #include <stdatomic.h>
 #include "kernel.h"          /* IORING_OP_TIMEOUT, IORING_OP_ACCEPT, SOCK_CLOEXEC, lio_kernel_timespec */
-#include "internal.h"        /* LC_SLOT_LIO_LOOP, guarded_stack_map */
+#include "internal.h"        /* guarded_stack_map */
+#include "tcb.h"             /* the thread's control block, which holds its loop */
 
 /* ========================================================================
  * Constants
@@ -158,19 +159,17 @@ extern void lc_coroutine_switch(lc_coroutine_context *save,
                                 lc_coroutine_context *restore);
 
 /* ========================================================================
- * Per-thread: the trampoline needs to know which loop is current. It is in
- * the library's slot of the per-thread block, not in a TLS key, which a
- * program that took every key would have shared.
+ * Per-thread: the trampoline needs to know which loop is current. It is a
+ * field of the thread's control block, not a TLS key, which a program that
+ * took every key would have shared.
  * ======================================================================== */
 
 static lio_loop *get_current_loop(void) {
-    void **slots = lc_heap_tls_slots();
-    return slots ? (lio_loop *)slots[LC_SLOT_LIO_LOOP] : NULL;
+    return (lio_loop *)lc_tcb_self()->lio_loop;
 }
 
 static void set_current_loop(lio_loop *loop) {
-    void **slots = lc_heap_tls_slots();
-    if (slots) slots[LC_SLOT_LIO_LOOP] = loop;
+    lc_tcb_self()->lio_loop = loop;
 }
 
 /* ========================================================================

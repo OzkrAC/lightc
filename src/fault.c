@@ -38,14 +38,14 @@ lc_sysret lc_fault_raw_syscall5(int64_t nr, int64_t a0, int64_t a1, int64_t a2, 
 lc_sysret lc_fault_raw_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3,
                                 int64_t a4, int64_t a5);
 lc_sysret lc_fault_raw_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
-                                   void *tls, void (*child_hook)(void));
+                                   void *tls, void (*child_hook)(void), int32_t *child_tid);
 int64_t lc_fault_raw_thread_start(uint64_t flags, uint8_t *stack_top,
                                   int32_t *parent_tid, int32_t *child_tid, void *tls,
                                   lc_thread_func func, void *arg);
 
 /* What process.c calls to clone, as process.c declares it. */
 lc_sysret lc_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
-                         void *tls, void (*child_hook)(void));
+                         void *tls, void (*child_hook)(void), int32_t *child_tid);
 
 /* What thread.c calls to start a thread, as thread.c declares it. */
 int64_t lc_thread_start(uint64_t flags, uint8_t *stack_top,
@@ -255,10 +255,10 @@ lc_sysret lc_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3
  * locks the prepare hook took. */
 
 lc_sysret lc_clone_start(int64_t flags, void *stack_top, int (*fn)(void *), void *arg,
-                         void *tls, void (*child_hook)(void)) {
+                         void *tls, void (*child_hook)(void), int32_t *child_tid) {
     lc_sysret fault = fault_check(SYS_clone);
     if (fault < 0) return fault;
-    return lc_fault_raw_clone_start(flags, stack_top, fn, arg, tls, child_hook);
+    return lc_fault_raw_clone_start(flags, stack_top, fn, arg, tls, child_hook, child_tid);
 }
 
 int64_t lc_thread_start(uint64_t flags, uint8_t *stack_top,

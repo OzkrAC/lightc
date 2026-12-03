@@ -20,7 +20,7 @@
  * logs a line, through lc_log or a formatted entry, to /dev/null, so the
  * log's path runs at every moment a fork can come. A child of a fork that
  * found a lock held by a thread it does not have would wait for ever at
- * its first need of it; the heap's fork hooks take the heap's three locks
+ * its first need of it; the heap's fork hooks take the heap's two locks
  * around the clone, and the log holds none. Without the heap's hooks, 2
  * children of 1000 hung in the first test and 4 in the second.
  *

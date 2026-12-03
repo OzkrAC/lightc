@@ -262,24 +262,35 @@ lc_sysret lc_kernel_fork(void);
  *     caller that needs one spins on it, at full CPU, until then, so the
  *     child must not wait for such a thread.
  *   - With CLONE_VM and without CLONE_VFORK, the child shares the memory
- *     and runs beside the caller: it gets CLONE_SETTLS with the heap's
- *     sentinel, so its first allocation makes a heap state of its own,
- *     keyed by its thread id in its pid namespace, which it keeps at its
- *     exit, as a thread that ends itself with SYS_exit keeps it, for a
- *     later thread of its id to take over. The child must be in the
- *     caller's pid namespace, where no live thread has its id: in another,
- *     its id can be one that a live thread of the caller's has, whose
- *     heap state it would take over. So CLONE_NEWPID with it gives
- *     -EINVAL, and no clone. A caller that has moved its children into
- *     another pid namespace, with unshare(CLONE_NEWPID) or setns, is not
- *     told apart, as that would take system calls of its own: such a
- *     caller must not make a CLONE_VM child without CLONE_VFORK.
+ *     and runs beside the caller: it gets CLONE_SETTLS with a control
+ *     block of its own, which takes the top of its stack, under 1 KiB, so
+ *     its TLS slots start NULL, and a heap state of its own, which the
+ *     caller takes for it before the clone, from a child that has ended
+ *     or with an mmap: -ENOMEM, and no clone, when that mmap fails. The
+ *     clone gets CLONE_CHILD_CLEARTID with a word of that heap state's,
+ *     which the kernel clears as the child exits or execs, however it
+ *     ends; the heap then gives the state back, with what the child left
+ *     in it, when the next lc_kernel_clone of this kind, an allocation
+ *     that would map a new segment, or lc_heap_collect finds it cleared.
+ *     When fn returns, the child blocks every signal and gives its pages
+ *     back itself, as a thread of lc_thread_create does, before its
+ *     exit_group. It takes the heap's lock, so it is not async-signal-safe
+ *     either; and a child killed while it is in a heap call, as SIGKILL
+ *     can kill it alone, leaves the heap as that call had it, a lock held
+ *     or a state half changed, which the heap then gives, as it is, to a
+ *     later child of this kind. CLONE_NEWPID with it gives -EINVAL, and no
+ *     clone.
  *   - With CLONE_VM and CLONE_VFORK, the caller waits until the child
- *     execs or exits, and the child runs on the caller's heap state: what
- *     it allocates is the caller's, and stays allocated unless it frees it.
+ *     execs or exits, and the child runs on the caller's control block and
+ *     heap state: what it allocates is the caller's, and stays allocated
+ *     unless it frees it.
  * lc_kernel_clone has no TLS argument: with CLONE_SETTLS in flags, the
- * child's TLS register is the heap's sentinel, or 0 in a program that
- * links no heap.o, as one that never allocates does.
+ * child gets a control block of its own at the top of its stack, as
+ * above, also without CLONE_VM, or a thread pointer of 0 in a program that
+ * links no tcb.o, as one that never allocates and starts no thread does.
+ * Nor has it a child_tid argument: CLONE_CHILD_CLEARTID and
+ * CLONE_CHILD_SETTID in flags name no word of the caller's, and with
+ * CLONE_VM and without CLONE_VFORK the word is the heap's, as above.
  *
  * Without CLONE_VM, the hooks that lc_atfork registers run as for
  * lc_kernel_fork, the child's on the child's stack before fn, which must

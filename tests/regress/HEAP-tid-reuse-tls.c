@@ -15,6 +15,13 @@
  * its own SYS_exit leaves a local behind for a thread of its id to take
  * over. The marked threads end so, which keeps this test on the takeover.
  *
+ * Since then the table is gone: each thread's slots and heap state are in
+ * its control block (src/tcb.h), which lc_thread_create makes new at the
+ * top of each thread's stack, and the join gives back what a thread that
+ * made its own SYS_exit left there. No thread takes another's over, by its
+ * id or otherwise, and the test keeps checking that one that gets a dead
+ * thread's id starts with the slot NULL.
+ *
  * MARKED threads each set a key to a value of their own and exit. Probe
  * threads then run one at a time, each joined before the next starts,
  * until the kernel's thread ids have wrapped round and WANTED probes got

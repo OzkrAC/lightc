@@ -1,7 +1,7 @@
 /*
  * test_start — the startup hooks of _start (arch/<arch>/start.S): the
- * heap's setup of the thread pointer, lc_heap_bootstrap_main_tls, and the
- * keeping of the startup data, lc_runtime_init, which _start reaches
+ * setup of main's control block and thread pointer, lc_tcb_bootstrap_main,
+ * and the keeping of the startup data, lc_runtime_init, which _start reaches
  * through weak references, so that a program links each only with what
  * needs it.
  *
@@ -13,18 +13,20 @@
  *                    allocates. It links memory.o, whose lc_runtime_init
  *                    _start must have called for those to give main's
  *                    arguments and the kernel's auxiliary vector, and no
- *                    heap.o or thread.o: no setup of the thread pointer was
- *                    made, so on x86_64 no arch_prctl ran before main.
+ *                    heap.o, thread.o or tcb.o: no setup of the thread
+ *                    pointer was made, so on x86_64 no arch_prctl ran
+ *                    before main.
  *   test_start_heap  (TEST_START_HEAP) allocates and frees, and of the
  *                    startup data reads only the page size, as the heap
- *                    does. It links heap.o, whose setup _start must have
- *                    made before main, so that the heap's first read of
- *                    the thread pointer cannot fault, and memory.o, from
- *                    which the heap takes the page size.
+ *                    does. It links heap.o, and so tcb.o, whose setup
+ *                    _start must have made before main, so that the
+ *                    heap's first read of the thread pointer finds main's
+ *                    control block, and memory.o, from which the heap
+ *                    takes the page size.
  *
  * Each finds what it links through weak references of its own to the two
- * hooks and to the heap's TLS sentinel: the address of one whose object
- * the program does not link is NULL. tests/test.h, which both link, reads
+ * hooks and to main's control block: the address of one whose object the
+ * program does not link is NULL. tests/test.h, which both link, reads
  * lc_env_get and forks with lc_kernel_fork, which reaches the heap's fork
  * hooks through weak references, so the harness allocates nothing and
  * links no heap.o. The auxiliary vector is compared with /proc/self/auxv,
@@ -45,15 +47,23 @@
 #include <lightc/syscall.h>
 #if TEST_START_HEAP
 #include <lightc/heap.h>
+#include "../src/tcb.h"      /* lc_tcb, lc_tcb_main, lc_tcb_thread_pointer */
 #endif
 
-/* The hooks of _start and the heap's TLS sentinel, as weak references of
- * this suite's own: NULL where the program links no heap.o or memory.o. A
+/* The hooks of _start and main's control block, as weak references of
+ * this suite's own: NULL where the program links no tcb.o or memory.o. A
  * weak reference takes no object out of liblightc.a, so these change
  * nothing of what the suite links. lc_runtime_init is declared by
- * <lightc/memory.h>; the pragma makes this suite's reference weak. */
-[[gnu::weak]] void lc_heap_bootstrap_main_tls(void);
-[[gnu::weak]] void *lc_heap_tls_sentinel(void);
+ * <lightc/memory.h>, and the heap suite's control block by src/tcb.h,
+ * whose reference links tcb.o into it, as heap.o's does; the pragmas make
+ * this suite's references weak. */
+#if TEST_START_HEAP
+#pragma weak lc_tcb_bootstrap_main
+#pragma weak lc_tcb_main
+#else
+[[gnu::weak]] void lc_tcb_bootstrap_main(void *stack);
+[[gnu::weak]] extern unsigned char lc_tcb_main[];
+#endif
 #pragma weak lc_runtime_init
 
 /* The entry point, which the kernel gives as AT_ENTRY. */
@@ -195,12 +205,12 @@ static void test_auxv_is_the_kernels(void) {
     TEST_ASSERT_EQ((uint64_t)entry.value, (uint64_t)(uintptr_t)_start);
 }
 
-/* No heap.o: neither the heap's hook nor its sentinel is linked, and
- * nothing set the thread pointer before main, which the kernel starts at
- * 0 on both arches. */
+/* No heap.o and no tcb.o: neither the hook nor main's control block is
+ * linked, and nothing set the thread pointer before main, which the
+ * kernel starts at 0 on both arches. */
 static void test_no_heap_and_no_thread_pointer(void) {
-    TEST_ASSERT(lc_heap_bootstrap_main_tls == NULL);
-    TEST_ASSERT(lc_heap_tls_sentinel == NULL);
+    TEST_ASSERT(lc_tcb_bootstrap_main == NULL);
+    TEST_ASSERT(lc_tcb_main == NULL);
     TEST_REQUIRE(main_thread_pointer_read);
     TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)0);
 }
@@ -209,20 +219,24 @@ static void test_no_heap_and_no_thread_pointer(void) {
 
 /* ===== test_start_heap: the heap, and its setup before main ===== */
 
-/* heap.o and memory.o are linked, so both hooks are, and _start ran the
- * heap's before main: on x86_64 FS points at the heap's TLS sentinel, whose
- * first word, the read of %fs:0, is NULL; on aarch64 the hook leaves
- * TPIDR_EL0 at 0, which the heap reads as a thread with no heap state. */
+/* tcb.o and memory.o are linked, so both hooks are, and _start ran the
+ * control block's before main: the thread pointer is main's block's, which
+ * on x86_64 is the block's own address, whose first word, the read of
+ * %fs:0, is that address again, and whose canary at %fs:0x28 is 0 until
+ * the stack protector seeds it; on aarch64 it is the address of the
+ * block's last 16 bytes, which are 0. */
 static void test_heap_setup_ran_before_main(void) {
-    TEST_REQUIRE(lc_heap_bootstrap_main_tls != NULL);
-    TEST_REQUIRE(lc_heap_tls_sentinel != NULL);
+    TEST_REQUIRE(lc_tcb_bootstrap_main != NULL);
+    TEST_REQUIRE((void *)&lc_tcb_main != NULL);
     TEST_ASSERT(lc_runtime_init != NULL);
     TEST_REQUIRE(main_thread_pointer_read);
+    TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)lc_tcb_thread_pointer(&lc_tcb_main));
 #if defined(__x86_64__)
-    TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)(uintptr_t)lc_heap_tls_sentinel());
-    TEST_ASSERT(*(void *const *)lc_heap_tls_sentinel() == NULL);
+    TEST_ASSERT(*(void *const *)main_thread_pointer == (void *)&lc_tcb_main);
+    TEST_ASSERT_EQ((uint64_t)((const uint64_t *)main_thread_pointer)[5], (uint64_t)0);
 #else
-    TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)0);
+    TEST_ASSERT_EQ(((const uint64_t *)main_thread_pointer)[0], (uint64_t)0);
+    TEST_ASSERT_EQ(((const uint64_t *)main_thread_pointer)[1], (uint64_t)0);
 #endif
 }
 
@@ -237,10 +251,12 @@ static void test_heap_allocates_on_the_main_thread(void) {
         TEST_ASSERT_EQ(((uint8_t *)block.value)[sizes[i] - 1], (uint8_t)0x5a);
         lc_heap_free(block.value);
     }
+    /* The thread pointer stays main's block's; the block now holds main's
+     * heap state. */
     uintptr_t now = 0;
     TEST_REQUIRE(read_thread_pointer(&now));
-    TEST_ASSERT(now != 0);
-    TEST_ASSERT(now != (uintptr_t)lc_heap_tls_sentinel());
+    TEST_ASSERT_EQ((uint64_t)now, (uint64_t)main_thread_pointer);
+    TEST_ASSERT(lc_tcb_main.heap != NULL);
 }
 
 #endif

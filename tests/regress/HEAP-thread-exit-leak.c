@@ -14,7 +14,9 @@
  * The entry of a thread of lc_thread_create now calls lc_heap_thread_exit
  * once the thread's function has returned. It drains the remote frees of
  * the thread's pages, returns the empty ones to their segments, abandons
- * the ones that still hold blocks and unmaps the local. An allocation of
+ * the ones that still hold blocks and gives up the local, which is in the
+ * thread's stack mapping, beside its control block, and goes with it at
+ * the join. An allocation of
  * another thread adopts an abandoned page of its size class that has a
  * quarter of its blocks free before it takes a fresh page, and the free
  * that empties an abandoned page returns it, at once, or, when another

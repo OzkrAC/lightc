@@ -5,11 +5,12 @@
  *
  * The review's program cloned with CLONE_THREAD, and its child ran on its
  * parent thread's heap state. lc_kernel_clone now refuses CLONE_THREAD, and
- * gives a CLONE_VM child without CLONE_VFORK the heap's TLS sentinel, so
- * that its first allocation makes it a heap local of its own, keyed by its
- * id, which it keeps at its exit for a later thread of that id; a
- * CLONE_VM | CLONE_VFORK child runs on its caller's local while the caller
- * waits (tests/regress/HEAP-fork-identity.c, of 2.7). Two tests stress
+ * gives a CLONE_VM child without CLONE_VFORK a control block of its own,
+ * at the top of its stack (src/tcb.h), and a heap local of its own,
+ * mapped, which the heap gives back once the kernel has cleared its word
+ * at the child's exit; a CLONE_VM | CLONE_VFORK child runs on its caller's
+ * block and local while the caller waits
+ * (tests/regress/HEAP-fork-identity.c, of 2.7). Two tests stress
  * both, while two threads of the parent allocate and free tagged blocks of
  * mixed sizes all along, and a set of the parent's blocks, made before the
  * first child, waits to be checked at the end:

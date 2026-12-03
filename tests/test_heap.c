@@ -862,8 +862,8 @@ typedef struct {
 /* A thread that has a local frees the abandoned pages' last blocks while
  * the vfork child runs, which is while its parent holds the heap's locks,
  * then waits until main is done, so that its exit applies nothing. Its
- * local must exist before the clone: its first allocation takes
- * heap_local_table_lock, which the parent holds until the child exits,
+ * local must have its page before the clone: its first allocation takes
+ * heap_global_lock for one, which the parent holds until the child exits,
  * and the child waits for this thread. */
 static int32_t fork_wait_freer(void *arg) {
     fork_wait_state *s = arg;
@@ -1040,7 +1040,7 @@ static void test_heap_fork_child_applies_frees_parked_in_its_copy(void) {
  * to the head, and put the second, empty, in the class's reserve, as it is
  * no longer the head; once LC_HEAP_PURGE_OPS more allocations and frees of
  * the child's have not taken it back, it goes back to its segment. Had the
- * hook left the pages keyed by the parent thread's id, each free would
+ * hook given the pages to no thread of the child's, each free would
  * have gone onto the page's remote list, where no thread's allocation of
  * the class drained it, and the page would have stayed. */
 static int32_t fork_own_frees(void *arg) {
@@ -1550,7 +1550,8 @@ static void test_heap_exit_gives_back_the_reserve(void) {
 
 /*
  * In the child of a fork, the forking thread's reserve page is its own
- * still, keyed by its new id: the child's hook keeps it, and it goes back
+ * still, named by its local, which the child's thread finds through its
+ * copy of the forking thread's control block: the child's hook keeps it, and it goes back
  * after the purge delay, as the child's. The pages of a thread the child
  * does not have, its empty head page and its reserve page, go back in the
  * hook. The other thread waits, holding no lock, from before the fork to

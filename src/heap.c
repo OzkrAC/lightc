@@ -5,8 +5,7 @@
 #include <lightc/thread.h>
 #include <lightc/fault.h>    /* lc_chaos_point, in the faultinject build */
 #include <stdatomic.h>
-#include "kernel.h"          /* ARCH_SET_FS */
-#include "internal.h"        /* LC_SLOT_END */
+#include "tcb.h"             /* the thread's control block, which holds its heap local */
 #include "thread_internal.h" /* lc_spinlock_release_quiet, lc_spinlock_wake */
 
 /*
@@ -88,16 +87,15 @@ typedef struct {
 
 struct lc_heap_local;
 
-/* One of the heap's three locks (see Lock order). In LC_HEAP_DEBUG builds it
- * also records the local of the thread that holds it, so that the heap's
- * mmap, munmap and madvise can check that their thread holds none
- * (heap_check_unlocked). A thread with no local is not recorded. Taken and
- * released only through heap_lock_acquire, heap_lock_try and
- * heap_lock_release. */
+/* One of the heap's two locks (see Lock order). In LC_HEAP_DEBUG builds it
+ * also records the control block of the thread that holds it, so that the
+ * heap's mmap, munmap and madvise can check that their thread holds none
+ * (heap_check_unlocked). Taken and released only through heap_lock_acquire,
+ * heap_lock_try and heap_lock_release. */
 typedef struct {
     lc_spinlock lock;
 #if LC_HEAP_DEBUG
-    _Atomic(struct lc_heap_local *) holder;
+    _Atomic(lc_tcb *) holder;
 #endif
 } lc_heap_lock;
 
@@ -230,8 +228,8 @@ typedef struct lc_free_node {
  *                   and its memory has been given back with MADV_DONTNEED,
  *                   unless it was never used.
  *   PAGE_OWNED      On its owner's list for its class, local->pages[bucket],
- *                   the list the allocation walk looks at, with owner_tid
- *                   the owner's thread id. Only the owner allocates from it,
+ *                   the list the allocation walk looks at, with owner
+ *                   the owner's local. Only the owner allocates from it,
  *                   frees into its bitmap and drains its remote frees,
  *                   without a lock. Another thread that frees one of its
  *                   blocks pushes the block onto remote_free_list. The
@@ -268,8 +266,8 @@ typedef struct lc_free_node {
  *   PAGE_ABANDONED  Its owner exited while it still held a block. It is on
  *                   abandoned_room[bucket] when at least a quarter of its
  *                   blocks are free, and on abandoned_full[bucket] otherwise.
- *                   owner_tid is HEAP_NO_OWNER, which no thread id equals,
- *                   and remote_free_list holds PAGE_ABANDONED_MARK, so a free
+ *                   owner is NULL, which no thread's local equals, and
+ *                   remote_free_list holds PAGE_ABANDONED_MARK, so a free
  *                   into it is an orphan free (below). Only a holder of
  *                   heap_global_lock touches its bitmap, used_count, state
  *                   or links.
@@ -436,11 +434,11 @@ typedef struct lc_free_node {
  * its remote list for the new owner. A page whose used_count is 0 has no
  * block for any thread to free.
  *
- * Lock order: heap_local_table_lock, then heap_global_lock, then
- * large_cache_lock. A path that holds more than one takes them in that
- * order. Only the fork hooks hold more than one: lc_heap_fork_prepare takes
- * all three, in that order, so that the child of a fork finds none held by
- * a thread it does not have, and no other path holds two at once. The
+ * Lock order: heap_global_lock, then large_cache_lock. A path that holds
+ * both takes them in that order. Only the fork hooks hold both:
+ * lc_heap_fork_prepare takes them, in that order, so that the child of a
+ * fork finds none held by a thread it does not have, and no other path
+ * holds two at once. The
  * abandoned lists are under heap_global_lock, which an allocation takes
  * anyway for a fresh page, so they add no lock, and orphan_frees takes none.
  *
@@ -484,11 +482,6 @@ enum {
     PAGE_ABANDONED,
 };
 
-/* The owner_tid of a page no thread owns: free or abandoned. The kernel
- * gives no thread id 0, and get_local refuses one, so no thread takes such
- * a page for its own. */
-#define HEAP_NO_OWNER 0
-
 /*
  * A page's remote word, remote_free_list: the remote-free list of the page,
  * a block address, which is a multiple of 16, with flags in its low bits.
@@ -515,24 +508,35 @@ enum {
 #define REMOTE_FLAGS        ((uintptr_t)15)
 
 /*
- * owner_tid is read by every thread that frees a block of the page, to tell
- * a free of its own from a remote one, and written under heap_global_lock
- * when the page changes hands. Relaxed loads and stores are enough on both
- * arches, because a thread only compares it with its own id: it reads its
- * own tid there only if it wrote it itself (page_init_for_bucket or
- * page_adopt, earlier in its own program order), or if a thread of the same
- * id did, before it exited and the kernel gave the id out again. That
- * thread's exit wrote HEAP_NO_OWNER, or its pages were reclaimed, before the
- * kernel freed the id, and the kernel's locks around freeing and handing
- * out an id order that store before the new thread's first instruction.
+ * owner is the local of the thread that owns the page, or NULL when no
+ * thread does: free, abandoned, or on its way back to its segment. Every
+ * thread that frees a block of the page reads it, to tell a free of its own
+ * from a remote one, and it is written under heap_global_lock when the page
+ * changes hands. Relaxed loads and stores are enough on both arches,
+ * because a thread only compares it with its own local: it reads its own
+ * local's address there only if it wrote it itself (page_init_for_bucket or
+ * page_adopt, earlier in its own program order), or if an earlier local at
+ * the same address did. A local's storage is used again only once every
+ * page of the last one there has gone back or been abandoned, which stores
+ * NULL: the storage of a thread of lc_thread_create is in its stack's
+ * mapping, which the join unmaps once the thread's exit, or the join
+ * itself, has given its pages back (lc_heap_local_release); a mapped local
+ * is used again for another child of lc_kernel_clone only once its own is
+ * dead and the heap has given its pages back (heap_dead_take), under
+ * heap_global_lock, which orders the store of NULL before the new local's
+ * first store of its address; main's is static, and never used again. The
+ * store of NULL comes before the munmap, and the kernel's locks around a
+ * munmap and the mmap that gets the same address again order it before the
+ * new thread's first instruction. A local's address is its identity, then,
+ * as a thread id was, with no table to look it up in.
  *
- * owner is the owner's local, written with owner_tid, for a remote free that
- * queues its block on the owner's collect list. Such a free reads it only
- * once it has swapped REMOTE_FULL for REMOTE_QUEUING, the owner having put
- * REMOTE_FULL on with a release after it wrote owner; and the page keeps
- * REMOTE_QUEUING until its owner has collected the block, which its exit
- * waits for: so no exit, and no change of owner, can come before the push
- * (see Full pages and the collect list).
+ * owner is also the local that a remote free queues its block on, when it
+ * swaps REMOTE_FULL for REMOTE_QUEUING. Such a free reads it only once it
+ * has made that swap, the owner having put REMOTE_FULL on with a release
+ * after it wrote owner; and the page keeps REMOTE_QUEUING until its owner
+ * has collected the block, which its exit waits for: so no exit, and no
+ * change of owner, can come before the push (see Full pages and the
+ * collect list).
  */
 typedef struct lc_heap_page {
     struct lc_heap_page *next;
@@ -541,10 +545,9 @@ typedef struct lc_heap_page {
     uint32_t             bucket;
     uint16_t             block_count;
     uint16_t             used_count;
-    _Atomic(int32_t)     owner_tid;
     uint32_t             state;   /* PAGE_FREE, PAGE_OWNED, PAGE_FULL, PAGE_RESERVE or PAGE_ABANDONED */
     _Atomic(uintptr_t)   remote_free_list;   /* the remote word, above */
-    struct lc_heap_local *owner;
+    _Atomic(struct lc_heap_local *) owner;   /* above */
     uint64_t             bitmap[BITMAP_MAX_WORDS];
 } lc_heap_page;
 
@@ -556,13 +559,16 @@ typedef struct lc_heap_segment {
 } lc_heap_segment;
 
 /*
- * Thread-local heap — each thread has one.
- * Stored in a CPU register for zero-cost access:
- *   x86_64:  FS register (set via arch_prctl, read via %fs:0)
- *   aarch64: TPIDR_EL0 register (read/write from userspace)
- *
- * First alloc per thread: one gettid + one register setup (slow path).
- * All subsequent allocs/frees: single instruction to read (fast path).
+ * Thread-local heap — each thread that uses the heap has one, its local,
+ * which its control block (src/tcb.h) points at: an allocation or free
+ * finds it with one load through the thread pointer, %fs:heap on x86_64,
+ * and TPIDR_EL0 then one load below it on aarch64 (heap_local_now). The
+ * block's pointer is NULL until the thread's first allocation, which makes
+ * the local (heap_local_start): in room the block was carved with, as for
+ * a thread of lc_thread_create, in heap_main_local for main, or else in a
+ * mapping of its own. A child of lc_kernel_clone that shares the memory
+ * gets one of those from its caller, before the clone (lc_heap_clone_child).
+ * No table: a page records its owner's local, which is all a free compares.
  */
 /* A reserve page of a thread, and the thread's operation count when it
  * joined the reserve. */
@@ -572,9 +578,16 @@ typedef struct {
 } lc_heap_reserve_slot;
 
 typedef struct lc_heap_local {
-    struct lc_heap_local *self;      /* offset 0: self-pointer (x86_64 TLS read) */
-    int32_t tid;
-    struct lc_heap_local *next;      /* hash chain, or the spare list; under heap_local_table_lock */
+    lc_tcb *tcb;                     /* the block of the thread it is for */
+    /* On heap_mapped_locals, when in a mapping of its own, or on
+     * heap_spare_locals through next_mapped; under heap_global_lock. */
+    struct lc_heap_local *next_mapped;
+    struct lc_heap_local *prev_mapped;
+    /* A mapped local's: 1 while its thread may run, and the word that the
+     * kernel clears as a child of lc_kernel_clone that shares the memory
+     * exits or execs (CLONE_CHILD_CLEARTID), so that the heap gives the
+     * local back then (heap_dead_take). */
+    _Atomic(int32_t) alive;
     uint64_t ops;                    /* the thread's allocations and frees, for the purge delay */
     uint64_t purge_at;               /* ops at which a reserve page is due for release; UINT64_MAX for none */
     lc_heap_page *pages[BUCKET_COUNT]; /* per-bucket list of the pages the walk looks at, doubly linked */
@@ -584,20 +597,34 @@ typedef struct lc_heap_local {
      * page that a remote free queued, linked through its first word. */
     _Alignas(64) _Atomic(lc_free_node *) collect;
     _Alignas(64) lc_heap_reserve_slot reserve[BUCKET_COUNT][HEAP_RESERVE_MAX];  /* empty slots have no page */
-    void *tls_slots[LC_SLOT_END];    /* lc_tls_get/set's slots, then the library's (internal.h) */
 } lc_heap_local;
 
-/* Hash table for thread-local heaps */
-#define HEAP_LOCAL_TABLE_SIZE 64
-/* Chained hash table keyed by tid. A thread's exit unlinks its local and
- * unmaps it, so the chains are walked, and changed, only under
- * heap_local_table_lock: a walk without it could follow `next` into a local
- * that has just been unmapped. The lock also guards spare_locals: the locals
- * whose munmap failed at their thread's exit, which get_local hands out
- * again before it maps a new one. */
-static lc_heap_local *heap_local_table[HEAP_LOCAL_TABLE_SIZE];
-static lc_heap_local *spare_locals;
-static lc_heap_lock heap_local_table_lock = HEAP_LOCK_INIT;
+static_assert(sizeof(lc_heap_local) <= LC_TCB_HEAP_SPACE && _Alignof(lc_heap_local) <= 64,
+              "a thread's local fits the room lc_thread_create carves beside its control block");
+
+/* Main's local, which its first allocation starts: main's block is
+ * static, so its local is too. */
+static lc_heap_local heap_main_local;
+
+/*
+ * The locals in mappings of their own, doubly linked: those of the
+ * children of lc_kernel_clone that share the memory, whose blocks have no
+ * room carved for one, and that of a thread whose block was carved with no
+ * room, as a CLONE_SETTLS child's of its own memory. Under
+ * heap_global_lock. A child's goes on the list as its caller makes it,
+ * before the clone (lc_heap_clone_child), and stays there, through the
+ * release of its pages when the child's function returns, until the kernel
+ * has cleared its `alive`, as the child exits or execs, however it ends:
+ * then a holder of the lock that walks the list for dead children takes it
+ * off (heap_dead_take), gives back its pages as the child's exit would
+ * have, and keeps it on heap_spare_locals, for the next child's. Those
+ * walks are the clone of a new child, an allocation that would map a new
+ * segment, and lc_heap_collect. The child of a fork takes the locals of
+ * the threads it does not have off, and unmaps them; one whose munmap
+ * fails goes on heap_spare_locals too.
+ */
+static lc_heap_local *heap_mapped_locals;
+static lc_heap_local *heap_spare_locals;
 
 /* Global state */
 static lc_heap_segment *all_segments = NULL;
@@ -857,7 +884,7 @@ static inline lc_free_node *remote_list(uintptr_t word) {
 [[gnu::noinline]]
 static void collect_push(lc_heap_page *page, lc_free_node *node) {
     atomic_thread_fence(memory_order_acquire);   /* with the release that set REMOTE_FULL */
-    lc_heap_local *owner = page->owner;
+    lc_heap_local *owner = atomic_load_explicit(&page->owner, memory_order_relaxed);
 #ifdef LC_FAULTINJECT
     /* So that the owner's drains, moves and exit come in between. */
     lc_chaos_point();
@@ -938,57 +965,22 @@ static void drain_remote_frees(lc_heap_page *page) {
                                                            memory_order_acquire)));
 }
 
-/* --- TLS register access (zero-cost thread-local storage) --- */
+/* --- The thread's local, through its control block --- */
 
 /*
- * x86_64: FS register points to lc_heap_local, %fs:0 reads self-pointer.
- * aarch64: TPIDR_EL0 holds lc_heap_local pointer directly.
+ * The calling thread's local, or NULL when it has none yet: one load
+ * through the thread pointer, which _start's hook, lc_thread_create's
+ * clone or lc_kernel_clone's has set for every thread that may call the
+ * heap (src/tcb.h). Volatile, as heap_local_start and the local's release
+ * change the field the load reads.
  */
-
-/*
- * Read/write the per-thread TLS pointer.
- *
- * x86_64: FS register. We set FS base to &local, and local->self = &local,
- *   so %fs:0 gives us the pointer. Before first setup, FS base is 0 and
- *   %fs:0 would segfault, so we set up a null sentinel at program init.
- *
- * aarch64: TPIDR_EL0 holds the lc_heap_local pointer directly. We read its
- *   ->self field (like x86_64's %fs:0) so the null sentinel — whose address
- *   is installed in TPIDR_EL0 but whose self = NULL — reports as uninitialized
- *   rather than being mistaken for a real per-thread heap.
- */
-
-/* Null sentinel: FS/TPIDR points here before a thread sets up TLS.
- * self = NULL tells get_local() this thread is uninitialized.
- * On x86_64, we point FS here so %fs:0 reads NULL instead of segfaulting. */
-static lc_heap_local tls_null_sentinel = { .self = NULL };
-
-static inline lc_heap_local *tls_read(void) {
+static inline lc_heap_local *heap_local_now(void) {
 #if defined(__x86_64__)
     lc_heap_local *local;
-    __asm__ volatile("movq %%fs:0, %0" : "=r"(local));
+    __asm__ volatile("movq %%fs:%c1, %0" : "=r"(local) : "i"(offsetof(lc_tcb, heap)));
     return local;
-#elif defined(__aarch64__)
-    /* TPIDR_EL0 holds the lc_heap_local pointer directly. Dereference ->self
-     * so the sentinel (self == NULL) is reported as uninitialized, mirroring
-     * x86_64's %fs:0 read. A zero register (TLS never set) is treated as NULL
-     * too, so this never faults. */
-    lc_heap_local *base;
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(base));
-    if (base == NULL) return NULL;
-    return base->self;
-#endif
-}
-
-/* Point this thread's TLS register at `local`. False when it still points
- * where it did: on x86_64 when arch_prctl fails, which only a fault rule
- * makes it do for a mapped address. */
-static inline bool tls_write(lc_heap_local *local) {
-#if defined(__x86_64__)
-    return lc_syscall2(SYS_arch_prctl, ARCH_SET_FS, (int64_t)local) == 0;
-#elif defined(__aarch64__)
-    __asm__ volatile("msr tpidr_el0, %0" :: "r"(local));
-    return true;
+#else
+    return ((volatile lc_tcb *)lc_tcb_self())->heap;
 #endif
 }
 
@@ -997,14 +989,14 @@ static inline bool tls_write(lc_heap_local *local) {
 static inline void heap_lock_acquire(lc_heap_lock *lock) {
     lc_spinlock_acquire(&lock->lock);
 #if LC_HEAP_DEBUG
-    atomic_store_explicit(&lock->holder, tls_read(), memory_order_relaxed);
+    atomic_store_explicit(&lock->holder, lc_tcb_self(), memory_order_relaxed);
 #endif
 }
 
 static inline bool heap_lock_try(lc_heap_lock *lock) {
     if (!lc_spinlock_try_acquire(&lock->lock)) return false;
 #if LC_HEAP_DEBUG
-    atomic_store_explicit(&lock->holder, tls_read(), memory_order_relaxed);
+    atomic_store_explicit(&lock->holder, lc_tcb_self(), memory_order_relaxed);
 #endif
     return true;
 }
@@ -1051,19 +1043,17 @@ static inline void heap_spin_pause(void) {
  * Stop the program, in LC_HEAP_DEBUG builds, when the calling thread holds
  * one of the heap's locks: each mmap, munmap and madvise of the heap calls
  * this first (see No system call under a heap lock). A lock's holder is the
- * local its thread had when it took it, which only that thread stores and
- * clears, so a thread reads its own local there only while it holds the
- * lock; a thread with no local, which takes a lock only on the large path,
- * or when it could not get one, is not checked. The child of a fork, which
- * releases locks that its forking thread took, clears their holders as it
- * releases them.
+ * control block of the thread that took it, which only that thread stores
+ * and clears, so a thread reads its own block there only while it holds
+ * the lock. A thread whose block another runs on, as a vfork child runs on
+ * its caller's, does so while that one waits, holding no lock. The child
+ * of a fork, which releases locks that its forking thread took, clears
+ * their holders as it releases them.
  */
 #if LC_HEAP_DEBUG
 static void heap_check_unlocked(void) {
-    lc_heap_local *me = tls_read();
-    if (me == NULL) return;
-    if (atomic_load_explicit(&heap_local_table_lock.holder, memory_order_relaxed) == me ||
-        atomic_load_explicit(&heap_global_lock.holder, memory_order_relaxed) == me ||
+    lc_tcb *me = lc_tcb_self();
+    if (atomic_load_explicit(&heap_global_lock.holder, memory_order_relaxed) == me ||
         atomic_load_explicit(&large_cache_lock.holder, memory_order_relaxed) == me) {
         static const char message[] = "lightc: heap mmap, munmap or madvise with a heap lock held\n";
         heap_state_broken(message, sizeof(message) - 1);
@@ -1172,112 +1162,91 @@ static void large_cache_put_evicting(uint8_t *block, size_t pages) {
 
 /* --- Thread-local heap lookup --- */
 
-/*
- * Fast path: read TLS register (1 instruction, ~1 cycle).
- * Slow path: first call per thread — gettid + mmap + arch_prctl.
- */
-/*
- * On x86_64, reading %fs:0 with FS base = 0 segfaults. New threads
- * start with FS = 0 (clone doesn't set it). We export lc_heap_tls_sentinel()
- * so the thread module can set FS to the null sentinel via CLONE_SETTLS.
- */
-void *lc_heap_tls_sentinel(void) {
-    return &tls_null_sentinel;
-}
-
-/* Forward declaration — defined below */
-static lc_heap_local *get_local(void);
-
-/* Return per-thread TLS slot array. Used by lc_tls_get/set in thread.c.
- * Creates the thread-local heap if it doesn't exist yet. */
+/* The calling thread's lc_tls_* slots, in its control block, which every
+ * thread that may call this has from its first instruction: no system
+ * call, and never NULL. */
 void **lc_heap_tls_slots(void) {
-    lc_heap_local *local = get_local();
-    if (local == NULL) return NULL;
-    return local->tls_slots;
+    return lc_tcb_self()->tls_slots;
+}
+
+/* Put `local` on heap_mapped_locals. Caller holds heap_global_lock. */
+static void heap_mapped_link(lc_heap_local *local) {
+    local->prev_mapped = NULL;
+    local->next_mapped = heap_mapped_locals;
+    if (heap_mapped_locals != NULL) heap_mapped_locals->prev_mapped = local;
+    heap_mapped_locals = local;
+}
+
+/* Take `local` off heap_mapped_locals, in a step of constant cost. Caller
+ * holds heap_global_lock. */
+static void heap_mapped_unlink(lc_heap_local *local) {
+    if (local->prev_mapped != NULL) local->prev_mapped->next_mapped = local->next_mapped;
+    else heap_mapped_locals = local->next_mapped;
+    if (local->next_mapped != NULL) local->next_mapped->prev_mapped = local->prev_mapped;
+    local->next_mapped = NULL;
+    local->prev_mapped = NULL;
+}
+
+/* Make `local` a new local for the thread of `tcb`, with no page. */
+static void heap_local_init(lc_heap_local *local, lc_tcb *tcb) {
+    lc_bytes_fill(local, 0, sizeof(*local));
+    local->tcb = tcb;
+    local->purge_at = UINT64_MAX;   /* no reserve page */
+}
+
+/* A local in a mapping of its own: a spare one, or a new mapping; NULL
+ * when that mmap fails. Takes heap_global_lock for the spare. */
+static lc_heap_local *heap_mapped_take(void) {
+    heap_lock_acquire(&heap_global_lock);
+    lc_heap_local *local = heap_spare_locals;
+    if (local != NULL) heap_spare_locals = local->next_mapped;
+    (void)heap_global_unlock();
+    if (local != NULL) return local;
+    local = heap_map(sizeof(lc_heap_local));
+    return local == MAP_FAILED ? NULL : local;
 }
 
 /*
- * Point the main thread's TLS register at the null sentinel. Called once from
- * _start, before main() and therefore before any other thread can exist.
- * This is what makes the very first `%fs:0` read on the main thread safe. It
- * replaces a former lazy, process-global "ready" flag whose fatal flaw was
- * that ANY thread's first allocation flipped it: a child that allocated
- * before main did would set the flag, so main's first read then skipped its own
- * FS setup and faulted on FS base 0. Doing it eagerly while single-threaded
- * removes the race entirely — every thread that ever calls get_local() now has
- * a valid TLS register (main via this call, children via CLONE_SETTLS).
- *
- * _start calls it through a weak reference, on both arches, so a program
- * that never allocates links no heap.o and makes no arch_prctl at startup.
- * The reference is set wherever it is needed: only this file reads the TLS
- * register (tls_read), so a program that links any of its functions links
- * this one, which must stay in this file (arch/x86_64/start.S).
- *
- * On aarch64 TPIDR_EL0 starts at 0 and tls_read() already treats 0 as
- * "uninitialized" without faulting, so no eager setup is required there.
+ * The slow path of get_local: the calling thread's first allocation, or
+ * its first since its local was released. The local goes in
+ * heap_main_local for main, in the room carved beside the block for a
+ * thread of lc_thread_create (heap_space), and otherwise in a mapping of
+ * its own, which joins heap_mapped_locals and stays there, as for the
+ * child of lc_kernel_clone with CLONE_SETTLS and a memory of its own,
+ * whose `alive` nothing clears. NULL when that mapping fails. Only a
+ * mapped local's start makes a system call, the mmap; no thread id is
+ * asked for, as nothing is looked up by one. A child of lc_kernel_clone
+ * that shares the memory has its local from the start.
  */
-void lc_heap_bootstrap_main_tls(void) {
-#if defined(__x86_64__)
-    (void)tls_write(&tls_null_sentinel);
-#endif
+[[gnu::noinline, gnu::cold]]
+static lc_heap_local *heap_local_start(void) {
+    lc_tcb *tcb = lc_tcb_self();
+    lc_heap_local *local;
+    if (tcb == &lc_tcb_main) {
+        local = &heap_main_local;
+        heap_local_init(local, tcb);
+    } else if (tcb->heap_space != NULL) {
+        local = tcb->heap_space;
+        heap_local_init(local, tcb);
+    } else {
+        local = heap_mapped_take();
+        if (local == NULL) return NULL;
+        heap_local_init(local, tcb);
+        atomic_store_explicit(&local->alive, 1, memory_order_relaxed);
+        heap_lock_acquire(&heap_global_lock);
+        heap_mapped_link(local);
+        (void)heap_global_unlock();
+    }
+    tcb->heap = local;
+    return local;
 }
 
-static lc_heap_local *get_local(void) {
-    /* Fast path: read TLS register (1 instruction). Non-NULL means this thread
-     * already has a local heap. NULL means TLS points at tls_null_sentinel
-     * (self == NULL) — i.e. this is the thread's first allocation. The main
-     * thread's FS is set up in lc_heap_bootstrap_main_tls() at startup and
-     * children get theirs via CLONE_SETTLS, so this read never faults. */
-    lc_heap_local *local = tls_read();
-    if (local != NULL) return local;
-
-    /* Slow path: first alloc on this thread. A thread id is above 0, which
-     * is HEAP_NO_OWNER; only a fault rule makes gettid return less. */
-    int32_t tid = lc_kernel_get_thread_id();
-    if (tid <= HEAP_NO_OWNER) return NULL;
-    uint32_t slot = (uint32_t)tid % HEAP_LOCAL_TABLE_SIZE;
-
-    heap_lock_acquire(&heap_local_table_lock);
-    for (local = heap_local_table[slot]; local != NULL; local = local->next) {
-        if (local->tid == tid) {
-            /* The local of a thread of this id that ended without
-             * lc_heap_thread_exit, as one that made its own SYS_exit does:
-             * this thread takes over its pages, but starts with every
-             * lc_tls_* slot NULL, not with the dead one's values. */
-            lc_bytes_fill(local->tls_slots, 0, sizeof(local->tls_slots));
-            heap_lock_release(&heap_local_table_lock);
-            (void)tls_write(local);
-            return local;
-        }
-    }
-    /* A local whose unmap failed at its thread's exit, before a new one. */
-    local = spare_locals;
-    if (local != NULL) spare_locals = local->next;
-    heap_lock_release(&heap_local_table_lock);
-
-    /* Create new local heap via raw mmap (can't use lc_heap_allocate) */
-    if (local == NULL) {
-        local = (lc_heap_local *)heap_map(sizeof(lc_heap_local));
-        if (local == MAP_FAILED) return NULL;
-    }
-
-    /* A spare local holds what its last thread left: no page, but its slots. */
-    lc_bytes_fill(local, 0, sizeof(*local));
-    local->self = local;  /* self-pointer for x86_64 %fs:0 read */
-    local->tid = tid;
-    local->purge_at = UINT64_MAX;   /* no reserve page */
-
-    /* No other live thread has this tid, so none can have inserted a local
-     * for it since the walk above. */
-    heap_lock_acquire(&heap_local_table_lock);
-    local->next = heap_local_table[slot];
-    heap_local_table[slot] = local;
-    heap_lock_release(&heap_local_table_lock);
-
-    /* Set TLS register — all future reads are free */
-    (void)tls_write(local);
-
-    return local;
+/* The calling thread's local, started at its first call: NULL only when a
+ * mapped local's mmap fails. */
+static inline lc_heap_local *get_local(void) {
+    lc_heap_local *local = heap_local_now();
+    if (__builtin_expect(local != NULL, 1)) return local;
+    return heap_local_start();
 }
 
 /* --- Segment lifecycle --- */
@@ -1329,8 +1298,7 @@ static void page_free_mark(lc_heap_page *page) {
     page->block_count = 0;
     page->used_count = 0;
     page->state = PAGE_FREE;
-    atomic_store_explicit(&page->owner_tid, HEAP_NO_OWNER, memory_order_relaxed);
-    page->owner = NULL;
+    atomic_store_explicit(&page->owner, NULL, memory_order_relaxed);
     page->next = NULL;
     page->prev = NULL;
     atomic_store_explicit(&page->remote_free_list, 0, memory_order_relaxed);
@@ -1353,7 +1321,7 @@ static void page_free_mark(lc_heap_page *page) {
 static void page_release_later(lc_heap_page *page) {
     HEAP_CHECK_STATE(page->used_count == 0, "lightc: heap page reclaimed with a block in use\n");
     page->state = PAGE_RESERVE;
-    atomic_store_explicit(&page->owner_tid, HEAP_NO_OWNER, memory_order_relaxed);
+    atomic_store_explicit(&page->owner, NULL, memory_order_relaxed);
     page->prev = NULL;
     page->next = heap_releasing;
     heap_releasing = page;
@@ -1406,9 +1374,8 @@ static lc_heap_segment *segment_map(void) {
         seg->pages[i].block_count = 0;
         seg->pages[i].used_count = 0;
         seg->pages[i].state = PAGE_FREE;
-        atomic_init(&seg->pages[i].owner_tid, HEAP_NO_OWNER);
         atomic_init(&seg->pages[i].remote_free_list, 0);
-        seg->pages[i].owner = NULL;
+        atomic_init(&seg->pages[i].owner, NULL);
     }
 
     return seg;
@@ -1425,8 +1392,7 @@ static lc_heap_page *page_init_for_bucket(lc_heap_segment *seg, uint32_t page_id
     page->block_count = (uint16_t)(ALLOC_PAGE_SIZE / block_size);
     page->used_count = 0;
     page->state = PAGE_OWNED;
-    atomic_store_explicit(&page->owner_tid, owner->tid, memory_order_relaxed);
-    page->owner = owner;
+    atomic_store_explicit(&page->owner, owner, memory_order_relaxed);
     atomic_store_explicit(&page->remote_free_list, 0, memory_order_relaxed);
     HEAP_COUNT_PAGES(1);
 
@@ -1692,7 +1658,8 @@ static void heap_collect(lc_heap_local *local) {
         lc_free_node *next = list->next;   /* the bitmap free may reuse the block */
         lc_heap_page *page = page_from_pointer(list);
         HEAP_COUNT_VISIT();
-        HEAP_CHECK_STATE((page->state == PAGE_FULL || page->state == PAGE_OWNED) && page->owner == local,
+        HEAP_CHECK_STATE((page->state == PAGE_FULL || page->state == PAGE_OWNED) &&
+                         atomic_load_explicit(&page->owner, memory_order_relaxed) == local,
                          "lightc: heap block queued on a collect list not its page's owner's\n");
         collect_page(page);
         bitmap_free_block(page, list);
@@ -1761,8 +1728,7 @@ static void page_abandon(lc_heap_page *page) {
     HEAP_CHECK_STATE(page->state == PAGE_OWNED || page->state == PAGE_FULL,
                      "lightc: heap page abandoned twice\n");
     page->state = PAGE_ABANDONED;
-    atomic_store_explicit(&page->owner_tid, HEAP_NO_OWNER, memory_order_relaxed);
-    page->owner = NULL;
+    atomic_store_explicit(&page->owner, NULL, memory_order_relaxed);
     page_list_push(abandoned_list(page), page);
 }
 
@@ -1780,8 +1746,7 @@ static lc_heap_page *page_adopt(uint32_t bucket, lc_heap_local *owner) {
     if (page == NULL) return NULL;
     page_list_unlink(&abandoned_room[bucket], page);
     page->state = PAGE_OWNED;
-    atomic_store_explicit(&page->owner_tid, owner->tid, memory_order_relaxed);
-    page->owner = owner;
+    atomic_store_explicit(&page->owner, owner, memory_order_relaxed);
     drain_list(page, remote_list(atomic_exchange_explicit(&page->remote_free_list, 0,
                                                           memory_order_acquire)));
     return page;
@@ -1987,31 +1952,38 @@ static void page_orphan(lc_heap_page *page) {
     page_abandon(page);
 }
 
-/*
- * Give back the heap state of the calling thread, which is exiting: the
- * thread entry of thread.c calls this after the thread's function returns,
- * as the thread's last heap call before SYS_exit. It drains the remote
- * frees of every page of the thread and madvises the pages that are then
- * empty, and its reserve pages, without a lock, as they are its own. Under
- * heap_global_lock, it returns those to their segments, swaps the remote
- * list of each other page for the mark, frees what it held, and abandons
- * the page for an allocation of another thread to adopt, then applies the
- * orphan frees; heap_global_unlock then madvises a page that the swap
- * emptied, and unmaps a segment that is all free, with the lock released.
- * Then it takes the local out of the table, points the TLS register at the
- * sentinel, and unmaps the local. The thread must make no heap or lc_tls_*
- * call after it: one would start a new local, which no exit would give
- * back. A thread that never used the heap has no local, and this does
- * nothing: no orphan free waits for an exit, as heap_global_unlock says.
- *
- * When munmap fails, the local goes to spare_locals for the next thread
- * that needs one. When arch_prctl fails, so that FS still points at the
- * local, it stays mapped, with no page and out of the table.
- */
-void lc_heap_thread_exit(void) {
-    lc_heap_local *local = tls_read();
-    if (local == NULL) return;
+/* Unmap `local`, a mapped local off heap_mapped_locals that no page names,
+ * with no lock held; when munmap fails, as it can with ENOMEM at the limit
+ * on mappings, keep it on heap_spare_locals for the next mapped local. */
+static void heap_mapped_unmap(lc_heap_local *local) {
+    if (heap_unmap(local, sizeof(lc_heap_local)) == 0) return;
+    heap_lock_acquire(&heap_global_lock);
+    local->next_mapped = heap_spare_locals;
+    heap_spare_locals = local;
+    (void)heap_global_unlock();
+}
 
+/*
+ * Give back the pages of `local`, whose thread runs on it no more: it has
+ * reached its exit, or ended without one, as a thread that made its own
+ * SYS_exit or a child of lc_kernel_clone that execed, and no other thread
+ * runs on it meanwhile. It drains the remote frees of every page of the
+ * local and madvises the pages that are then empty, and its reserve
+ * pages, without a lock, as the owner would. Under heap_global_lock, it
+ * returns those to their segments, swaps the remote list of each other
+ * page for the mark, frees what it held, and abandons the page for an
+ * allocation of another thread to adopt, then applies the orphan frees;
+ * heap_global_unlock then madvises a page that the swap emptied, and
+ * unmaps a segment that is all free, with the lock released. No page
+ * names the local after that, so its storage may be used again; with
+ * `spare`, it goes on heap_spare_locals under the lock, and the caller
+ * must not touch it after. Returns the pages it gave back to their
+ * segments. A free of another thread's may still be on its way to the
+ * local's collect list, and the local is not given up until it is there
+ * (page_disarm): no orphan free waits for an exit, as heap_global_unlock
+ * says.
+ */
+static size_t heap_local_give_back(lc_heap_local *local, bool spare) {
     /* No free of another thread may push onto the collect list once this
      * has returned, as the local goes: disarm every page, which waits out
      * and applies a block that a free is queuing, then apply what the list
@@ -2028,6 +2000,7 @@ void lc_heap_thread_exit(void) {
      * and sort it. No thread can free into a page that is empty, so its
      * memory can go back before the lock. */
     lc_heap_page *empty = NULL, *held = NULL;
+    size_t given = 0;
     for (uint32_t bucket = 0; bucket < BUCKET_COUNT; bucket++) {
         for (int full = 0; full < 2; full++) {
             lc_heap_page *page = full ? local->full[bucket] : local->pages[bucket];
@@ -2069,6 +2042,7 @@ void lc_heap_thread_exit(void) {
     while (empty != NULL) {
         lc_heap_page *next = empty->next;
         page_free_mark(empty);
+        given++;
         empty = next;
     }
     while (held != NULL) {
@@ -2076,25 +2050,115 @@ void lc_heap_thread_exit(void) {
         page_orphan(held);
         held = next;
     }
-    heap_global_unlock();
+    if (spare) {
+        local->next_mapped = heap_spare_locals;
+        heap_spare_locals = local;
+    }
+    return given + heap_global_unlock();
+}
 
-    uint32_t slot = (uint32_t)local->tid % HEAP_LOCAL_TABLE_SIZE;
-    heap_lock_acquire(&heap_local_table_lock);
-    for (lc_heap_local **link = &heap_local_table[slot]; *link != NULL; link = &(*link)->next) {
-        if (*link == local) {
-            *link = local->next;
-            break;
+/*
+ * Give back the heap state of the thread whose control block is `tcb`:
+ * the thread's own, as it exits, through lc_heap_thread_exit, or the one
+ * that the join of a thread of lc_thread_create finds left in the dead
+ * thread's block, as one that made its own SYS_exit leaves it, once the
+ * kernel has cleared its `alive` (src/thread.c). Its pages go back
+ * (heap_local_give_back), and the block's pointer goes back to NULL. A
+ * local in the room beside the block goes with the block; a mapped one
+ * stays on heap_mapped_locals, with no page, until the kernel clears its
+ * `alive`, as for a child of lc_kernel_clone that shares the memory, whose
+ * exit comes after this, or never, in a process of its own. A block with
+ * no local has nothing to give back.
+ */
+void lc_heap_local_release(lc_tcb *tcb) {
+    lc_heap_local *local = tcb->heap;
+    if (local == NULL) return;
+    (void)heap_local_give_back(local, false);
+    tcb->heap = NULL;
+}
+
+/*
+ * The dead children's locals: each local on heap_mapped_locals whose
+ * `alive` the kernel has cleared, as its child of lc_kernel_clone exited
+ * or execed, taken off the list and returned, linked through next_mapped,
+ * for heap_dead_give_back. The child runs no more, and touches none of
+ * its pages: the kernel clears the word in the shared memory after the
+ * child's last instruction there, and the acquire orders the child's
+ * stores to its local and pages before what the caller does with them.
+ * The walk is of the list, whose length is the number of such children
+ * alive or dead and not taken yet. Caller holds heap_global_lock.
+ */
+static lc_heap_local *heap_dead_take(void) {
+    lc_heap_local *dead = NULL;
+    lc_heap_local *local = heap_mapped_locals;
+    while (local != NULL) {
+        lc_heap_local *next = local->next_mapped;
+        if (atomic_load_explicit(&local->alive, memory_order_acquire) == 0) {
+            heap_mapped_unlink(local);
+            local->next_mapped = dead;
+            dead = local;
         }
+        local = next;
     }
-    heap_lock_release(&heap_local_table_lock);
+    return dead;
+}
 
-    if (!tls_write(&tls_null_sentinel)) return;
-    if (heap_unmap(local, sizeof(lc_heap_local)) < 0) {
-        heap_lock_acquire(&heap_local_table_lock);
-        local->next = spare_locals;
-        spare_locals = local;
-        heap_lock_release(&heap_local_table_lock);
+/* Give back each local of `dead`, as heap_dead_take returned them: its
+ * pages, its collect list and its reserve, as the child's exit would have
+ * (heap_local_give_back), and the local to heap_spare_locals. The pages
+ * of one that the child gave back when its function returned are already
+ * back. Returns the pages given back. No lock held. */
+static size_t heap_dead_give_back(lc_heap_local *dead) {
+    size_t given = 0;
+    while (dead != NULL) {
+        lc_heap_local *next = dead->next_mapped;
+        given += heap_local_give_back(dead, true);
+        dead = next;
     }
+    return given;
+}
+
+/*
+ * For lc_kernel_clone with CLONE_VM, for a child with a control block of its
+ * own (without CLONE_VFORK, or with a CLONE_SETTLS the caller asks for), in
+ * the caller, before the clone (src/process.c): the local of the child whose
+ * control block `tls` installs, in a mapping of its own, on
+ * heap_mapped_locals and in the block, so that the child runs on it from its
+ * first instruction. Returns its `alive`, 1, for the clone's
+ * CLONE_CHILD_CLEARTID, or NULL when its mmap fails. The caller stores 0
+ * there when the clone fails, and the local is then a dead child's. First it
+ * gives back the locals of children that have died since the last walk
+ * (heap_dead_take), which makes one of them this one's, so that children
+ * cloned one after another each find the last one's: the mapping count stays
+ * at the number of children alive at once.
+ */
+int32_t *lc_heap_clone_child(void *tls) {
+    lc_tcb *tcb = lc_tcb_of_thread_pointer(tls);
+    heap_lock_acquire(&heap_global_lock);
+    lc_heap_local *dead = heap_dead_take();
+    (void)heap_global_unlock();
+    (void)heap_dead_give_back(dead);
+    lc_heap_local *local = heap_mapped_take();
+    if (local == NULL) return NULL;
+    heap_local_init(local, tcb);
+    atomic_store_explicit(&local->alive, 1, memory_order_relaxed);
+    heap_lock_acquire(&heap_global_lock);
+    heap_mapped_link(local);
+    (void)heap_global_unlock();
+    tcb->heap = local;
+    return (int32_t *)&local->alive;
+}
+
+/*
+ * The calling thread's release (lc_heap_local_release), for its exit: the
+ * thread entry of thread.c calls this after the thread's function and TLS
+ * destructors have returned, as the thread's last heap call before
+ * SYS_exit, and src/process.c in the child of lc_kernel_clone that shares
+ * the memory, after its function. A heap call after it starts a local
+ * again, which the join of a thread of lc_thread_create gives back.
+ */
+void lc_heap_thread_exit(void) {
+    lc_heap_local_release(lc_tcb_self());
 }
 
 /* --- Fork --- */
@@ -2110,7 +2174,7 @@ void lc_heap_thread_exit(void) {
  * them as weak references, so a program that never allocates links no
  * heap.o for them, and then none runs.
  *
- * lc_heap_fork_prepare takes the three locks in their order, waiting for
+ * lc_heap_fork_prepare takes the two locks in their order, waiting for
  * any thread that holds one to release it, so that the child's copy has
  * none held by a thread it does not have, and the state under each is
  * whole; and it keeps them only once no segment is in flight
@@ -2120,70 +2184,66 @@ void lc_heap_thread_exit(void) {
  * heap_global_lock last and through heap_global_unlock, so that a free
  * that another thread parked on orphan_frees while the fork held that lock
  * is applied by the time the hook returns. lc_heap_fork_child, in a
- * process of one thread, gives the forking thread's local, and its pages,
- * its reserve pages too, the thread's new id; orphans the pages of every
- * other thread, as each one's exit would, so that their blocks stay valid
- * and an allocation of the child can adopt them, and gives back their
- * reserve pages; takes the other locals out of the table, so that no
- * thread of the child that gets the id of one takes it over; and then
- * releases the locks it inherited held, as the parent does, and unmaps
- * those locals. The pages it gives back are madvised and the segments it
- * empties unmapped once heap_global_lock is released, as anywhere else; its
- * gettid is the one system call it makes with the locks held, in a process
- * that has no other thread to wait for them. A thread of the child that
- * then gets the id the forking thread had in the parent starts a local of
- * its own.
+ * process of one thread, keeps the forking thread's local, and its pages,
+ * its reserve pages too, which the child's thread finds through its copy
+ * of the forking thread's control block, at the same address: a page
+ * names its owner by the local's address, which is the same in the child,
+ * so nothing is renamed and no thread id is asked for. It orphans the
+ * pages of every other thread, as each one's exit would, so that their
+ * blocks stay valid and an allocation of the child can adopt them, and
+ * gives back their reserve pages; takes the other mapped locals off
+ * heap_mapped_locals; and then releases the locks it inherited held, as
+ * the parent does, and unmaps those locals. The others' locals in their
+ * threads' stack mappings, and the mappings, stay in the child, which has
+ * no thread to join for them, as before. The pages it gives back are
+ * madvised and the segments it empties unmapped once heap_global_lock is
+ * released, as anywhere else: it makes no system call with the locks
+ * held.
  *
  * None of this is async-signal-safe: a signal handler that forks while its
  * thread is in a heap call waits for ever on the lock that call holds, or
  * on the segment that call has in flight.
  */
 
-/* The id of the forking thread's local in a child where gettid failed, as
- * only a fault rule or a seccomp filter makes it: no thread id is below 1,
- * so no thread's own free or table lookup matches it, and the local stays
- * out of the table. */
-#define HEAP_TID_UNKNOWN (-1)
-
 void lc_heap_fork_prepare(void) {
     for (;;) {
         while (atomic_load_explicit(&heap_segments_in_flight, memory_order_acquire) != 0) {
             /* a mmap or munmap of another thread, with no lock held */
         }
-        heap_lock_acquire(&heap_local_table_lock);
         heap_lock_acquire(&heap_global_lock);
         /* Only a holder of heap_global_lock puts a segment in flight. */
         if (atomic_load_explicit(&heap_segments_in_flight, memory_order_relaxed) == 0) break;
-        bool table_owed = heap_lock_release_quiet(&heap_local_table_lock);
         heap_global_unlock();
-        if (table_owed) heap_lock_wake(&heap_local_table_lock);
     }
     heap_lock_acquire(&large_cache_lock);
 }
 
-/* The wakes of the threads that slept on large_cache_lock or
- * heap_local_table_lock while the fork held them come once no lock is
- * held, after heap_global_unlock. */
+/* The wake of a thread that slept on large_cache_lock while the fork held
+ * it comes once no lock is held, after heap_global_unlock. */
 void lc_heap_fork_parent(void) {
     bool cache_owed = heap_lock_release_quiet(&large_cache_lock);
-    bool table_owed = heap_lock_release_quiet(&heap_local_table_lock);
     heap_global_unlock();
     if (cache_owed) heap_lock_wake(&large_cache_lock);
-    if (table_owed) heap_lock_wake(&heap_local_table_lock);
 }
 
 /*
  * The collect lists of the threads the child does not have: each block on
  * one is of a page of that thread's, freed in the parent, and is applied
  * here, before fork_child_pages orphans its page, which then goes back if
- * it is empty. The forking thread's list stays, for its next collect
- * (fork_child_requeue). Holds every lock, in a process of one thread.
+ * it is empty. A block on a collect list keeps REMOTE_QUEUING on its page,
+ * which keeps its owner from giving the page up, so each such list is found
+ * through the owner of a page that is owned or full. The forking thread's
+ * list stays, for its next collect (fork_child_requeue). Holds every lock,
+ * in a process of one thread.
  */
 static void fork_child_collect(lc_heap_local *own) {
-    for (uint32_t slot = 0; slot < HEAP_LOCAL_TABLE_SIZE; slot++) {
-        for (lc_heap_local *local = heap_local_table[slot]; local != NULL; local = local->next) {
-            if (local == own) continue;
-            lc_free_node *list = atomic_exchange_explicit(&local->collect, NULL, memory_order_relaxed);
+    for (lc_heap_segment *seg = all_segments; seg != NULL; seg = seg->next) {
+        for (uint32_t i = 0; i < seg->page_count; i++) {
+            lc_heap_page *page = &seg->pages[i];
+            if (page->state != PAGE_OWNED && page->state != PAGE_FULL) continue;
+            lc_heap_local *owner = atomic_load_explicit(&page->owner, memory_order_relaxed);
+            if (owner == NULL || owner == own) continue;
+            lc_free_node *list = atomic_exchange_explicit(&owner->collect, NULL, memory_order_relaxed);
             while (list != NULL) {
                 lc_free_node *next = list->next;
                 bitmap_free_block(page_from_pointer(list), list);
@@ -2214,8 +2274,8 @@ static void fork_child_own_page(lc_heap_local *own, lc_heap_page *page) {
 
 /*
  * The child's pages. With `own`, the forking thread's local, each owned,
- * full or reserve page whose owner is `old`, the forking thread's id in
- * its local, gets `tid` instead (fork_child_own_page); each other owned or
+ * full or reserve page whose owner is `own` stays the forking thread's
+ * (fork_child_own_page); each other owned or
  * full page belongs to a thread that the child does not have, and is
  * orphaned (page_orphan), and each other reserve page, which is empty,
  * goes onto heap_releasing, to go back to its segment once the child
@@ -2230,14 +2290,13 @@ static void fork_child_own_page(lc_heap_local *own, lc_heap_page *page) {
  * release. Holds every lock, in a process of one thread, so the orders of
  * the atomics do not matter.
  */
-static void fork_child_pages(lc_heap_local *own, int32_t old, int32_t tid) {
+static void fork_child_pages(lc_heap_local *own) {
     for (lc_heap_segment *seg = all_segments; seg != NULL; seg = seg->next) {
         for (uint32_t i = 0; i < seg->page_count; i++) {
             lc_heap_page *page = &seg->pages[i];
             if (page->state != PAGE_OWNED && page->state != PAGE_FULL && page->state != PAGE_RESERVE)
                 continue;
-            if (own != NULL && atomic_load_explicit(&page->owner_tid, memory_order_relaxed) == old) {
-                atomic_store_explicit(&page->owner_tid, tid, memory_order_relaxed);
+            if (own != NULL && atomic_load_explicit(&page->owner, memory_order_relaxed) == own) {
                 fork_child_own_page(own, page);
                 continue;
             }
@@ -2292,69 +2351,55 @@ static void fork_child_orphans(void) {
 }
 
 /*
- * The child's table: only `own`, the forking thread's local, stays, keyed
- * by `tid` under that id's slot, or out of the table when tid is
- * HEAP_TID_UNKNOWN. Each other local belongs to a thread the child does not
- * have, whose pages fork_child_pages has orphaned: they are returned,
- * linked through `next`, for the caller to unmap once it has released the
- * locks, or to put on spare_locals, which get_local clears before it hands
- * one out, when munmap fails. Holds every lock.
+ * The child's mapped locals: only `own`, the forking thread's local, stays
+ * on heap_mapped_locals, if it is one, with its `alive` as the parent had
+ * it, which nothing clears in the child's copy. Each other belongs to a
+ * thread the child does not have, whose pages fork_child_pages has
+ * orphaned, alive or dead in the parent: they are returned, linked
+ * through `next_mapped`, for the caller to unmap once it has released the
+ * locks (heap_mapped_unmap). Holds every lock.
  */
-static lc_heap_local *fork_child_locals(lc_heap_local *own, int32_t tid) {
+static lc_heap_local *fork_child_mapped(lc_heap_local *own) {
     lc_heap_local *others = NULL;
-    for (uint32_t slot = 0; slot < HEAP_LOCAL_TABLE_SIZE; slot++) {
-        lc_heap_local *local = heap_local_table[slot];
-        heap_local_table[slot] = NULL;
-        while (local != NULL) {
-            lc_heap_local *next = local->next;
-            if (local != own) {
-                local->next = others;
-                others = local;
-            }
-            local = next;
+    lc_heap_local *local = heap_mapped_locals;
+    heap_mapped_locals = NULL;
+    while (local != NULL) {
+        lc_heap_local *next = local->next_mapped;
+        if (local == own) {
+            local->next_mapped = NULL;
+            local->prev_mapped = NULL;
+            heap_mapped_locals = local;
+        } else {
+            local->next_mapped = others;
+            others = local;
         }
-    }
-    if (own != NULL) {
-        own->tid = tid;
-        own->next = NULL;
-        if (tid > HEAP_NO_OWNER) heap_local_table[(uint32_t)tid % HEAP_LOCAL_TABLE_SIZE] = own;
+        local = next;
     }
     return others;
 }
 
 void lc_heap_fork_child(void) {
-    /* The TLS register is the forking thread's: its local, or the sentinel
-     * when it has none, as when it never allocated or the clone set it.
-     * gettid is only for a local to re-key, so in a program whose threads
-     * never allocated, which has no page and no local, the hook makes no
-     * system call. */
-    lc_heap_local *own = tls_read();
-    int32_t tid = HEAP_TID_UNKNOWN;
-    if (own != NULL) {
-        tid = lc_kernel_get_thread_id();
-        if (tid <= HEAP_NO_OWNER) tid = HEAP_TID_UNKNOWN;
-    }
+    /* The child's thread runs on its copy of the forking thread's block,
+     * and so on its local, or on none when the forking thread had none, as
+     * when it never allocated or the clone gave it a block of its own. In
+     * a program whose threads never allocated, which has no page and no
+     * local, the hook makes no system call. */
+    lc_heap_local *own = heap_local_now();
     fork_child_collect(own);
     fork_child_orphans();
-    fork_child_pages(own, own != NULL ? own->tid : HEAP_NO_OWNER, tid);
+    fork_child_pages(own);
     if (own != NULL) fork_child_requeue(own);
-    lc_heap_local *others = fork_child_locals(own, tid);
+    lc_heap_local *others = fork_child_mapped(own);
 
     /* Held in the copy, as the parent held them at the clone. A thread of
      * the parent's that slept on one then is not in the child, so the
      * child owes no wake, and drops it. */
     (void)heap_lock_release_quiet(&large_cache_lock);
-    (void)heap_lock_release_quiet(&heap_local_table_lock);
     heap_global_unlock();   /* and applies the frees parked on orphan_frees */
 
     while (others != NULL) {
-        lc_heap_local *next = others->next;
-        if (heap_unmap(others, sizeof(lc_heap_local)) < 0) {
-            heap_lock_acquire(&heap_local_table_lock);
-            others->next = spare_locals;
-            spare_locals = others;
-            heap_lock_release(&heap_local_table_lock);
-        }
+        lc_heap_local *next = others->next_mapped;
+        heap_mapped_unmap(others);
         others = next;
     }
 }
@@ -2375,7 +2420,7 @@ static lc_result_ptr heap_allocate_large(size_t size) {
 
     /* An operation of the thread, for its reserve's purge delay, when it
      * has a local: the large path makes none. */
-    lc_heap_local *local = tls_read();
+    lc_heap_local *local = heap_local_now();
     if (local != NULL) heap_count_op(local);
 
     /* The large-block cache first, which holds no mapping of more than
@@ -2437,7 +2482,7 @@ static void heap_free_large(lc_heap_header *header) {
     header->magic = HEAP_MAGIC_FREED;
 #endif
     /* An operation of the thread, as in heap_allocate_large. */
-    lc_heap_local *local = tls_read();
+    lc_heap_local *local = heap_local_now();
     if (local != NULL) heap_count_op(local);
 
     if (bytes > LARGE_CACHE_ENTRY_MAX) {
@@ -2528,13 +2573,20 @@ static lc_heap_page *heap_new_page(lc_heap_local *local, uint32_t bucket) {
 
     page = reserve_take(local, bucket);
     if (page == NULL) {
-        heap_lock_acquire(&heap_global_lock);
-        orphan_collect();   /* so that adoption sees the room they make */
-        page = page_adopt(bucket, local);
-        if (page == NULL) page = get_free_page(bucket, local);
-        bool grow = page == NULL;
-        if (grow) atomic_fetch_add_explicit(&heap_segments_in_flight, 1, memory_order_relaxed);
-        heap_global_unlock();
+        bool grow;
+        for (;;) {
+            heap_lock_acquire(&heap_global_lock);
+            orphan_collect();   /* so that adoption sees the room they make */
+            page = page_adopt(bucket, local);
+            if (page == NULL) page = get_free_page(bucket, local);
+            /* Before a new segment, the pages of dead children, and again. */
+            lc_heap_local *dead = page == NULL ? heap_dead_take() : NULL;
+            grow = page == NULL && dead == NULL;
+            if (grow) atomic_fetch_add_explicit(&heap_segments_in_flight, 1, memory_order_relaxed);
+            heap_global_unlock();
+            if (dead == NULL) break;
+            (void)heap_dead_give_back(dead);
+        }
 
         if (grow) {
             lc_heap_segment *seg = segment_map();
@@ -2631,10 +2683,11 @@ void lc_heap_free(void *ptr) {
     }
 
     lc_heap_page *page = page_from_pointer(ptr);
-    lc_heap_local *local = get_local(); /* TLS read: 1 instruction */
+    /* One load through the thread pointer. A thread with no local owns no
+     * page, and its free is a remote one: a free starts no local. */
+    lc_heap_local *local = heap_local_now();
 
     if (local == NULL) {
-        /* Can't determine ownership — use remote free as fallback */
 #if LC_HEAP_DEBUG
         header->magic = HEAP_MAGIC_FREED;
         lc_bytes_fill((uint8_t *)header + HEADER_SIZE, 0xCC, header->size);
@@ -2644,7 +2697,7 @@ void lc_heap_free(void *ptr) {
     }
     heap_count_op(local);
 
-    if (atomic_load_explicit(&page->owner_tid, memory_order_relaxed) == local->tid) {
+    if (atomic_load_explicit(&page->owner, memory_order_relaxed) == local) {
         /* Same thread — free directly to bitmap, no lock */
         HEAP_CHECK_STATE(page->state == PAGE_OWNED || page->state == PAGE_FULL,
                          "lightc: heap block freed as its own into a page the thread does not own\n");
@@ -2816,7 +2869,11 @@ void lc_heap_reset_stats(void) {
  * frees that wait (orphan_collect, which heap_global_unlock runs first),
  * and gives back the abandoned pages that they empty, and puts a segment
  * that has no page in use, as one whose munmap failed is put back, to be
- * unmapped once more. lc_heap_trim gives back the other two: every reserve
+ * unmapped once more; and it takes the locals of the children of
+ * lc_kernel_clone that have died (heap_dead_take), gives back what each
+ * left, its collect list, its pages and its reserve, as its exit would
+ * have, once the lock is released, and puts the segments that emptied
+ * back to be unmapped. lc_heap_trim gives back the other two: every reserve
  * page of the calling thread, and the oldest mappings of the cache until
  * it holds at most the bytes the caller keeps. Each page is madvised with
  * no lock held, while it is still the caller's, or after the lock is
@@ -2845,7 +2902,8 @@ static void collect_list_apply(lc_heap_local *local) {
         lc_free_node *next = list->next;   /* the bitmap free may reuse the block */
         lc_heap_page *page = page_from_pointer(list);
         HEAP_COUNT_VISIT();
-        HEAP_CHECK_STATE((page->state == PAGE_FULL || page->state == PAGE_OWNED) && page->owner == local,
+        HEAP_CHECK_STATE((page->state == PAGE_FULL || page->state == PAGE_OWNED) &&
+                         atomic_load_explicit(&page->owner, memory_order_relaxed) == local,
                          "lightc: heap block queued on a collect list not its page's owner's\n");
         collect_page(page);
         bitmap_free_block(page, list);
@@ -2912,25 +2970,32 @@ static void segments_retire_empty(void) {
 }
 
 size_t lc_heap_collect(void) {
-    lc_heap_local *local = tls_read();
+    lc_heap_local *local = heap_local_now();
     size_t pages = 0;
     lc_heap_page *empty = local != NULL ? collect_own_pages(local, &pages) : NULL;
     for (lc_heap_page *page = empty; page != NULL; page = page->next) heap_advise(page);
 
     heap_lock_acquire(&heap_global_lock);
+    lc_heap_local *dead = heap_dead_take();
     while (empty != NULL) {
         lc_heap_page *next = empty->next;
         page_free_mark(empty);   /* may retire its segment */
         empty = next;
     }
-    segments_retire_empty();
+    if (dead == NULL) segments_retire_empty();
     pages += heap_global_unlock();   /* applies the orphan frees first */
+    if (dead != NULL) {
+        pages += heap_dead_give_back(dead);
+        heap_lock_acquire(&heap_global_lock);
+        segments_retire_empty();
+        pages += heap_global_unlock();
+    }
     return pages * ALLOC_PAGE_SIZE;
 }
 
 size_t lc_heap_trim(size_t keep_bytes) {
     size_t given = 0;
-    lc_heap_local *local = tls_read();
+    lc_heap_local *local = heap_local_now();
     if (local != NULL) {
         lc_heap_page *reserve = NULL;
         for (uint32_t bucket = 0; bucket < BUCKET_COUNT; bucket++) {
