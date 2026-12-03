@@ -201,6 +201,13 @@ test_heap_policy                 6
 regress/HEAP-reclaim-thrash      4
 regress/HEAP-large-retention     2
 
+# HEAP-large-shrink's guard, gating since 3.7, measures the size of the
+# program's mappings as well as VmRSS: qemu-user's /proc/self/maps gives the
+# program's own, so there the guard leaves VmRSS out and still gates on the
+# mappings. It runs, and so does HEAP-stats-peak's, which reads the heap's
+# statistics: neither test_heap_policy nor either regress program gains a
+# skip, so neither program is listed here.
+
 # test_httpd and EX-httpd-robustness start examples/httpd.c's server, which
 # needs io_uring, which qemu-user lacks, so each of their tests that starts
 # one skips, and so does the regress program's test of a short send, which

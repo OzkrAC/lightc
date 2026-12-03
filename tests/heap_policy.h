@@ -31,7 +31,9 @@
  * 0, and VmRSS counts the emulator's memory too, so the fault and VmRSS
  * guards say so and leave out their work: a guard that reports passes
  * then, and a gating test that measured nothing skips, as
- * ci/qemu-skips.txt is to count. The page-visit counter is only in a
+ * ci/qemu-skips.txt is to count. The size of the program's mappings,
+ * which qemu-user's /proc/self/maps gives as the program's, is measured
+ * there too: HEAP-large-shrink's guard gates on it as well, and runs. The page-visit counter is only in a
  * library built with LC_HEAP_DEBUG, which is on without NDEBUG: in release
  * and tiny the guards of HEAP-fifo-walk print times only, and pass, gating
  * or not, as the native arm64 release job fails on any test that skips;
@@ -77,10 +79,10 @@
 #define POLICY_GATE_LARGE_RETENTION 1   /* HEAP-large-retention: 3.6 */
 #endif
 #ifndef POLICY_GATE_LARGE_SHRINK
-#define POLICY_GATE_LARGE_SHRINK    0   /* HEAP-large-shrink: 3.7 */
+#define POLICY_GATE_LARGE_SHRINK    1   /* HEAP-large-shrink: 3.7 */
 #endif
 #ifndef POLICY_GATE_STATS_PEAK
-#define POLICY_GATE_STATS_PEAK      0   /* HEAP-stats-peak: 3.7 */
+#define POLICY_GATE_STATS_PEAK      1   /* HEAP-stats-peak: 3.7 */
 #endif
 
 /* --- Printing a guard's line --- */
@@ -1053,26 +1055,33 @@ typedef struct {
 /* ====================================================================
  * HEAP-large-shrink (3.7): a large-to-large reallocate that shrinks stays
  * in place and keeps the whole mapping. v3_shrink's 512 MiB block, touched,
- * then shrunk to 8 KiB, keeps its 512 MiB resident.
+ * then shrunk to 8 KiB, keeps its 512 MiB resident. The guard measures
+ * VmRSS after the shrink, and also the size of the program's mappings,
+ * which /proc/self/maps gives, under qemu-user too: the mapping that keeps
+ * its 512 MiB keeps them mapped as well as resident.
  *
  * Bound: VmRSS after the shrink within 1 MiB of the start (3.7's Done
- * when).
+ * when), and the mappings' size too. 3.7 unmaps the tail of the mapping,
+ * which leaves 12 KiB of it with 4 KiB pages: the 8 KiB and the block's
+ * 32-byte prefix.
  * ==================================================================== */
 
 #define SHRINK_ID   "HEAP-large-shrink"
 #define SHRINK_FROM (512 * MIB)
 #define SHRINK_TO   8192
+#define SHRINK_BOUND_KB 1024
+#define SHRINK_BOUND    "<= 1024 kB, 1 MiB"
 
 [[maybe_unused]] static void test_large_shrink(void) {
     policy_footprint start, live, shrunk;
     TEST_REQUIRE(policy_measure(&start));
-    if (!policy_rss_is_the_programs(&start)) {
-        policy_not_measured(SHRINK_ID, "512MiB-to-8KiB", POLICY_NO_RSS);
-        POLICY_NOTHING_MEASURED(POLICY_GATE_LARGE_SHRINK, POLICY_NO_RSS);
-    }
+    bool rss = policy_rss_is_the_programs(&start);
     uint8_t *p = policy_allocate(SHRINK_FROM);
     TEST_REQUIRE_NOT_NULL(p);
-    policy_touch(p, SHRINK_FROM, 1);
+    /* Under qemu-user only the mappings are measured, which need no
+     * touch: the first and last bytes, and the last of the 8 KiB, do. */
+    if (rss) policy_touch(p, SHRINK_FROM, 1);
+    else p[0] = p[SHRINK_FROM - 1] = 1;
     p[SHRINK_TO - 1] = 0x5A;
     TEST_REQUIRE(policy_measure(&live));
     uintptr_t p_at = (uintptr_t)p;
@@ -1087,10 +1096,24 @@ typedef struct {
     lc_heap_free(q);
 
     _test_print_text(in_place ? "  the block stayed where it was\n" : "  the block moved\n");
+    _test_print_text("  mapped: ");
+    lc_print_signed(TEST_FD, live.maps_kb - start.maps_kb);
+    _test_print_text(" kB above the start with 512 MiB live, ");
+    lc_print_signed(TEST_FD, shrunk.maps_kb - start.maps_kb);
+    _test_print_text(" kB shrunk to 8 KiB\n");
+    policy_begin(SHRINK_ID, "512MiB-to-8KiB-mapped");
+    lc_print_signed(TEST_FD, shrunk.maps_kb - start.maps_kb);
+    _test_print_text(" kB of mappings above the start");
+    POLICY_VERDICT(POLICY_GATE_LARGE_SHRINK, shrunk.maps_kb - start.maps_kb <= SHRINK_BOUND_KB,
+                   SHRINK_BOUND, "3.7");
+    if (!rss) {
+        policy_not_measured(SHRINK_ID, "512MiB-to-8KiB", POLICY_NO_RSS);
+        return;
+    }
     rss_detail("512 MiB live", &start, &live);
     rss_detail("shrunk to 8 KiB", &start, &shrunk);
-    rss_line(SHRINK_ID, "512MiB-to-8KiB", shrunk.rss_kb - start.rss_kb, 1024,
-             "<= 1024 kB, 1 MiB", "3.7", POLICY_GATE_LARGE_SHRINK);
+    rss_line(SHRINK_ID, "512MiB-to-8KiB", shrunk.rss_kb - start.rss_kb, SHRINK_BOUND_KB,
+             SHRINK_BOUND, "3.7", POLICY_GATE_LARGE_SHRINK);
 }
 
 /* ====================================================================
@@ -1105,7 +1128,8 @@ typedef struct {
  *
  * Bound: 0 bytes, peak_active_bytes is never below active_bytes (3.7's
  * Done when). Without LC_STATS, as in release and tiny, both read 0, and
- * that holds as it is.
+ * that holds as it is. 3.7 raises the peak in both branches, as an
+ * allocation does (stat_track_grow in src/heap.c).
  * ==================================================================== */
 
 #define PEAK_ID "HEAP-stats-peak"

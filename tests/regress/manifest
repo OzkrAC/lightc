@@ -124,5 +124,5 @@ HEAP-reclaim-thrash     gating
 HEAP-fifo-walk          gating
 HEAP-large-bestfit      gating
 HEAP-large-retention    gating
-HEAP-large-shrink       pending
-HEAP-stats-peak         pending
+HEAP-large-shrink       gating
+HEAP-stats-peak         gating

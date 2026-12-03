@@ -3282,6 +3282,510 @@ static void test_heap_collect_and_trim_while_threads_allocate_and_free(void) {
     TEST_ASSERT_EQ(full_in_use(), in_use);
 }
 
+/* ===== A large block shrunk in place gives back the tail of its mapping =====
+ *
+ * A large block shrunk in place to a size that is still large keeps the
+ * pages of the kernel's that the size needs, and gives back the rest of
+ * its mapping, its tail, when that is at least 64 KiB or a quarter of the
+ * mapping; its prefix then counts the pages it kept. A shrink that would
+ * give back less keeps the whole mapping (HEAP-large-shrink). The tests
+ * tell what a block's prefix counts by the block's free into the
+ * large-block cache, which they start empty, and lc_heap_trim(0), which
+ * unmaps the cache's mappings and gives their bytes as their entries,
+ * made from the prefix, count them: in LC_PAGE_SIZE pages. shrink_kept
+ * says what the rule keeps, with whatever page size the kernel has.
+ */
+#define SHRINK_MIN   ((size_t)64 << 10)   /* src/heap.c's LARGE_SHRINK_MIN */
+#define SHRINK_SHARE 4                    /* and its LARGE_SHRINK_SHARE */
+#define SHRINK_KIB   ((size_t)1 << 10)
+#define SHRINK_MIB   ((size_t)1 << 20)
+
+static size_t shrink_round(size_t bytes, size_t to) {
+    return (bytes + to - 1) / to * to;
+}
+
+/* The bytes that the prefix of a block of `size` bytes in a fresh
+ * mapping counts. */
+static size_t shrink_mapped(size_t size) {
+    return shrink_round(size + CACHE_PREFIX, LC_PAGE_SIZE);
+}
+
+/* The bytes that the prefix of a block counts once the block, whose prefix
+ * counted `mapped`, is shrunk in place to `size`: the kernel's pages that
+ * the size needs, when the rest of the mapping, as the kernel mapped it, is
+ * at least SHRINK_MIN or a quarter of it; else `mapped`. */
+static size_t shrink_kept(size_t mapped, size_t size) {
+    size_t page = lc_runtime_page_size();
+    size_t whole = shrink_round(mapped, page);
+    size_t keep = shrink_round(size + CACHE_PREFIX, page);
+    if (keep >= whole) return mapped;
+    size_t tail = whole - keep;
+    return tail >= SHRINK_MIN || tail >= whole / SHRINK_SHARE ? keep : mapped;
+}
+
+/* Writes a byte of `seed`'s pattern every 997 bytes of the `size` at p,
+ * and its last, or tells whether the first `size` bytes hold them. */
+static void shrink_fill(uint8_t *p, size_t size, uint8_t seed) {
+    for (size_t i = 0; i < size; i += 997) p[i] = (uint8_t)(seed + i / 997);
+    p[size - 1] = (uint8_t)~seed;
+}
+
+static bool shrink_filled(const uint8_t *p, size_t size, uint8_t seed) {
+    for (size_t i = 0; i < size; i += 997)
+        if (p[i] != (uint8_t)(seed + i / 997)) return false;
+    return true;
+}
+
+/* A block of `size` bytes, filled with seed's pattern. */
+static uint8_t *shrink_block(size_t size, uint8_t seed) {
+    lc_result_ptr r = lc_heap_allocate(size);
+    if (lc_ptr_is_err(r)) return NULL;
+    shrink_fill(r.value, size, seed);
+    return r.value;
+}
+
+/* 1 MiB shrunk to 100 KiB stays where it was, with its first 100 KiB, and
+ * keeps 104 KiB of its 1028 KiB mapping, with 4 KiB pages: its free gives
+ * the cache that much. */
+static void test_heap_large_shrink_gives_back_the_tail(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    size_t from = SHRINK_MIB, to = 100 * SHRINK_KIB;
+    size_t kept = shrink_kept(shrink_mapped(from), to);
+    TEST_ASSERT(kept < shrink_mapped(from));
+    uint8_t *p = shrink_block(from, 1);
+    TEST_REQUIRE_NOT_NULL(p);
+    lc_result_ptr r = lc_heap_reallocate(p, to);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == p);
+    TEST_ASSERT(shrink_filled(p, to, 1));
+    p[to - 1] = 0x5A;
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    lc_heap_free(p);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+    size_t given = lc_heap_trim(0);
+    _test_print_text("  1 MiB shrunk to 100 KiB: its free gave the cache ");
+    lc_print_unsigned(TEST_FD, given);
+    _test_print_text(" bytes of its mapping\n");
+    TEST_ASSERT_EQ(given, kept);
+}
+
+/* A shrunk block grows in place within the pages it kept, and past them
+ * moves, as its mapping no longer has the tail: a reallocation does not
+ * map the tail again where it was. The move keeps the block's bytes, and
+ * frees the shrunk mapping into the cache, which a request of its pages
+ * then takes. */
+static void test_heap_large_shrunk_block_grows_in_place_only_within_its_pages(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    size_t from = SHRINK_MIB, to = 100 * SHRINK_KIB;
+    size_t kept = shrink_kept(shrink_mapped(from), to);
+    TEST_REQUIRE(kept < shrink_mapped(from));
+    uint8_t *p = shrink_block(from, 2);
+    TEST_REQUIRE_NOT_NULL(p);
+    lc_result_ptr r = lc_heap_reallocate(p, to);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_REQUIRE(r.value == p);
+
+    r = lc_heap_reallocate(p, kept - CACHE_PREFIX);   /* all the pages it kept */
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == p);
+    p[kept - CACHE_PREFIX - 1] = 0xA5;
+
+    r = lc_heap_reallocate(p, from);
+    TEST_REQUIRE_PTR_OK(r);
+    uint8_t *q = r.value;
+    TEST_ASSERT(q != p);
+    TEST_ASSERT(shrink_filled(q, to, 2));
+    TEST_ASSERT_EQ(q[kept - CACHE_PREFIX - 1], (uint8_t)0xA5);
+    shrink_fill(q, from, 3);   /* all of it is there */
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+    uint8_t *again = cache_block(kept / LC_PAGE_SIZE);
+    TEST_ASSERT(again == p);
+    if (again != NULL) shrink_fill(again, cache_request(kept / LC_PAGE_SIZE), 4);
+    lc_heap_free(again);
+    lc_heap_free(q);
+}
+
+/* The free of a shrunk block puts its mapping in the cache with the pages
+ * it kept: a request that the whole mapping would have held, and the
+ * shrunk one cannot, maps its own, and one that the shrunk mapping holds
+ * takes it, and can use all of it. */
+static void test_heap_large_shrunk_block_goes_to_the_cache_by_its_pages(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    size_t from = SHRINK_MIB, to = 600 * SHRINK_KIB;
+    size_t kept = shrink_kept(shrink_mapped(from), to);
+    TEST_REQUIRE(kept < shrink_mapped(from));
+    uint8_t *p = shrink_block(from, 5);
+    TEST_REQUIRE_NOT_NULL(p);
+    lc_result_ptr r = lc_heap_reallocate(p, to);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_REQUIRE(r.value == p);
+    lc_heap_free(p);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+
+    uint8_t *whole = shrink_block(from, 6);
+    TEST_REQUIRE_NOT_NULL(whole);
+    TEST_ASSERT(whole != p);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+
+    uint8_t *taken = shrink_block(cache_request(kept / LC_PAGE_SIZE), 7);
+    TEST_ASSERT(taken == p);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    lc_heap_free(taken);
+    lc_heap_free(whole);
+}
+
+/* The cache counts a shrunk mapping's bytes as its pages now make them:
+ * lc_heap_trim keeps it and a mapping of 9 pages within their bytes, and
+ * evicts it, the older, to keep the 9 pages alone. */
+static void test_heap_trim_counts_a_shrunk_mapping_by_its_pages(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    size_t from = SHRINK_MIB, to = 100 * SHRINK_KIB;
+    size_t kept = shrink_kept(shrink_mapped(from), to);
+    TEST_REQUIRE(kept < shrink_mapped(from));
+    uint8_t *p = shrink_block(from, 8);
+    uint8_t *nine = cache_block(9);
+    TEST_REQUIRE(p != NULL && nine != NULL);
+    lc_result_ptr r = lc_heap_reallocate(p, to);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_REQUIRE(r.value == p);
+    lc_heap_free(p);
+    lc_heap_free(nine);
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)2);
+
+    TEST_ASSERT_EQ(lc_heap_trim(kept + 9 * LC_PAGE_SIZE), (size_t)0);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)2);
+    TEST_ASSERT_EQ(lc_heap_trim(9 * LC_PAGE_SIZE), kept);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)1);
+    TEST_ASSERT_EQ(lc_heap_trim(0), (size_t)9 * LC_PAGE_SIZE);
+}
+
+/*
+ * The bound: a shrink gives back the tail when it is at least 64 KiB, or
+ * at least a quarter of the mapping, and otherwise keeps the whole
+ * mapping, as the prefix's count, which the cache and lc_heap_trim give,
+ * tells. Each case says whether its shrink gives back the tail with 4 KiB
+ * pages, which x86_64 has; a kernel of 16 or 64 KiB pages rounds the
+ * mapping and the pages kept to its own, and shrink_kept says what then.
+ */
+static const struct {
+    size_t from, to;
+    bool   gives_back;   /* with 4 KiB pages */
+} shrink_cases[] = {
+    { SHRINK_MIB, SHRINK_MIB - 60 * SHRINK_KIB, false },   /* a tail of 60 KiB of 1028 */
+    { SHRINK_MIB, SHRINK_MIB - 64 * SHRINK_KIB, true },    /* 64 KiB */
+    { SHRINK_MIB, SHRINK_MIB - 100, false },               /* none: the same pages */
+    { 100000, 80000, false },                              /* 20 KiB of 100: under a quarter */
+    { 100000, 70000, true },                               /* 28 KiB of 100 */
+    { 20000, 16000, false },                               /* 4 KiB of 20 */
+    { 20000, 12000, true },                                /* 8 KiB of 20 */
+    { 20000, 4081, true },                                 /* the least large size: 12 KiB of 20 */
+};
+
+static void test_heap_large_shrink_gives_back_a_tail_of_64_kib_or_a_quarter(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    bool four_kib = lc_runtime_page_size() == 4096;
+    for (size_t i = 0; i < sizeof shrink_cases / sizeof shrink_cases[0]; i++) {
+        size_t from = shrink_cases[i].from, to = shrink_cases[i].to;
+        size_t mapped = shrink_mapped(from);
+        uint8_t *p = shrink_block(from, (uint8_t)i);
+        TEST_REQUIRE_NOT_NULL(p);
+        lc_result_ptr r = lc_heap_reallocate(p, to);
+        TEST_REQUIRE_PTR_OK(r);
+        TEST_ASSERT(r.value == p);
+        TEST_ASSERT(shrink_filled(p, to, (uint8_t)i));
+        lc_heap_free(p);
+        size_t given = lc_heap_trim(0);
+        if (given != shrink_kept(mapped, to) ||
+            (four_kib && (given < mapped) != shrink_cases[i].gives_back)) {
+            _test_print_text("  ");
+            lc_print_unsigned(TEST_FD, from);
+            _test_print_text(" B shrunk to ");
+            lc_print_unsigned(TEST_FD, to);
+            _test_print_text(": the mapping counts ");
+            lc_print_unsigned(TEST_FD, given);
+            _test_print_text(" bytes of ");
+            lc_print_unsigned(TEST_FD, mapped);
+            lc_print_newline(TEST_FD);
+        }
+        TEST_ASSERT_EQ(given, shrink_kept(mapped, to));
+        if (four_kib) TEST_ASSERT_EQ(given < mapped, shrink_cases[i].gives_back);
+    }
+}
+
+/* In the child of a fork, a shrink gives back the tail of the child's copy
+ * of the mapping, and the parent's block is whole: it has all its bytes,
+ * and shrinks as it would have. The child's exit status says which step
+ * went wrong. */
+static int32_t shrink_fork_child(uint8_t *p, size_t from, size_t to) {
+    if (!shrink_filled(p, from, 9)) return 1;
+    lc_result_ptr r = lc_heap_reallocate(p, to);
+    if (lc_ptr_is_err(r) || r.value != p) return 2;
+    if (!shrink_filled(p, to, 9)) return 3;
+    lc_heap_free(p);
+    if (lc_heap_trim(0) != shrink_kept(shrink_mapped(from), to)) return 4;
+    return 0;
+}
+
+static void test_heap_large_shrink_in_the_child_of_a_fork(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    size_t from = SHRINK_MIB, to = 100 * SHRINK_KIB;
+    uint8_t *p = shrink_block(from, 9);
+    TEST_REQUIRE_NOT_NULL(p);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(shrink_fork_child(p, from, to));
+    int32_t status = fork_exit_status(pid);
+    if (status != 0) {
+        _test_print_text("  the child ended with wait status ");
+        lc_print_signed(TEST_FD, status);
+        _test_print_text(" (exit N: step N of shrink_fork_child went wrong)\n");
+    }
+    TEST_ASSERT_EQ(status, 0);
+
+    TEST_ASSERT(shrink_filled(p, from, 9));
+    TEST_ASSERT_EQ(p[from - 1], (uint8_t)~9);
+    TEST_ASSERT_EQ(cache_count(), (uint64_t)0);
+    lc_result_ptr r = lc_heap_reallocate(p, to);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == p);
+    lc_heap_free(p);
+    TEST_ASSERT_EQ(lc_heap_trim(0), shrink_kept(shrink_mapped(from), to));
+}
+
+/*
+ * Threads that shrink and grow large blocks at once, as they allocate and
+ * free them, never lose a byte of a block, and never get a mapping, or a
+ * part of one, that another holds or that a shrink gave back: each keeps
+ * a few blocks live, with a tag of its own at both ends, and checks the
+ * tags before each step; a shrink keeps the head's, a growth both. A
+ * mapping whose tail went back but which the cache or a free counted
+ * whole would be handed out with pages missing, and kill the test. At the
+ * end the cache keeps its bounds, and, with LC_STATS, the active bytes are
+ * what they were, as each step counts what it adds and takes away.
+ *
+ * A worker does SH_ROUNDS rounds, or as many as it does in SH_BUDGET_MS:
+ * in the faultinject build with LC_CHAOS set, the chaos points of the
+ * cache's lock spin with it held, as for the workers of the test above.
+ */
+#define SH_THREADS   4
+#define SH_LIVE      4
+#define SH_ROUNDS    4000
+#define SH_BUDGET_MS 2500
+#define SH_TOP       ((size_t)2 << 20)
+
+static const size_t sh_sizes[] = { 4081, 5000, 9000, 20000, 70000, 100000, 300000, SHRINK_MIB, SH_TOP };
+#define SH_SIZES (sizeof(sh_sizes) / sizeof(sh_sizes[0]))
+
+typedef struct {
+    uint64_t id;
+    bool     ok;
+    uint32_t shrinks, growths, rounds;
+} sh_work;
+
+static int32_t sh_worker(void *arg) {
+    sh_work *w = arg;
+    lc_heap_free(lc_heap_allocate(16).value);   /* a local, for the debug heap's check */
+    uint8_t *live[SH_LIVE] = { 0 };
+    size_t sizes[SH_LIVE] = { 0 };
+    uint64_t tags[SH_LIVE] = { 0 };
+    uint64_t random = UINT64_C(0x9E3779B97F4A7C15) * (w->id + 7);
+    int64_t start = lc_time_start_timer();
+    w->ok = true;
+    uint32_t round = 0;
+    for (; round < SH_ROUNDS; round++) {
+        if (round % 64 == 0 && lc_time_elapsed_milliseconds(start) > SH_BUDGET_MS) break;
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        uint32_t slot = round % SH_LIVE;
+        uint64_t tag = w->id << 32 | round;
+        uint8_t *p = live[slot];
+        size_t size = sizes[slot];
+        if (p != NULL && !ct_tagged(p, size, tags[slot])) w->ok = false;
+        uint32_t step = (uint32_t)(random >> 32) % 3;
+        if (p != NULL && step == 0 && size > 4081) {
+            /* A shrink to a size still large, at least a byte smaller. */
+            size_t to = 4081 + (size_t)(random % (size - 4081));
+            lc_result_ptr r = lc_heap_reallocate(p, to);
+            if (lc_ptr_is_err(r)) {
+                w->ok = false;
+                continue;
+            }
+            uint64_t head;
+            lc_bytes_copy(&head, r.value, sizeof(head));
+            if (head != tags[slot]) w->ok = false;
+            live[slot] = r.value;
+            sizes[slot] = to;
+            w->shrinks++;
+        } else if (p != NULL && step == 1 && size < SH_TOP) {
+            /* A growth, at most to twice the size, in place or moved. */
+            size_t to = size + 1 + (size_t)(random % size);
+            if (to > SH_TOP) to = SH_TOP;
+            lc_result_ptr r = lc_heap_reallocate(p, to);
+            if (lc_ptr_is_err(r)) {
+                w->ok = false;
+                continue;
+            }
+            if (!ct_tagged(r.value, size, tags[slot])) w->ok = false;
+            live[slot] = r.value;
+            sizes[slot] = to;
+            w->growths++;
+        } else {
+            lc_heap_free(p);
+            sizes[slot] = sh_sizes[random % SH_SIZES];
+            lc_result_ptr r = lc_heap_allocate(sizes[slot]);
+            live[slot] = lc_ptr_is_ok(r) ? r.value : NULL;
+            if (live[slot] == NULL) {
+                w->ok = false;
+                continue;
+            }
+        }
+        tags[slot] = tag;
+        ct_tag(live[slot], sizes[slot], tag);
+    }
+    w->rounds = round;
+    for (uint32_t slot = 0; slot < SH_LIVE; slot++) {
+        if (live[slot] == NULL) continue;
+        if (!ct_tagged(live[slot], sizes[slot], tags[slot])) w->ok = false;
+        lc_heap_free(live[slot]);
+    }
+    return 0;
+}
+
+static void test_heap_large_shrink_threads_at_once(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+#if LC_STATS
+    lc_heap_stats before;
+    lc_heap_get_stats(&before);
+#endif
+    sh_work work[SH_THREADS];
+    lc_thread threads[SH_THREADS];
+    for (uint32_t i = 0; i < SH_THREADS; i++) {
+        work[i] = (sh_work){ .id = i + 1, .ok = false };
+        TEST_REQUIRE_OK(lc_thread_create(&threads[i], sh_worker, &work[i]));
+    }
+    uint32_t rounds = 0, shrinks = 0, growths = 0;
+    for (uint32_t i = 0; i < SH_THREADS; i++) {
+        lc_thread_join(&threads[i]);
+        rounds += work[i].rounds;
+        shrinks += work[i].shrinks;
+        growths += work[i].growths;
+    }
+    _test_print_text("  ");
+    lc_print_unsigned(TEST_FD, rounds);
+    _test_print_text(" rounds: ");
+    lc_print_unsigned(TEST_FD, shrinks);
+    _test_print_text(" shrinks, ");
+    lc_print_unsigned(TEST_FD, growths);
+    _test_print_text(" growths\n");
+    for (uint32_t i = 0; i < SH_THREADS; i++) TEST_ASSERT(work[i].ok);
+    TEST_ASSERT(shrinks > 0 && growths > 0);
+    TEST_ASSERT(cache_count() <= (uint64_t)CACHE_ENTRIES);
+    TEST_ASSERT(lc_heap_trim(0) <= CACHE_BYTES_MAX);
+#if LC_STATS
+    lc_heap_stats after;
+    lc_heap_get_stats(&after);
+    TEST_ASSERT_EQ(after.active_bytes, before.active_bytes);
+    TEST_ASSERT_EQ(after.active_allocations, before.active_allocations);
+    TEST_ASSERT(after.peak_active_bytes >= after.active_bytes);
+#endif
+}
+
+/* The statistics of a resize in place: a growth counts its bytes as
+ * allocated and raises the peak with them, as an allocation does
+ * (HEAP-stats-peak); a shrink counts its bytes as freed, a large one's
+ * too, whose tail goes back, and leaves the peak where it was. */
+static void test_heap_stats_of_a_resize_in_place(void) {
+    give_back_start();
+    lc_heap_reset_stats();
+#if LC_STATS
+    lc_heap_stats s0, s;
+    lc_heap_get_stats(&s0);
+    TEST_ASSERT_EQ(s0.peak_active_bytes, s0.active_bytes);
+#endif
+    uint8_t *a = lc_heap_allocate(17).value;
+    TEST_REQUIRE_NOT_NULL(a);
+    lc_result_ptr r = lc_heap_reallocate(a, 32);   /* in its 48-byte block */
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_REQUIRE(r.value == a);
+#if LC_STATS
+    lc_heap_get_stats(&s);
+    TEST_ASSERT_EQ(s.active_bytes, s0.active_bytes + 32);
+    TEST_ASSERT_EQ(s.peak_active_bytes, s.active_bytes);
+    TEST_ASSERT_EQ(s.total_bytes_allocated, (uint64_t)32);
+#endif
+    r = lc_heap_reallocate(a, 20);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_REQUIRE(r.value == a);
+#if LC_STATS
+    lc_heap_get_stats(&s);
+    TEST_ASSERT_EQ(s.active_bytes, s0.active_bytes + 20);
+    TEST_ASSERT_EQ(s.peak_active_bytes, s0.active_bytes + 32);
+    TEST_ASSERT_EQ(s.total_bytes_freed, (uint64_t)12);
+#endif
+    uint8_t *b = lc_heap_allocate(SHRINK_MIB).value;
+    TEST_REQUIRE_NOT_NULL(b);
+    r = lc_heap_reallocate(b, SHRINK_MIB + 2000);   /* in its last page */
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_REQUIRE(r.value == b);
+#if LC_STATS
+    lc_heap_get_stats(&s);
+    TEST_ASSERT_EQ(s.active_bytes, s0.active_bytes + 20 + SHRINK_MIB + 2000);
+    TEST_ASSERT_EQ(s.peak_active_bytes, s.active_bytes);
+#endif
+    r = lc_heap_reallocate(b, 100 * SHRINK_KIB);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_REQUIRE(r.value == b);
+#if LC_STATS
+    lc_heap_get_stats(&s);
+    TEST_ASSERT_EQ(s.active_bytes, s0.active_bytes + 20 + 100 * SHRINK_KIB);
+    TEST_ASSERT_EQ(s.peak_active_bytes, s0.active_bytes + 20 + SHRINK_MIB + 2000);
+    TEST_ASSERT_EQ(s.total_bytes_freed, (uint64_t)12 + SHRINK_MIB + 2000 - 100 * SHRINK_KIB);
+#endif
+    lc_heap_free(b);
+    lc_heap_free(a);
+#if LC_STATS
+    lc_heap_get_stats(&s);
+    TEST_ASSERT_EQ(s.active_bytes, s0.active_bytes);
+#endif
+}
+
+#ifdef LC_FAULTINJECT
+/* A shrink whose munmap of the tail fails, as one can that would split a
+ * mapping the kernel merged with its neighbour past vm.max_map_count,
+ * keeps the block whole: it still has every byte, grows in place to all
+ * of its mapping again, and its free gives the cache the whole mapping. */
+static void test_heap_large_shrink_whose_munmap_fails_keeps_the_block(void) {
+    give_back_start();
+    TEST_REQUIRE_EQ(cache_count(), (uint64_t)0);
+    size_t from = SHRINK_MIB, to = 100 * SHRINK_KIB;
+    uint8_t *p = shrink_block(from, 10);
+    TEST_REQUIRE_NOT_NULL(p);
+    lc_fault_rule rule = { .nr = SYS_munmap, .nth = 1, .count = 1, .error = LC_ERR_NOMEM };
+    lc_result armed = lc_fault_arm(&rule);
+    TEST_REQUIRE_OK(armed);
+    lc_result_ptr r = lc_heap_reallocate(p, to);
+    uint64_t hits = lc_fault_hits(armed.value);
+    lc_fault_reset();
+    TEST_ASSERT_EQ(hits, (uint64_t)1);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == p);
+    TEST_ASSERT(shrink_filled(p, from, 10));   /* past the 100 KiB too */
+    TEST_ASSERT_EQ(p[from - 1], (uint8_t)~10);
+    r = lc_heap_reallocate(p, shrink_mapped(from) - CACHE_PREFIX);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == p);
+    lc_heap_free(p);
+    TEST_ASSERT_EQ(lc_heap_trim(0), shrink_mapped(from));
+}
+#endif
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -3400,6 +3904,20 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_heap_collect_and_trim_in_the_child_of_a_fork);
     TEST_RUN(test_heap_collect_and_trim_after_exited_threads);
     TEST_RUN(test_heap_collect_and_trim_while_threads_allocate_and_free);
+
+    /* A large block shrunk in place gives back the tail of its mapping,
+     * and the statistics of a resize in place */
+    TEST_RUN(test_heap_large_shrink_gives_back_the_tail);
+    TEST_RUN(test_heap_large_shrunk_block_grows_in_place_only_within_its_pages);
+    TEST_RUN(test_heap_large_shrunk_block_goes_to_the_cache_by_its_pages);
+    TEST_RUN(test_heap_trim_counts_a_shrunk_mapping_by_its_pages);
+    TEST_RUN(test_heap_large_shrink_gives_back_a_tail_of_64_kib_or_a_quarter);
+    TEST_RUN(test_heap_large_shrink_in_the_child_of_a_fork);
+    TEST_RUN(test_heap_large_shrink_threads_at_once);
+    TEST_RUN(test_heap_stats_of_a_resize_in_place);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_heap_large_shrink_whose_munmap_fails_keeps_the_block);
+#endif
 
     return test_main();
 }

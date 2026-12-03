@@ -25,15 +25,34 @@ typedef struct {
 /*
  * Large (mmap-backed) blocks prefix the standard header with the mapping's true
  * page count. The large-block cache can hand out a mapping of up to
- * LARGE_CACHE_FIT times the pages the request needs, and a reallocation in
- * place keeps the mapping it has, so the page count must travel with the
- * block itself — recomputing it
+ * LARGE_CACHE_FIT times the pages the request needs, a reallocation that
+ * grows in place keeps the mapping it has, and one that shrinks in place
+ * may give back the mapping's tail (heap_shrink_large), so the page count
+ * must travel with the block itself — recomputing it
  * from the requested size would under-count and leak the tail pages on free.
+ * The count is in LC_PAGE_SIZE pages, whatever the kernel's page size: the
+ * kernel rounds a mapping up to its own pages, and its munmap of a length
+ * so counted rounds up to them too.
  * The prefix is padded to 16 bytes so the returned pointer keeps the heap's
  * 16-byte alignment (block is page-aligned; block + LARGE_HEADER_SIZE stays so).
  */
 #define LARGE_PREHEADER_SIZE ((size_t)16)
 #define LARGE_HEADER_SIZE    (LARGE_PREHEADER_SIZE + HEADER_SIZE)
+
+/*
+ * A large block shrunk in place to a size that is still large gives back
+ * the tail of its mapping that it no longer needs, in whole pages of the
+ * kernel's (lc_runtime_page_size(): 4, 16 or 64 KiB), when that tail is
+ * at least LARGE_SHRINK_MIN bytes, 64 KiB, or at least a quarter of the
+ * mapping, 1 / LARGE_SHRINK_SHARE: so a 512 MiB buffer shrunk to 8 KiB
+ * keeps 12 KiB mapped, where it kept all 512 MiB resident
+ * (HEAP-large-shrink). A shrink that would give back less stays as it is,
+ * as a munmap costs more than the few pages it would return. A shrink to
+ * a small size moves the block to the small allocator, as it always has
+ * (see lc_heap_reallocate).
+ */
+#define LARGE_SHRINK_MIN   ((size_t)64 << 10)
+#define LARGE_SHRINK_SHARE 4
 
 /*
  * Debug safety checks — enabled when LC_HEAP_DEBUG is defined.
@@ -449,7 +468,8 @@ typedef struct lc_free_node {
  * the hooks release the others quietly (heap_lock_release_quiet) and wake
  * their sleepers once heap_global_unlock has returned. A large block is
  * mapped with no lock held, a mapping that a free will not put in
- * the large-block cache is unmapped with none taken (heap_free_large), and
+ * the large-block cache is unmapped with none taken (heap_free_large), as
+ * is the tail that a shrink in place gives back (heap_shrink_large), and
  * one that a free evicts from the cache is unmapped once large_cache_lock
  * is released (large_cache_put_evicting). An evicted mapping is the
  * freeing thread's alone from the release on, as a block it holds is: the
@@ -629,22 +649,24 @@ static _Atomic(uint64_t) stat_large_allocs = 0;
 static _Atomic(uint64_t) stat_large_cache_hits = 0;
 static _Atomic(uint64_t) stat_pages_reclaimed = 0;
 
+/* Raises *peak to `value`, which this thread's add has just made its
+ * count, when the peak is below that: a relaxed compare-and-swap loop, as
+ * other threads may raise it at once. */
+static inline void stat_raise_peak(_Atomic(uint64_t) *peak, uint64_t value) {
+    uint64_t seen = atomic_load_explicit(peak, memory_order_relaxed);
+    while (value > seen) {
+        if (atomic_compare_exchange_weak_explicit(peak, &seen, value,
+                memory_order_relaxed, memory_order_relaxed)) break;
+    }
+}
+
 static void stat_track_alloc(size_t size) {
     atomic_fetch_add_explicit(&stat_total_allocs, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&stat_total_bytes_allocated, size, memory_order_relaxed);
     uint64_t active = atomic_fetch_add_explicit(&stat_active_allocs, 1, memory_order_relaxed) + 1;
     uint64_t bytes = atomic_fetch_add_explicit(&stat_active_bytes, size, memory_order_relaxed) + size;
-    /* Update peaks (relaxed compare-exchange loop) */
-    uint64_t peak = atomic_load_explicit(&stat_peak_allocs, memory_order_relaxed);
-    while (active > peak) {
-        if (atomic_compare_exchange_weak_explicit(&stat_peak_allocs, &peak, active,
-                memory_order_relaxed, memory_order_relaxed)) break;
-    }
-    peak = atomic_load_explicit(&stat_peak_bytes, memory_order_relaxed);
-    while (bytes > peak) {
-        if (atomic_compare_exchange_weak_explicit(&stat_peak_bytes, &peak, bytes,
-                memory_order_relaxed, memory_order_relaxed)) break;
-    }
+    stat_raise_peak(&stat_peak_allocs, active);
+    stat_raise_peak(&stat_peak_bytes, bytes);
 }
 
 static void stat_track_free(size_t size) {
@@ -653,14 +675,37 @@ static void stat_track_free(size_t size) {
     atomic_fetch_sub_explicit(&stat_active_allocs, 1, memory_order_relaxed);
     atomic_fetch_sub_explicit(&stat_active_bytes, size, memory_order_relaxed);
 }
+
+/* A block grown in place by `delta` bytes: its bytes count as allocated,
+ * and the peak of the active bytes rises with them, as at an allocation
+ * (HEAP-stats-peak: the peak read below active_bytes after such growth). */
+static void stat_track_grow(size_t delta) {
+    atomic_fetch_add_explicit(&stat_total_bytes_allocated, delta, memory_order_relaxed);
+    uint64_t bytes = atomic_fetch_add_explicit(&stat_active_bytes, delta, memory_order_relaxed) + delta;
+    stat_raise_peak(&stat_peak_bytes, bytes);
+}
+
+/* A block shrunk in place by `delta` bytes: they count as freed. */
+static void stat_track_shrink(size_t delta) {
+    atomic_fetch_add_explicit(&stat_total_bytes_freed, delta, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&stat_active_bytes, delta, memory_order_relaxed);
+}
 static inline void stat_track_page_reclaim(void) {
     atomic_fetch_add_explicit(&stat_pages_reclaimed, 1, memory_order_relaxed);
 }
 #else
 static inline void stat_track_alloc(size_t size) { (void)size; }
 static inline void stat_track_free(size_t size)  { (void)size; }
+static inline void stat_track_grow(size_t delta)  { (void)delta; }
+static inline void stat_track_shrink(size_t delta) { (void)delta; }
 static inline void stat_track_page_reclaim(void) {}
 #endif
+
+/* A block resized in place from `old_size` bytes to `new_size`. */
+static inline void stat_track_resize(size_t old_size, size_t new_size) {
+    if (new_size > old_size) stat_track_grow(new_size - old_size);
+    else stat_track_shrink(old_size - new_size);
+}
 
 /* --- Helpers --- */
 
@@ -2404,6 +2449,50 @@ static void heap_free_large(lc_heap_header *header) {
 }
 
 /*
+ * The large path of a shrink in place: the block whose mapping starts at
+ * `block` now holds `new_size` bytes, a size still large. The pages it
+ * needs for them, rounded up to the kernel's page size, stay mapped; the
+ * rest of the mapping, its tail, is unmapped when it is at least
+ * LARGE_SHRINK_MIN bytes or a quarter of the mapping, and the prefix then
+ * records the pages that stay. So the block's free, which puts its
+ * mapping in the large-block cache by that count, the cache's entries and
+ * byte total, a later reallocation, which grows in place only within those
+ * pages, and lc_heap_trim all see the mapping as it is now.
+ *
+ * The mapping is counted from the prefix's pages rounded up to the
+ * kernel's page, as the kernel mapped it: on a kernel of 16 or 64 KiB
+ * pages a count of 4 KiB pages can fall short of the mapping's end, and the
+ * munmap of a length so counted rounds up to the same end. The pages kept
+ * end on a page of the kernel's, as munmap needs its address to, and are
+ * a whole number of LC_PAGE_SIZE pages, as it is a multiple of them.
+ *
+ * No heap lock is taken: the block is the caller's own, as at its free,
+ * and no other thread may touch it, nor the cache, which does not hold it,
+ * so the munmap needs none (see No system call under a heap lock). A
+ * munmap that fails, as one can that would split a mapping that the
+ * kernel merged with a neighbour, beyond vm.max_map_count, leaves the
+ * block whole, its prefix with the count it had, so that its free gives
+ * back the whole mapping as before. Out of line, so that its code stays
+ * out of lc_heap_reallocate's in-place paths, but not cold: a large shrink
+ * is an ordinary path, not an error.
+ */
+[[gnu::noinline]]
+static void heap_shrink_large(uint8_t *block, size_t new_size) {
+    size_t page = lc_runtime_page_size();
+    /* A page size that is not a power of two and a multiple of
+     * LC_PAGE_SIZE, which no kernel gives, keeps the whole mapping rather
+     * than guess. */
+    if (page % LC_PAGE_SIZE != 0 || (page & (page - 1)) != 0) return;
+    size_t mapped = (*(size_t *)block * LC_PAGE_SIZE + page - 1) & ~(page - 1);
+    size_t keep = (new_size + LARGE_HEADER_SIZE + page - 1) & ~(page - 1);
+    if (keep >= mapped) return;
+    size_t tail = mapped - keep;
+    if (tail < LARGE_SHRINK_MIN && tail < mapped / LARGE_SHRINK_SHARE) return;
+    if (heap_unmap(block + keep, tail) != 0) return;
+    *(size_t *)block = keep / LC_PAGE_SIZE;
+}
+
+/*
  * A page for an allocation of `bucket` whose walk found no free block in
  * the thread's list, and so moved every page of it to the full list: once
  * the collect list is applied (heap_collect), the head of the class's list,
@@ -2608,16 +2697,8 @@ lc_result_ptr lc_heap_reallocate(void *ptr, size_t new_size) {
     if (header->bucket != BUCKET_LARGE) {
         size_t usable = bucket_usable_size(header->bucket);
         if (new_size <= usable) {
-#if LC_STATS
-            /* Adjust active bytes for the size change */
-            if (new_size > old_size) {
-                atomic_fetch_add_explicit(&stat_active_bytes, new_size - old_size, memory_order_relaxed);
-                atomic_fetch_add_explicit(&stat_total_bytes_allocated, new_size - old_size, memory_order_relaxed);
-            } else {
-                atomic_fetch_sub_explicit(&stat_active_bytes, old_size - new_size, memory_order_relaxed);
-                atomic_fetch_add_explicit(&stat_total_bytes_freed, old_size - new_size, memory_order_relaxed);
-            }
-#endif
+            /* Growth in place raises the peak too (stat_track_grow). */
+            stat_track_resize(old_size, new_size);
             header->size = new_size;
             return lc_ok_ptr(ptr);
         }
@@ -2625,22 +2706,25 @@ lc_result_ptr lc_heap_reallocate(void *ptr, size_t new_size) {
 
     /* Large block: resize in place when the new size still belongs to the large
      * class and fits the mapping's capacity — avoids an mmap + copy + munmap for
-     * a large-to-large shrink (or a grow that still fits). A shrink into the
-     * small-class range falls through to allocate-and-copy, reclaiming memory. */
+     * a large-to-large shrink (or a grow that still fits). A shrink gives back
+     * the tail of the mapping that the block no longer needs, when it is large
+     * enough to be worth a munmap (heap_shrink_large).
+     *
+     * A shrink into the small-class range falls through to allocate-and-copy:
+     * the block moves to a slab, where it takes 32 to 4096 bytes beside other
+     * blocks, for a copy of at most 4080 bytes, and its mapping goes to the
+     * large-block cache, or back to the kernel when it is over 32 MiB, as a
+     * free's does. Kept in place it would cost a munmap of all but its first
+     * pages, and still hold a mapping of its own: 8 KiB, or a whole 16 or
+     * 64 KiB page of the kernel's, for each such block, an entry of the cache
+     * at its free, and a large path for each of its frees and reallocations. */
     if (header->bucket == BUCKET_LARGE) {
         uint8_t *block = (uint8_t *)header - LARGE_PREHEADER_SIZE;
         size_t block_pages = *(size_t *)block;
         size_t capacity = block_pages * LC_PAGE_SIZE - LARGE_HEADER_SIZE;
         if (new_size <= capacity && find_bucket(new_size) == BUCKET_LARGE) {
-#if LC_STATS
-            if (new_size > old_size) {
-                atomic_fetch_add_explicit(&stat_active_bytes, new_size - old_size, memory_order_relaxed);
-                atomic_fetch_add_explicit(&stat_total_bytes_allocated, new_size - old_size, memory_order_relaxed);
-            } else {
-                atomic_fetch_sub_explicit(&stat_active_bytes, old_size - new_size, memory_order_relaxed);
-                atomic_fetch_add_explicit(&stat_total_bytes_freed, old_size - new_size, memory_order_relaxed);
-            }
-#endif
+            stat_track_resize(old_size, new_size);
+            if (new_size < old_size) heap_shrink_large(block, new_size);
             header->size = new_size;
             return lc_ok_ptr(ptr);
         }

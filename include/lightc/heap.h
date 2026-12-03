@@ -11,6 +11,8 @@
  * frees. Large allocations: a dedicated mmap. One of at most 32 MiB is kept
  * on free in a small reuse cache, of at most 16 mappings and 64 MiB, and
  * taken by a request it fits within twice; a larger one is unmapped at once.
+ * One shrunk in place gives back the tail of its mapping that it no longer
+ * needs, at the shrink.
  * Every allocation is 16-byte aligned.
  *
  * Each allocation has a hidden 16-byte header storing its size class, so
@@ -41,7 +43,10 @@ lc_result_ptr lc_heap_allocate(size_t size);
 [[nodiscard, gnu::hot]]
 lc_result_ptr lc_heap_allocate_zeroed(size_t size);
 
-/* Resize an allocation. On failure, original is untouched. */
+/* Resize an allocation. On failure, original is untouched. A large block
+ * shrunk in place to a size still large gives back the tail of its
+ * mapping, in whole pages of the kernel's, when that is at least 64 KiB or
+ * a quarter of the mapping. */
 [[nodiscard, gnu::hot]]
 lc_result_ptr lc_heap_reallocate(void *ptr, size_t new_size);
 
@@ -106,7 +111,7 @@ typedef struct {
 
     /* Peak */
     uint64_t peak_active_allocations; /* max active_allocations ever seen */
-    uint64_t peak_active_bytes;       /* max active_bytes ever seen */
+    uint64_t peak_active_bytes;       /* max active_bytes ever seen, growth in place too */
 
     /* Large allocation tracking */
     uint64_t large_allocations;       /* total large (mmap) allocations */
