@@ -1,0 +1,257 @@
+name: Nightly torture
+
+# Each night, the torture programs of ninja torture, on x86_64 and on a
+# native arm64 runner, in release and in debug: tests/torture_sync.c for an
+# hour, which runs lc_spinlock, lc_mutex, lc_condvar, lc_rwlock, lc_barrier
+# and lc_once from up to four threads under invariant checks, with a
+# watchdog that fails a round in which no thread moves for 10 s, as after
+# a lost wake-up; then the four heap lifecycle programs for ten minutes
+# each, which hand blocks between threads, start and join thousands of
+# threads, fork beside threads that hold the heap's locks, and clone
+# children that share the memory, with the guards of tests/heap_policy.h
+# that apply. A job fails on a hang, a breach of an invariant or of a
+# guard, a crash, or a test that skips: on these runners every test runs.
+# No qemu here: qemu-user runs a guest's threads on the host's, but cannot
+# show the reorderings that arm64's weak memory allows, which is what the
+# native arm64 runner is for. tests/torture.h says how the programs take
+# their time from LIGHTC_TORTURE_SECONDS.
+#
+# Which commit it tests. GitHub runs a scheduled workflow, and offers
+# workflow_dispatch, only from the default branch, main, and the soak is of
+# a release candidate, which can be on another branch. So a copy of this
+# file on main runs each night, and its first job picks the commit, which
+# the other jobs check out and test:
+#
+#   - a push: the pushed commit, when it has tests/torture_sync.c; a push
+#     to main or a *-pre branch that changes the primitives, the heap, the
+#     fork and clone paths or the programs runs this, as the commit that
+#     adds this file does. A pushed commit without the programs, such as
+#     the commit that lands this copy on main before the release merges,
+#     is tested as a scheduled run is;
+#   - workflow_dispatch: the run's ref input, when it is given;
+#   - otherwise the repository variable TORTURE_REF, when it is set: a
+#     tag, a branch or a commit, such as v0.2.0-rc4 or 0.2.0-pre;
+#   - otherwise the newest tag, in version order, that matches the
+#     repository variable TORTURE_TAGS, or v*-rc* when it is not set: the
+#     newest release candidate.
+#
+# A commit picked that has no tests/torture_sync.c fails the run, saying
+# so. The jobs build the picked commit's tree and run its programs, so the
+# steps below use only what every tree with tests/torture_sync.c has.
+#
+# A scheduled run takes an hour for torture_sync and ten minutes for each
+# lifecycle program; a dispatched or pushed one ten minutes and two, unless
+# a dispatch's inputs say otherwise. LIGHTC_TORTURE_SEED fixes the seed of
+# torture_sync's rounds, which the log prints: give it as the seed input to
+# repeat a failed night's shapes of rounds.
+on:
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'The tag, branch or commit to test; empty for TORTURE_REF, or the newest tag matching TORTURE_TAGS'
+        required: false
+        default: ''
+      sync_seconds:
+        description: 'Seconds of tests/torture_sync.c'
+        required: false
+        default: '600'
+      lifecycle_seconds:
+        description: 'Seconds of each heap lifecycle program'
+        required: false
+        default: '120'
+      seed:
+        description: 'LIGHTC_TORTURE_SEED of torture_sync; empty for one from the clock'
+        required: false
+        default: ''
+  push:
+    branches: [main, '*-pre']
+    paths:
+      - '.github/workflows/torture.yml'
+      - 'tests/torture_sync.c'
+      - 'tests/torture.h'
+      - 'tests/stress_heap_handoff.c'
+      - 'tests/stress_thread_exit.c'
+      - 'tests/stress_fork_locks.c'
+      - 'tests/stress_clone_vm.c'
+      - 'tests/heap_policy.h'
+      - 'src/thread.c'
+      - 'src/thread_internal.h'
+      - 'include/lightc/thread.h'
+      - 'src/heap.c'
+      - 'include/lightc/heap.h'
+      - 'src/process.c'
+      - 'arch/*/thread.S'
+      - 'arch/*/clone.S'
+
+permissions:
+  contents: read
+
+# A newer run of the same branch takes the place of one still going.
+concurrency:
+  group: torture-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The commit to test, as the comment at the top says, from the repository's
+  # whole history and tags.
+  pick:
+    name: pick the commit to test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pick the commit
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          VAR_REF: ${{ vars.TORTURE_REF }}
+          VAR_TAGS: ${{ vars.TORTURE_TAGS }}
+        run: |
+          # A tag, a commit or a branch of origin.
+          resolve() {
+            git rev-parse --verify -q "$1^{commit}" || git rev-parse --verify -q "refs/remotes/origin/$1^{commit}"
+          }
+          ref= why=
+          if [ "$EVENT" = push ]; then
+            if git cat-file -e "$GITHUB_SHA:tests/torture_sync.c" 2>/dev/null; then
+              ref=$GITHUB_SHA why="the pushed commit"
+            else
+              echo "The pushed commit has no tests/torture_sync.c: picking as a scheduled run does."
+            fi
+          fi
+          if [ -z "$ref" ] && [ -n "$INPUT_REF" ]; then
+            ref=$INPUT_REF why="the ref input of the run"
+          fi
+          if [ -z "$ref" ] && [ -n "$VAR_REF" ]; then
+            ref=$VAR_REF why="the repository variable TORTURE_REF"
+          fi
+          if [ -z "$ref" ]; then
+            pattern=${VAR_TAGS:-'v*-rc*'}
+            ref=$(git tag -l "$pattern" --sort=-version:refname | head -n 1)
+            why="the newest tag matching $pattern"
+            if [ -z "$ref" ]; then
+              echo "::error title=No commit to test::No tag matches $pattern, and neither the ref input nor TORTURE_REF is set."
+              exit 1
+            fi
+          fi
+          if ! sha=$(resolve "$ref"); then
+            echo "::error title=No commit to test::$ref ($why) is no tag, commit or branch of this repository."
+            exit 1
+          fi
+          if ! git cat-file -e "$sha:tests/torture_sync.c" 2>/dev/null; then
+            echo "::error title=No torture programs::$ref ($why), commit $sha, has no tests/torture_sync.c."
+            exit 1
+          fi
+          echo "Testing $ref ($why): $(git log -1 --format='%H %s' "$sha")"
+          echo "::notice title=Commit tested::$ref ($why), $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  # The programs on each arch and in each mode. Release is what programs
+  # link, with the compiler's reorderings of -O2; debug runs at -O0 with
+  # the library's checks and the heap's statistics and debug counters,
+  # which the lifecycle programs' checks of blocks and pages in use read.
+  # The limits leave room for the builds, a test that runs on to its own
+  # limit, and a runner half as fast.
+  torture:
+    name: torture ${{ matrix.arch }} ${{ matrix.mode }}
+    needs: pick
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        mode: [release, debug]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      SYNC_SECONDS: ${{ inputs.sync_seconds || (github.event_name == 'schedule' && '3600' || '600') }}
+      LIFECYCLE_SECONDS: ${{ inputs.lifecycle_seconds || (github.event_name == 'schedule' && '600' || '120') }}
+      LIGHTC_TORTURE_SEED: ${{ inputs.seed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pick.outputs.sha }}
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc
+      # What a failure can depend on: the kernel, the compiler, and the CPU,
+      # its count and its features.
+      - name: Describe the runner
+        run: |
+          uname -a
+          gcc --version | head -n 1
+          echo "online CPUs: $(nproc)"
+          lscpu
+          git log -1 --format='Testing %H %s'
+      - name: Build
+        run: |
+          ./configure ${{ matrix.mode }}
+          grep -qx 'arch = ${{ matrix.arch }}' build.ninja
+          ninja
+          ninja build/torture_sync build/stress_heap_handoff build/stress_thread_exit build/stress_fork_locks build/stress_clone_vm
+      # As in the jobs of build.yml: thread ids wrap at 32768, so the
+      # thousands of threads the lifecycle programs start take the ids of
+      # exited threads, and with them the heap locals that CLONE_VM children
+      # left behind, as the heap allows.
+      - name: Wrap thread ids at 32768
+        run: sudo sysctl -w kernel.pid_max=32768
+      # Each test of torture_sync has a limit of its share of the run, a
+      # sixth, plus 40 s, and tests/run.sh one of the whole run plus 600 s.
+      - name: Run torture_sync
+        id: sync
+        run: |
+          set -o pipefail
+          echo "LIGHTC_TORTURE_SECONDS=$SYNC_SECONDS"
+          LIGHTC_TORTURE_SECONDS=$SYNC_SECONDS LIGHTC_TEST_TIMEOUT=$((SYNC_SECONDS + 600)) \
+              sh tests/run.sh build/torture_sync 2>&1 | tee build/torture.log
+      # Each program repeats its tests until LIFECYCLE_SECONDS have passed,
+      # and the pass going on then ends, in at most two minutes a test.
+      - name: Run the heap lifecycle programs
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          echo "LIGHTC_TORTURE_SECONDS=$LIFECYCLE_SECONDS"
+          LIGHTC_TORTURE_SECONDS=$LIFECYCLE_SECONDS LIGHTC_TEST_TIMEOUT=$((LIFECYCLE_SECONDS + 600)) \
+              sh tests/run.sh build/stress_heap_handoff build/stress_thread_exit build/stress_fork_locks build/stress_clone_vm \
+              2>&1 | tee build/lifecycle.log
+      # On a native runner every test runs: a SKIP: line fails the job.
+      - name: Check that no test skipped
+        if: ${{ !cancelled() }}
+        run: |
+          if grep -H -E '^[[:space:]]*SKIP:' build/torture.log build/lifecycle.log; then
+            echo "A test skipped. On this runner every test must run."
+            exit 1
+          fi
+          echo "No test skipped."
+      - name: Upload the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: torture-${{ matrix.arch }}-${{ matrix.mode }}
+          path: |
+            build/torture.log
+            build/lifecycle.log
+          if-no-files-found: warn
+          retention-days: 30
+      # The kernel's report of a program a fault or trap killed, with the
+      # source line of each address in debug (ci/crash-report.sh).
+      - name: Show where crashed programs stopped
+        if: ${{ failure() }}
+        run: sudo dmesg | sh ci/crash-report.sh
+      # Each program that failed, with what its failed tests printed, among
+      # them torture_sync's dump of the primitive's words and each thread's
+      # state, as an error annotation, which anyone can read where the log
+      # needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="${{ matrix.mode }}, ${{ matrix.arch }} torture" sh ci/failures.sh build/torture.log build/lifecycle.log
