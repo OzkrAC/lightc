@@ -6,6 +6,8 @@ lightc is a freestanding C runtime for Linux on x86_64 and aarch64: no libc, and
 
 A program on lightc loads nothing at run time: no NSS or gconv modules, which matters inside a container's root. The child of a raw clone holds no libc state, and a fork duplicates no stdio buffers. So the library and its tests include no libc header and call no libc function. The only headers from outside are the compiler's freestanding ones, such as `<stdint.h>`, `<stddef.h>` and `<stdatomic.h>`.
 
+The one exception is the hosted lane, `./configure hosted`, which builds nothing but the fuzz targets of `tests/fuzz/`, with clang against glibc, under ASan, UBSan and libFuzzer. It compiles the library's sources of format, time, string, containers, the io reader and log formatting unchanged, and links them with `tests/fuzz/shim.c`, which makes the heap glibc's malloc and the system calls its syscall(2); the heap, threads, coroutines, startup, `src/mem.c` and the math stay out. A target may use glibc, for its oracle, such as snprintf or gmtime_r; a source of the library still may not. `ci/fuzz.sh` says how to fuzz a target and how to add one.
+
 ## Look before you write a wrapper
 
 `api/index.md` lists every public function, one row each: its header, signature and purpose, how it reports an error, its layer, the system calls it can make and whether the child of a raw clone can call it. `api/syscalls.tsv` lists the same system calls, one line per function and call, so `grep accept4 api/syscalls.tsv` finds every function that makes accept4. Both are generated, so they are always current, and `test_index` runs the functions of the main headers under a seccomp filter of just those calls, to check them.
@@ -51,6 +53,7 @@ ninja api-check            # check that api/ matches the tree
 ninja math-sweep           # build/math-sweep: the math functions against the host's libm
 CC=aarch64-linux-gnu-gcc ./configure release && ninja all tests   # aarch64 cross build
 ./configure faultinject    # system calls that fail on request, for tests
+./configure hosted && ninja hosted-test   # the fuzz targets, with clang, against glibc, over their corpora
 ```
 
 What `ninja regress` and `ninja test` need of the machine:

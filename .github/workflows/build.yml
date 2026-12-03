@@ -1015,3 +1015,39 @@ jobs:
       - name: Annotate the failures
         if: ${{ failure() }}
         run: CI_LABEL="${{ matrix.mode }}, clang" sh ci/failures.sh build/*.log build/*.diff
+
+  # The hosted lane: the fuzz targets of tests/fuzz/, built with clang
+  # against glibc under ASan, UBSan and libFuzzer (./configure hosted), each
+  # run over its committed corpus once, as ninja hosted-test does. That
+  # takes seconds, and each input of a corpus reached a path of the code
+  # that no other did when fuzzing found it, so a change that breaks one
+  # fails here, on its push, rather than in the night's fuzzing, which
+  # .github/workflows/fuzz.yml does for an hour a target. ci/fuzz.sh
+  # annotates a target that fails with the failure's first line.
+  hosted:
+    name: x86_64 clang hosted (fuzz corpora under ASan and UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v5
+      # clang, and compiler-rt's runtimes, which hold libFuzzer and the
+      # sanitizers.
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+      - name: Build
+        run: |
+          clang --version | head -n 1
+          ./configure hosted
+          ninja
+      - name: Run each target over its corpus
+        run: ninja hosted-test
+      - name: Upload the logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: hosted-logs
+          path: build/fuzz/*.check.log
+          if-no-files-found: warn
+          retention-days: 30

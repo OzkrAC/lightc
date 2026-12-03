@@ -9,6 +9,9 @@
 #   ./configure ubsan        — undefined behavior traps, debug symbols
 #   ./configure faultinject  — system call fault injection and chaos points,
 #                              for tests (see <lightc/fault.h>)
+#   ./configure hosted       — the fuzz targets of tests/fuzz/, built with
+#                              clang against glibc, under ASan, UBSan and
+#                              libFuzzer (see "The hosted lane" below)
 #   ./configure clean        — remove build artifacts
 #
 # Then, in the tree root:
@@ -43,6 +46,13 @@
 # A cross build for aarch64, which also builds the test suites without
 # running them:
 #   CC=aarch64-linux-gnu-gcc ./configure release && ninja all tests
+#
+# The hosted mode builds the fuzz targets and nothing else, with CC when it
+# is a clang with libFuzzer and else with clang:
+#   ./configure hosted && ninja hosted-test
+# ninja builds the targets in build/fuzz/, and ninja hosted-test runs each
+# over its committed corpus, tests/fuzz/corpus/<what>/, as format for
+# diff_format. ci/fuzz.sh says how to fuzz one and how a target is added.
 
 set -e
 
@@ -161,6 +171,22 @@ case "$MODE" in
         STRIP_CMD=""
         DESC="faultinject (system call fault injection and chaos points, debug symbols)"
         ;;
+    # The hosted lane, the one build of the tree against the C library:
+    # clang compiles the library's sources of format, time, string,
+    # containers, the io reader and log formatting, unchanged, against
+    # glibc, with ASan, UBSan and libFuzzer, into the fuzz targets of
+    # tests/fuzz/, which compare them with glibc's snprintf, gmtime_r and
+    # timegm or with a model, and tests/fuzz/shim.c stands in for the heap
+    # and the system calls. Its build.ninja, which the block "The hosted
+    # lane" below writes, has only the targets and ninja hosted-test; the
+    # flags here serve only the checks this script makes before that.
+    hosted)
+        MODE_CFLAGS="$CSTD -O1 -g"
+        MODE_LDFLAGS=""
+        LDSCRIPT="lightc.ld"
+        STRIP_CMD=""
+        DESC="hosted (fuzz targets against glibc, with ASan, UBSan and libFuzzer)"
+        ;;
     clean)
         echo "Cleaning ${BUILDDIR}/"
         rm -rf "$BUILDDIR"
@@ -168,7 +194,7 @@ case "$MODE" in
         ;;
     *)
         echo "Unknown mode: $MODE"
-        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|clean]"
+        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|hosted|clean]"
         exit 1
         ;;
 esac
@@ -445,6 +471,177 @@ if [ "$MODE" = faultinject ]; then
     FAULT_SUITE_EDGES="build \$builddir/test_fault.o: cc_test tests/test_fault.c
 build \$builddir/test_fault: link \$builddir/test_fault.o \$builddir/liblightc.a | \$ldscript
 "
+fi
+
+# --- The hosted lane: ./configure hosted ---
+
+# The hosted mode writes a build.ninja of its own here and stops, as it
+# shares no object, flag or target with the others: the fuzz targets of
+# tests/fuzz/, each a libFuzzer program, and the part of the library they
+# test, built with clang against glibc, under ASan and UBSan with every
+# check fatal (-fno-sanitize-recover=all).
+#
+# That part is the sources of the hosted_source lines below, compiled as
+# they are, and tests/fuzz/shim.c, which maps lc_heap_* to malloc and
+# lc_syscall0 to lc_syscall6 to syscall(2), or to glibc's read, write and
+# writev, whose buffers ASan checks. src/mem.c, the math sources and
+# src/compiler_rt.c stay out, so memcpy, strlen and the other standard
+# names lightc defines are glibc's here, which ASan intercepts, and no name
+# of lightc's clashes with one of glibc's or libm's. The heap, threads,
+# coroutines and the startup stay out too: glibc's start runs the targets.
+#
+# A target is tests/fuzz/NAME.c, where NAME is a word, an underscore and
+# what it tests, as diff_format; its corpus, tests/fuzz/corpus/WHAT/, where
+# WHAT is NAME after its first underscore; and a hosted_target line below,
+# with the link flags of any library it compares with, as in
+# "hosted_target fuzz_inflate -lz". A library source it tests that the lane
+# does not compile yet gets a hosted_source line. ci/fuzz.sh reads the
+# hosted_target lines for the list of targets, which the nightly workflow,
+# .github/workflows/fuzz.yml, fuzzes one by one, and says how to fuzz one,
+# how to make its corpus again and, step by step, how to add a target.
+if [ "$MODE" = hosted ]; then
+    # libFuzzer comes with clang: CC when it links a fuzz target, else
+    # clang. GCC has no -fsanitize=fuzzer.
+    probe_dir="$BUILDDIR/hosted-probe"
+    mkdir -p "$probe_dir"
+    printf '%s\n' '#include <stddef.h>' '#include <stdint.h>' \
+        'int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { (void)data; (void)size; return 0; }' \
+        > "$probe_dir/probe.c"
+    HOSTED_CC=""
+    for try in "$CC" clang; do
+        if $try -fsanitize=fuzzer,address,undefined "$probe_dir/probe.c" -o "$probe_dir/probe" >/dev/null 2>&1; then
+            HOSTED_CC=$try
+            break
+        fi
+    done
+    rm -rf "$probe_dir"
+    if [ -z "$HOSTED_CC" ]; then
+        echo "The hosted mode needs clang with libFuzzer, and neither $CC nor clang links"
+        echo "a program with -fsanitize=fuzzer,address,undefined. On Ubuntu, install clang"
+        echo "and its runtime, as in: apt-get install clang libclang-rt-18-dev"
+        exit 1
+    fi
+    if $HOSTED_CC -std=c23 -x c -E /dev/null >/dev/null 2>&1; then
+        HOSTED_CSTD="-std=c23"
+    else
+        HOSTED_CSTD="-std=c2x"
+    fi
+    HOSTED_CFLAGS="$HOSTED_CSTD -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-sanitize-recover=all -fsanitize=fuzzer-no-link -Iinclude"
+
+    HOSTED_EDGES=""
+    HOSTED_OBJECTS=""
+    HOSTED_TARGETS=""
+    # A library source of the lane: src/$1.c.
+    hosted_source() {
+        if [ ! -f "src/$1.c" ]; then
+            echo "configure: hosted_source $1: there is no src/$1.c"
+            exit 1
+        fi
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/fuzz/lib/$1.o: hosted_cc src/$1.c
+"
+        HOSTED_OBJECTS="$HOSTED_OBJECTS \$builddir/fuzz/lib/$1.o"
+    }
+    # A target: tests/fuzz/$1.c, linked with the link flags after it.
+    hosted_target() {
+        name=$1
+        shift
+        case "$name" in
+            [a-z]*_[a-z0-9]*) ;;
+            *) echo "configure: hosted_target $name: a target's name is a word, an underscore and what it tests, as diff_format"; exit 1 ;;
+        esac
+        if [ ! -f "tests/fuzz/$name.c" ]; then
+            echo "configure: hosted_target $name: there is no tests/fuzz/$name.c"
+            exit 1
+        fi
+        if [ ! -d "tests/fuzz/corpus/${name#*_}" ]; then
+            echo "configure: hosted_target $name: there is no corpus, tests/fuzz/corpus/${name#*_}/"
+            exit 1
+        fi
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/fuzz/obj/$name.o: hosted_cc tests/fuzz/$name.c
+  cflags = \$fuzz_cflags
+build \$builddir/fuzz/$name: hosted_link \$builddir/fuzz/obj/$name.o \$builddir/fuzz/liblightc-hosted.a
+${*:+  libs = $*
+}"
+        HOSTED_TARGETS="$HOSTED_TARGETS \$builddir/fuzz/$name"
+    }
+
+    # The library's sources the lane compiles, one line each.
+    hosted_source format
+    hosted_source time
+    hosted_source string
+    hosted_source containers
+    hosted_source io
+    hosted_source log
+    hosted_source version
+
+    # The targets, one line each. tests/fuzz/<name>.c says what each
+    # compares, with what, and the differences it allows.
+    hosted_target diff_format
+    hosted_target diff_time
+    hosted_target model_hashmap
+    hosted_target fuzz_readline
+
+    cat > build.ninja << EOF
+# lightc — generated by ./configure hosted
+# Mode: ${DESC}
+# Compiler: ${HOSTED_CC}
+#
+# Usage:
+#   ninja              — build the fuzz targets, in \$builddir/fuzz/
+#   ninja hosted-test  — build them and run each over its corpus
+#   ninja clean        — remove build artifacts
+
+cc = ${HOSTED_CC}
+ar = ${AR}
+builddir = ${BUILDDIR}
+
+# cflags compiles the library's sources and the shim, with the math flags
+# every compile of the library takes; fuzz_cflags the targets, which also
+# see tests/fuzz/. Both instrument for libFuzzer, whose main only the link
+# adds.
+cflags = ${HOSTED_CFLAGS} -fno-math-errno -ffp-contract=off${CFLAGS:+ ${CFLAGS}}
+fuzz_cflags = ${HOSTED_CFLAGS} -Itests/fuzz${CFLAGS:+ ${CFLAGS}}
+ldflags = -fsanitize=fuzzer,address,undefined${LDFLAGS:+ ${LDFLAGS}}
+
+rule hosted_cc
+  command = \$cc \$cflags -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  description = CC \$out (hosted)
+
+rule hosted_ar
+  command = rm -f \$out && \$ar rcs \$out \$in
+  description = AR \$out
+
+rule hosted_link
+  command = \$cc \$ldflags \$in \$libs -o \$out
+  description = LINK \$out (hosted)
+
+# ci/fuzz.sh check runs each target over the files of its corpus, once
+# each, and fails when one of them crashes, trips a sanitizer or makes the
+# target report a difference.
+rule fuzz_check
+  command = sh ci/fuzz.sh check \$in
+  description = Running the fuzz targets over their corpora
+  pool = console
+
+rule clean_cmd
+  command = rm -rf \$builddir
+  description = CLEAN
+
+${HOSTED_EDGES}build \$builddir/fuzz/lib/shim.o: hosted_cc tests/fuzz/shim.c
+build \$builddir/fuzz/liblightc-hosted.a: hosted_ar${HOSTED_OBJECTS} \$builddir/fuzz/lib/shim.o
+
+build hosted: phony${HOSTED_TARGETS}
+build all: phony hosted
+build hosted-test: fuzz_check${HOSTED_TARGETS} | ci/fuzz.sh
+default hosted
+
+build clean: clean_cmd
+EOF
+
+    echo "Configured: ${DESC} [${ARCH_DIR}], with ${HOSTED_CC}"
+    echo "Run 'ninja hosted-test' to build the targets and run them over their corpora."
+    exit 0
 fi
 
 # --- Generate build.ninja ---
