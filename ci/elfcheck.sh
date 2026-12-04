@@ -44,9 +44,12 @@
 # object's is. It is told apart by a PT_INTERP header, or by DF_1_PIE in
 # DT_FLAGS_1 for a static PIE, and gets every executable rule: the kernel
 # runs it as a program, and its PT_TLS would get no storage either. lightc
-# builds no PIE (its links pass -static -no-pie, and ci/consumer.sh checks
-# that hello is ET_EXEC), so a PIE here was built some other way and is
-# checked as what it is.
+# builds static PIEs where configure is given --pie, which link with
+# -static-pie and lightc-pie.ld or lightc-tiny-pie.ld, and static
+# executables (ET_EXEC) otherwise; ci/consumer.sh checks that hello built
+# with lightc.pc's libs_pie is a static PIE, and with its Libs, of the kind
+# they link. A PIE with a PT_INTERP was built some other way, and is checked
+# as what it is.
 #
 # A file is checked when it starts with the ELF magic, whatever its name.
 # ELF objects (ET_REL) and core files are skipped, and so are archives and

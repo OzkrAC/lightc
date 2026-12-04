@@ -66,8 +66,14 @@
 #endif
 #pragma weak lc_runtime_init
 
-/* The entry point, which the kernel gives as AT_ENTRY. */
+/* The entry point, which the kernel gives as AT_ENTRY: _start, or in a
+ * static PIE _start_pie (arch/<arch>/start_pie.S), which relocates the
+ * program and goes on as _start. Only a PIE's link has _start_pie: the
+ * weak reference takes no object out of liblightc.a, and is 0 in a static
+ * executable. */
 extern void _start(void);
+[[gnu::weak]] void _start_pie(void);
+#define ENTRY_POINT ((uintptr_t)_start_pie != 0 ? (uintptr_t)_start_pie : (uintptr_t)_start)
 
 static int    main_argc;
 static char **main_argv;
@@ -188,7 +194,7 @@ static void test_env_get_finds_mains_variable(void) {
 }
 
 /* Each entry of /proc/self/auxv is the one lc_auxv_get gives for its type,
- * the first of its type, and AT_ENTRY is _start. */
+ * the first of its type, and AT_ENTRY is the entry point. */
 static void test_auxv_is_the_kernels(void) {
     TEST_REQUIRE(read_proc_auxv());
     TEST_REQUIRE(auxv_pairs > 0);
@@ -202,7 +208,7 @@ static void test_auxv_is_the_kernels(void) {
     TEST_ASSERT_EQ(wrong, (size_t)0);
     lc_result entry = lc_auxv_get(LC_AT_ENTRY);
     TEST_REQUIRE_OK(entry);
-    TEST_ASSERT_EQ((uint64_t)entry.value, (uint64_t)(uintptr_t)_start);
+    TEST_ASSERT_EQ((uint64_t)entry.value, (uint64_t)ENTRY_POINT);
 }
 
 /* No heap.o and no tcb.o: neither the hook nor main's control block is

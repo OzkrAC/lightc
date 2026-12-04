@@ -36,7 +36,11 @@ jobs:
       fail-fast: false
       matrix:
         gcc: [13, 14]
-        mode: [debug, release, tiny, ubsan]
+        # "release --pie" is release with its programs linked as static
+        # PIEs, configure's --pie: each enters at _start_pie, which
+        # relocates it (src/reloc.c), and test_pie checks that two runs
+        # load at different bases.
+        mode: [debug, release, tiny, ubsan, release --pie]
     env:
       CC: gcc-${{ matrix.gcc }}
     steps:
@@ -355,7 +359,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [debug, release]
+        # "debug --pie": debug's programs as static PIEs, as on x86_64.
+        mode: [debug, release, debug --pie]
     steps:
       - uses: actions/checkout@v5
       # lld links the test plugin relr.so: GNU ld 2.42 ignores

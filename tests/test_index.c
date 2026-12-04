@@ -301,26 +301,29 @@ static uintptr_t    data_start, data_end;
 
 /* The writable PT_LOAD of the program, page-aligned, from the program
  * headers of its file. AT_PHDR cannot give them: the kernel sets it only when
- * a PT_LOAD maps the headers, and lightc's linker scripts start the first
- * one after them. The program is static and not PIE, so its addresses are
- * those of the file. */
+ * a PT_LOAD maps the headers, and lightc.ld starts the first one after them.
+ * The addresses are those of the file plus the base the program was loaded
+ * at: AT_ENTRY less the file's e_entry, which is 0 for a static executable
+ * and the kernel's choice for a static PIE. */
 static bool find_data_segment(void) {
     uint8_t *exe = NULL;
     size_t size = 0;
     if (lc_file_read_all("/proc/self/exe", &exe, &size).error) return false;
     bool found = false;
     Elf64_Ehdr eh;
-    if (size >= sizeof eh) {
+    lc_result entry = lc_auxv_get(LC_AT_ENTRY);
+    if (size >= sizeof eh && entry.error == 0) {
         lc_bytes_copy(&eh, exe, sizeof eh);
         uint64_t page = lc_runtime_page_size();
+        uint64_t base = (uint64_t)entry.value - eh.e_entry;
         for (uint64_t i = 0; i < eh.e_phnum && !found; i++) {
             Elf64_Phdr ph;
             uint64_t at = eh.e_phoff + i * sizeof ph;
             if (at > size || size - at < sizeof ph) break;
             lc_bytes_copy(&ph, exe + at, sizeof ph);
             if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_W)) continue;
-            data_start = (uintptr_t)(ph.p_vaddr & ~(page - 1));
-            data_end = (uintptr_t)((ph.p_vaddr + ph.p_memsz + page - 1) & ~(page - 1));
+            data_start = (uintptr_t)((base + ph.p_vaddr) & ~(page - 1));
+            data_end = (uintptr_t)((base + ph.p_vaddr + ph.p_memsz + page - 1) & ~(page - 1));
             found = true;
         }
     }

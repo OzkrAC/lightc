@@ -316,6 +316,9 @@ struct sockaddr {
     X(DT_SYMENT) X(DT_INIT) X(DT_FINI) X(DT_RELACOUNT) X(STB_GLOBAL)        \
     X(STB_WEAK) X(STT_FUNC) X(STT_OBJECT) X(SHN_UNDEF)                      \
     X(PT_TLS) X(PT_GNU_RELRO) X(DT_PLTRELSZ) X(DT_PLTREL) X(DT_JMPREL)      \
+    /* src/kernel.h: a DT_REL table's tags, on which lc_start_relocate      \
+     * stops */                                                             \
+    X(DT_REL) X(DT_RELSZ) X(DT_RELENT)                                      \
     /* src/kernel.h: SA_SIGINFO and siginfo_t's codes, for signal.c */      \
     X(SA_SIGINFO) X(SIGPOLL) X(SI_USER) X(SI_KERNEL) X(SI_TIMER)            \
     X(SI_SIGIO) X(NSIGILL) X(NSIGFPE) X(NSIGSEGV) X(NSIGBUS) X(NSIGTRAP)    \
@@ -963,6 +966,9 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef DT_PLTRELSZ
 #undef DT_PLTREL
 #undef DT_JMPREL
+#undef DT_REL
+#undef DT_RELSZ
+#undef DT_RELENT
 #undef STT_TLS
 #undef SHN_ABS
 #undef DT_VERSYM

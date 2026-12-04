@@ -54,6 +54,7 @@ ninja math-sweep           # build/math-sweep: the math functions against the ho
 CC=aarch64-linux-gnu-gcc ./configure release && ninja all tests   # aarch64 cross build
 ./configure faultinject    # system calls that fail on request, for tests
 ./configure hosted && ninja hosted-test   # the fuzz targets, with clang, against glibc, over their corpora
+./configure release --pie  # any mode, its programs linked as static PIEs (src/reloc.c); --no-pie, or neither: PIE_DEFAULT in configure, no in 0.2.1
 ```
 
 What `ninja regress` and `ninja test` need of the machine:

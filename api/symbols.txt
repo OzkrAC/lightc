@@ -9,6 +9,7 @@ T __trunchfbf2
 T __truncsfbf2
 T __truncsfhf2
 T _start
+T _start_pie
 T ceil
 T ceilf
 T copysignf
@@ -353,6 +354,7 @@ T lc_spinlock_release
 T lc_spinlock_release_quiet
 T lc_spinlock_try_acquire
 T lc_spinlock_wake
+T lc_start_relocate
 T lc_string_compare
 T lc_string_contains
 T lc_string_copy

@@ -49,8 +49,10 @@
  * this to hold.
  *
  * What comes later attaches here. A step that must run before every hook,
- * as a static PIE's relocation of itself, goes first, as a direct call:
- * the hooks read their addresses from the GOT. A hook that needs the
+ * as a static PIE's relocation of itself does, runs before _start: a
+ * static PIE enters at _start_pie (start_pie.S), which relocates the
+ * program, the hooks' GOT entries among them, and goes on as _start, so
+ * that a program that is not a PIE links none of it. A hook that needs the
  * thread pointer, as a stack protector's canary at %fs:0x28 does, goes
  * after lc_tcb_bootstrap_main, or is part of it, and before any hook
  * built with the stack protector; one that reads the auxiliary vector

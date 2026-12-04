@@ -6,6 +6,13 @@
 
 ENTRY(_start)
 
+/* A static PIE links with lightc-tiny-pie.ld, whose entry, _start_pie,
+ * relocates it. Linked with this script, it would enter at _start and run
+ * with nothing relocated, so the link of a PIE, which defines _DYNAMIC,
+ * fails. */
+ASSERT(!DEFINED(_DYNAMIC),
+       "lightc: lightc-tiny.ld links a static executable; a static PIE links with lightc-tiny-pie.ld, which enters at _start_pie")
+
 PHDRS
 {
     text  PT_LOAD FLAGS(5);          /* R+X */

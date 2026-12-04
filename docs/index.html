@@ -104,7 +104,7 @@ A shell `configure` script selects a build mode and writes `build.ninja`; `ninja
 | `ninja bench` | run the benchmarks |
 | `ninja api-check` | check that `api/` is the snapshot of the public API: symbols, declarations, struct layouts, and the index of every function with the system calls it makes (`api/index.md`, `api/syscalls.tsv`) |
 
-The output links statically with lightc's own linker script (`lightc.ld`, or `lightc-tiny.ld` in tiny mode), no-PIE, with no interpreter and no dynamic dependencies. It carries a GNU build ID, a SHA-1 of its contents, which `-Wl,--build-id=sha1` asks for: debug files and crash reports are matched to the build by it.
+The output links statically with lightc's own linker script (`lightc.ld`, or `lightc-tiny.ld` in tiny mode), at fixed addresses (`-static -no-pie`), with no interpreter and no dynamic dependencies. Any mode given `--pie`, as `./configure release --pie`, links static PIEs instead (`-static-pie`, with `lightc-pie.ld` or `lightc-tiny-pie.ld`): no interpreter either, but loaded at a random base, and entered at `_start_pie`, which relocates the program to that base and then goes on as `_start` ([Contracts](contracts.html#linking)). `--no-pie` links static executables whatever the default. In 0.2.1 a static PIE is opt-in; from the release after, every mode but tiny links static PIEs unless given `--no-pie`. It carries a GNU build ID, a SHA-1 of its contents, which `-Wl,--build-id=sha1` asks for: debug files and crash reports are matched to the build by it.
 
 Every source compiles with `-ffunction-sections` and `-fdata-sections`, and every link passes `-Wl,--gc-sections`, so a program keeps only the functions and data that `_start` reaches. `_start` reaches the heap's setup of the thread pointer and the keeping of the startup data through weak references: a program that never allocates links no `heap.o` or `thread.o`, and one that also reads neither the startup data nor the page size and uses no arena links no `memory.o`. The linker scripts keep what a program needs that nothing refers to, such as the build ID and the references to the ABI tag ([Contracts](contracts.html#linking)).
 
@@ -117,7 +117,7 @@ CC=aarch64-linux-gnu-gcc ./configure release
 ninja all tests
 ```
 
-In ubsan mode each undefined behavior check is a trap instruction, so no sanitizer runtime is linked: a program that hits one stops with SIGILL on x86_64 or SIGTRAP on aarch64. The binaries are not stripped, so `addr2line` maps the `ip` or `pc` that the kernel logs for it to the check's source line. ubsan links with `lightc.ld`, and the installed `lightc.pc` is the same in every mode.
+In ubsan mode each undefined behavior check is a trap instruction, so no sanitizer runtime is linked: a program that hits one stops with SIGILL on x86_64 or SIGTRAP on aarch64. The binaries are not stripped, so `addr2line` maps the `ip` or `pc` that the kernel logs for it to the check's source line, less the base the kernel loaded it at for a static PIE, which `ci/crash-report.sh` subtracts. ubsan links with `lightc.ld`, or `lightc-pie.ld` with `--pie`, and the installed `lightc.pc` is the same in every mode.
 
 In faultinject mode, `lc_syscall0` to `lc_syscall6`, `lc_kernel_clone` and the clone that starts a thread are C functions that check a table of fault rules before they make their system call. A rule armed with `lc_fault_arm` fails the Nth call of one system call, and as many after it as it says, with the errno it names, without making it: a test can make mmap fail with ENOMEM, or clone with EAGAIN, and see what the library does then. The mode also compiles chaos points into `lc_spinlock_acquire` and the heap's lock-free remote free, which yield or spin at random once `lc_chaos_seed` seeds them, to make threads interleave in more ways; lightc's thread suites take the seed from `LC_CHAOS` in the environment. `<lightc/fault.h>` declares this API only when `LC_FAULTINJECT` is defined, as the mode defines it, and no other mode compiles any of it, so a release library has none of its symbols.
 
@@ -143,13 +143,21 @@ gcc -ffreestanding -fno-stack-protector -nostdlib -nostartfiles -Iinclude \
     -Wl,--build-id=sha1 -Wl,--gc-sections -o hello
 ```
 
-`ninja install` puts the library, the headers, `lightc.pc` and both linker scripts (in `lib/lightc/`) under `/usr/local`, below `$DESTDIR` if set. pkg-config then gives the same flags, with `-mno-outline-atomics` added on aarch64:
+As a static PIE, with code compiled `-fPIE`, as most distributions' GCC and clang do by default, and entered at `_start_pie`, which `lightc-pie.ld` names and `-e` names whatever script follows:
+
+```sh
+gcc -ffreestanding -fno-stack-protector -fPIE -nostdlib -nostartfiles -Iinclude \
+    hello.c build/liblightc.a -T lightc-pie.ld -static-pie -Wl,-e,_start_pie \
+    -Wl,--build-id=sha1 -Wl,--gc-sections -o hello
+```
+
+`ninja install` puts the library, the headers, `lightc.pc` and the four linker scripts (in `lib/lightc/`) under `/usr/local`, below `$DESTDIR` if set. pkg-config then gives the same flags, with `-mno-outline-atomics` added on aarch64:
 
 ```sh
 gcc $(pkg-config --cflags lightc) hello.c $(pkg-config --libs lightc) -o hello
 ```
 
-The `--libs` flags already pass `-T` with `lightc.ld`. A second `-T` is added to the first, not used in its place, so to link with `lightc-tiny.ld` swap its path in. `pkg-config --variable=ldscript_tiny lightc` prints that path:
+The `--libs` flags are those of a static executable, the variable `libs_nopie`, in 0.2.1, and those of a static PIE, `libs_pie`, from the release after. `pkg-config --variable=libs_pie lightc` gives a static PIE's flags now: `-static-pie`, `-e _start_pie` and `-T` with `lightc-pie.ld` (`ldscript_tiny_pie` names its tiny twin), in place of `--libs`. Its code is compiled `-fPIE`, which `pkg-config --variable=cflags_pie lightc` gives for a compiler that does not by default. The `--cflags` flags give neither `-fPIE` nor `-fPIC`, so a plugin's `-fPIC` holds wherever it is among them. The `--libs` flags already pass `-T` with `lightc.ld`. A second `-T` is added to the first, not used in its place, so to link with `lightc-tiny.ld` swap its path in. `pkg-config --variable=ldscript_tiny lightc` prints that path:
 
 ```sh
 gcc $(pkg-config --cflags lightc) hello.c \

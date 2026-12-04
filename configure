@@ -14,6 +14,15 @@
 #                              libFuzzer (see "The hosted lane" below)
 #   ./configure clean        — remove build artifacts
 #
+# A mode may be given --pie or --no-pie, before or after it, as in
+# ./configure release --pie: --pie links every program as a static PIE
+# (-static-pie, with lightc-pie.ld or lightc-tiny-pie.ld), which the
+# kernel loads at a random base and which relocates itself at its entry,
+# _start_pie (src/reloc.c), and --no-pie as a static executable at a
+# fixed address (-static -no-pie, with lightc.ld or lightc-tiny.ld).
+# Without either, PIE_DEFAULT below decides: no PIE in 0.2.1, a PIE in
+# every mode but tiny from the release after.
+#
 # Then, in the tree root:
 #   ninja                    — build the library and the examples
 #   ninja test               — run the test suites
@@ -38,7 +47,8 @@
 #              as in CC="ccache aarch64-linux-gnu-gcc"), ar, strip and objcopy
 #              for gcc. A prefixed tool that is not installed falls back to
 #              the plain name; set these when that is the wrong tool.
-#   READELF  — the same, for the readelf that checks the math objects.
+#   READELF  — the same, for the readelf that checks the math objects,
+#              reloc.o and the links of a static PIE.
 #   CFLAGS   — added after configure's own C flags, so they can override them.
 #   LDFLAGS  — added after configure's own link flags.
 #   SYSROOT  — passed to every compile and link as --sysroot=$SYSROOT.
@@ -112,7 +122,28 @@ fi
 # references to the ABI tag of <lightc/version.h>, which have done their work
 # once the program has linked.
 
-MODE="${1:-release}"
+# The mode, and --pie or --no-pie, in any order.
+MODE=""
+PIE=""
+for arg in "$@"; do
+    case "$arg" in
+        --pie)    PIE=yes ;;
+        --no-pie) PIE=no ;;
+        -*)
+            echo "Unknown option: $arg"
+            echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|hosted|clean] [--pie|--no-pie]"
+            exit 1
+            ;;
+        *)
+            if [ -n "$MODE" ]; then
+                echo "Two modes: $MODE and $arg"
+                exit 1
+            fi
+            MODE=$arg
+            ;;
+    esac
+done
+MODE=${MODE:-release}
 
 # Flags of the mode's own for the assembler, which takes no C flags. Only
 # faultinject sets them.
@@ -197,10 +228,52 @@ case "$MODE" in
         ;;
     *)
         echo "Unknown mode: $MODE"
-        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|hosted|clean]"
+        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|hosted|clean] [--pie|--no-pie]"
         exit 1
         ;;
 esac
+
+# --- Static PIE or not ---
+
+# Whether programs link as static PIEs when configure is given neither
+# --pie nor --no-pie: PIE_DEFAULT for every mode but tiny, TINY_PIE_DEFAULT
+# for tiny. This is the one place the default is set. lightc.pc's Libs,
+# which ninja install writes the same in every mode, follow PIE_DEFAULT:
+# its libs_pie and libs_nopie give each kind, whichever is the default.
+# A static PIE is opt-in in 0.2.1, and PIE_DEFAULT becomes yes in the
+# release after, so that a program that builds against lightc's Libs has
+# a release to try libs_pie before they become its Libs. TINY_PIE_DEFAULT
+# stays no.
+PIE_DEFAULT=no
+TINY_PIE_DEFAULT=no
+# The hosted lane links its fuzz targets against glibc, with clang's
+# runtimes, never with lightc's startup or linker scripts: --pie means
+# nothing there, so it is refused, and the default does not apply.
+if [ "$MODE" = hosted ]; then
+    if [ "$PIE" = yes ]; then
+        echo "configure: hosted builds the fuzz targets against glibc, which --pie does not apply to"
+        exit 1
+    fi
+    PIE=no
+fi
+if [ -z "$PIE" ]; then
+    case "$MODE" in
+        tiny) PIE=$TINY_PIE_DEFAULT ;;
+        *)    PIE=$PIE_DEFAULT ;;
+    esac
+fi
+# A static PIE: an ET_DYN with no PT_INTERP and DF_1_PIE, linked at 0 with
+# the mode's script's -pie twin, which adds the dynamic section that its
+# relocation reads and maps the ELF header. -static-pie also passes -z
+# text, so a relocation in the text segment fails the link. It enters at
+# _start_pie (arch/<arch>/start_pie.S), which relocates the program and
+# goes on as _start. The PIE scripts name it, and so does -e, as in
+# lightc.pc's libs_pie, where it names it whatever script follows.
+if [ "$PIE" = yes ]; then
+    MODE_LDFLAGS="-static-pie -Wl,-e,_start_pie"
+    LDSCRIPT="${LDSCRIPT%.ld}-pie.ld"
+    DESC="$DESC, static PIE"
+fi
 
 # Every program gets a GNU build ID, a SHA-1 of its contents, which the
 # linker scripts keep: a toolchain that adds one by default may make it of
@@ -272,6 +345,13 @@ COMMON_FLAGS="$COMMON_FLAGS -fno-math-errno -ffp-contract=off"
 # too, as every compile takes these flags. The .S files put each function
 # in a section of their own by hand, where they hold more than one.
 COMMON_FLAGS="$COMMON_FLAGS -ffunction-sections -fdata-sections"
+
+# Position-independent code in every mode, so that one liblightc.a links
+# into a static PIE and into a static executable alike, as the installed
+# lightc.pc offers both. GCC and clang make it by default on most
+# distributions, where this changes nothing; it makes it so where they do
+# not. In a static executable the linker fills the GOT at link time.
+COMMON_FLAGS="$COMMON_FLAGS -fPIE"
 
 # --- The version, and the config.h that ninja install writes ---
 
@@ -384,6 +464,61 @@ rm -f "$BUILDDIR/relr-probe.so"
 if [ "$RELR_LINKER" != lld-link ] && [ -n "$LLD_PATH" ]; then
     rm -f "$BUILDDIR/lld/ld.lld"
     rmdir "$BUILDDIR/lld" 2>/dev/null || true
+fi
+
+# --- A static PIE's relocations ---
+
+# A static PIE's relative relocations are in DT_RELA, 24 bytes each. ld -z
+# pack-relative-relocs would pack them in DT_RELR, 8 bytes for up to 63
+# words, but the programs here have few (x86_64's ld turns most GOT loads
+# into direct references), GNU ld 2.44 warns that it "can't allocate"
+# .relr.dyn in the text segment of the -pie scripts' PHDRS when a program
+# has none, and Ubuntu 24.04's 2.42 does not pack them on aarch64. So the
+# links and lightc.pc's libs_pie leave them in DT_RELA. _start_pie applies
+# DT_RELR too (src/reloc.c), for a program linked with the flag or by lld:
+# test_pie_relr, test_pie linked with it, checks that where CC's linker
+# packs without a warning, as the probe above found.
+PIE_RELR_FLAGS=""
+if [ "$PIE" = yes ] && [ "$RELR_LINKER" = cc ]; then
+    PIE_RELR_FLAGS="-Wl,-z,pack-relative-relocs"
+fi
+
+# tests/test_pie.c checks the suite is what the build links, a static PIE
+# or not, and test_pie_relr, the suite linked with PIE_RELR_FLAGS, that
+# _start_pie applies DT_RELR's bitmaps, where CC's linker packs them.
+PIE_EXPECTED=0
+PIE_RELR_SUITE=""
+PIE_RELR_EDGES=""
+if [ "$PIE" = yes ]; then
+    PIE_EXPECTED=1
+fi
+if [ -n "$PIE_RELR_FLAGS" ]; then
+    PIE_RELR_SUITE=" \$builddir/test_pie_relr"
+    PIE_RELR_EDGES="build \$builddir/test_pie_relr.o: cc_test tests/test_pie.c
+  cflags = \$cflags -DTEST_PIE_EXPECTED=1 -DTEST_PIE_RELR=1
+build \$builddir/test_pie_relr: link \$builddir/test_pie_relr.o \$builddir/liblightc.a | \$ldscript \$builddir/reloc.check
+  ldflags = \$ldflags $PIE_RELR_FLAGS"
+fi
+# lightc.pc's Libs: ${libs_pie} or ${libs_nopie}, after PIE_DEFAULT.
+if [ "$PIE_DEFAULT" = yes ]; then
+    PC_LIBS_KIND=pie
+else
+    PC_LIBS_KIND=nopie
+fi
+
+# After each link of a static PIE, a check that it holds no relocation but
+# R_X86_64_RELATIVE or R_AARCH64_RELATIVE (and R_*_NONE, the entries with
+# no target that GNU ld leaves in a table it sized larger than it filled),
+# the only ones _start_pie applies: an R_*_64 or GLOB_DAT against a
+# symbol, an IRELATIVE of an IFUNC or a TLS relocation fails the link,
+# naming it, instead of stopping the program at startup. DT_RELR holds
+# only relative relocations, which readelf lists with no R_ type. A DT_REL
+# table, which lld -z rel makes, fails it too, as src/reloc.c does not
+# apply one, and so does a readelf that fails. The check comes before
+# tiny's strip, which removes the section headers that readelf -r reads.
+PIE_CHECK=""
+if [ "$PIE" = yes ]; then
+    PIE_CHECK=' && { relocs=$$($readelf -rW $out) && printf "%s\n" "$$relocs" | awk -v out=$out '\''$$3 ~ /^.\.rel\./ { print out ": a REL table, " $$3 ", which _start_pie does not apply: a static PIE of lightc keeps its relocations in DT_RELA or DT_RELR"; bad = 1 } $$3 ~ /^R_/ && $$3 !~ /^R_(X86_64|AARCH64)_(RELATIVE|NONE)$$/ { print out ": relocation " $$3 " at " $$1 ": a static PIE of lightc may hold only relative relocations, which _start_pie applies"; bad = 1 } END { exit bad }'\'' || { rm -f $out; exit 1; }; }'
 fi
 
 # --- Regress programs: the "id state" lines of tests/regress/manifest ---
@@ -697,6 +832,19 @@ rule cc
   depfile = \$out.d
   description = CC \$out
 
+# src/reloc.c runs before anything is relocated, so its code may read no
+# global, call no other function and hold no absolute address. This check
+# fails the build when its object has a relocation against a symbol, or
+# one of an absolute or GOT type, outside the debug sections and
+# .lightc_abi: what is left are the PC-relative references to its own
+# sections, as to a jump table in .rodata or the cold part of the function
+# in .text.unlikely, which the link resolves. A readelf that fails fails
+# it too. ninja builds it with the library, as part of all, and test_pie's
+# links depend on it.
+rule reloc_check
+  command = relocs=\$\$(\$readelf -rW \$in) && printf "%s\\n" "\$\$relocs" | awk '/^Relocation section/ { on = !index(\$\$3, ".rela.debug") && !index(\$\$3, ".rela.lightc_abi") && !index(\$\$3, ".rela.eh_frame"); next } on && \$\$3 ~ /^R_/ && (\$\$5 !~ /^\./ || \$\$3 ~ /_(64|32|32S|ABS64|ABS32|PLT32|GOT.*)\$\$/) { print "\$in: relocation " \$\$3 " against " \$\$5 ": the relocation of a static PIE may need none"; bad = 1 } END { exit bad }' && touch \$out
+  description = CHECK \$in
+
 rule as
   command = \$cc \$asflags -c \$in -o \$out
   description = AS \$out
@@ -708,7 +856,7 @@ rule ar
 # Every link edge also lists the linker script as an implicit input, so
 # editing it relinks every binary.
 rule link
-  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out ${STRIP_CMD:+&& ${STRIP_CMD}}
+  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out${PIE_CHECK} ${STRIP_CMD:+&& ${STRIP_CMD}}
   description = LINK \$out
 
 rule clean_cmd
@@ -718,6 +866,9 @@ rule clean_cmd
 # --- Arch objects ---
 
 build \$builddir/start.o: as arch/\$arch/start.S
+# The entry point of a static PIE, which relocates it and goes on as
+# _start: only a PIE links it (arch/x86_64/start_pie.S says why).
+build \$builddir/start_pie.o: as arch/\$arch/start_pie.S
 build \$builddir/syscall.o: as arch/\$arch/syscall.S
 build \$builddir/thread_asm.o: as arch/\$arch/thread.S
 build \$builddir/clone_asm.o: as arch/\$arch/clone.S
@@ -778,9 +929,16 @@ build \$builddir/crc32.o: cc src/crc32.c
 # gzip's CRC-32.
 build \$builddir/inflate.o: cc src/inflate.c
 
+# The relocation of a static PIE, which _start_pie calls before anything
+# reads a global (src/reloc.c): its attributes keep the stack protector
+# and the sanitizers' checks out of it in every mode, and reloc.check
+# fails the build if its code needs a relocation.
+build \$builddir/reloc.o: cc src/reloc.c
+build \$builddir/reloc.check: reloc_check \$builddir/reloc.o
+
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/tcb.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o \$builddir/inflate.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/tcb.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o \$builddir/inflate.o \$builddir/reloc.o \$builddir/start_pie.o
 
 # --- Math objects ---
 
@@ -1167,8 +1325,17 @@ build \$builddir/test_tcb.o: cc_test tests/test_tcb.c
 build \$builddir/test_tcb_ssp.o: cc_test tests/test_tcb_ssp.c
   cflags = \$cflags -fstack-protector-all
 build \$builddir/test_tcb: link \$builddir/test_tcb.o \$builddir/test_tcb_ssp.o \$builddir/liblightc.a | \$ldscript
+# test_pie checks a static PIE's relocation of itself (src/reloc.c) on
+# programs made up in memory, and that the suite, linked as the build's
+# programs are, is a static PIE where configure was given --pie, and holds
+# the addresses of its run. test_pie_relr is the same suite linked with -z
+# pack-relative-relocs, where CC's linker packs them in a PIE build.
+build \$builddir/test_pie.o: cc_test tests/test_pie.c
+  cflags = \$cflags -DTEST_PIE_EXPECTED=${PIE_EXPECTED}
+build \$builddir/test_pie: link \$builddir/test_pie.o \$builddir/liblightc.a | \$ldscript \$builddir/reloc.check
+${PIE_RELR_EDGES}
 ${FAULT_SUITE_EDGES}
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb${FAULT_SUITES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -1179,7 +1346,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 
@@ -1311,12 +1478,12 @@ rule install_cmd
   command = mkdir -p \$\${DESTDIR}\$prefix/lib \$\${DESTDIR}\$prefix/include && \$
     cp \$builddir/liblightc.a \$\${DESTDIR}\$prefix/lib/ && \$
     mkdir -p \$\${DESTDIR}\$prefix/lib/lightc && \$
-    cp lightc.ld lightc-tiny.ld \$\${DESTDIR}\$prefix/lib/lightc/ && \$
+    cp lightc.ld lightc-tiny.ld lightc-pie.ld lightc-tiny-pie.ld \$\${DESTDIR}\$prefix/lib/lightc/ && \$
     cp -r include/lightc include/lightdata include/lightio \$\${DESTDIR}\$prefix/include/ && \$
     cp -r include/compat \$\${DESTDIR}\$prefix/include/lightc/ && \$
     ${CONFIG_H_PRINTF} > \$\${DESTDIR}\$prefix/include/lightc/config.h && \$
     mkdir -p \$\${DESTDIR}\$prefix/lib/pkgconfig && \$
-    sed -e "s|@PREFIX@|\$prefix|g" -e "s|@VERSION@|${VERSION}|" -e "s| *@ARCH_CFLAGS@|${ARCH_FLAGS:+ ${ARCH_FLAGS}}|" lightc.pc.in > \$\${DESTDIR}\$prefix/lib/pkgconfig/lightc.pc
+    sed -e "s|@PREFIX@|\$prefix|g" -e "s|@VERSION@|${VERSION}|" -e "s| *@ARCH_CFLAGS@|${ARCH_FLAGS:+ ${ARCH_FLAGS}}|" -e "s|@LIBS_KIND@|${PC_LIBS_KIND}|" lightc.pc.in > \$\${DESTDIR}\$prefix/lib/pkgconfig/lightc.pc
   description = Installing to \$prefix
 
 build install: install_cmd \$builddir/liblightc.a
@@ -1415,7 +1582,7 @@ build math-sweep: phony \$builddir/math-sweep
 # code or tables. ci/digest-check.sh says how to run them; neither ninja
 # nor ninja test builds them.
 rule link_unstripped
-  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out
+  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out${PIE_CHECK}
   description = LINK \$out (not stripped)
 
 build \$builddir/digest-check.o: cc tools/digest-check.c
@@ -1440,7 +1607,7 @@ build inflate-speed: phony \$builddir/inflate-speed
 
 # --- Targets ---
 
-build all: phony \$builddir/liblightc.a \$builddir/hello \$builddir/syscalls \$builddir/strings \$builddir/print.example \$builddir/memory.example \$builddir/heap.example \$builddir/thread.example \$builddir/bench_heap \$builddir/io.example \$builddir/async.example \$builddir/socket.example \$builddir/httpd \$builddir/coroutine.example \$builddir/format.example \$builddir/log.example \$builddir/time.example \$builddir/lightio_echo \$builddir/lightio_http \$builddir/lightio_test \$builddir/test_plugin.so \$builddir/library.example \$builddir/containers.example \$builddir/heapviz \$builddir/math.calls \$builddir/tcp_relay.example \$builddir/spawn_wait.example \$builddir/netlink_links.example \$builddir/write_file.example
+build all: phony \$builddir/liblightc.a \$builddir/hello \$builddir/syscalls \$builddir/strings \$builddir/print.example \$builddir/memory.example \$builddir/heap.example \$builddir/thread.example \$builddir/bench_heap \$builddir/io.example \$builddir/async.example \$builddir/socket.example \$builddir/httpd \$builddir/coroutine.example \$builddir/format.example \$builddir/log.example \$builddir/time.example \$builddir/lightio_echo \$builddir/lightio_http \$builddir/lightio_test \$builddir/test_plugin.so \$builddir/library.example \$builddir/containers.example \$builddir/heapviz \$builddir/math.calls \$builddir/reloc.check \$builddir/tcp_relay.example \$builddir/spawn_wait.example \$builddir/netlink_links.example \$builddir/write_file.example
 default all
 
 build clean: clean_cmd

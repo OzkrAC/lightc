@@ -1324,6 +1324,9 @@ BEGIN {
     asm_sys["lc_thread_start"] = "clone exit";       asm_cb["lc_thread_start"] = 1
     asm_sys["lc_coroutine_switch"] = ""
     asm_sys["_start"] = "exit_group";                asm_cb["_start"] = 1
+    # The entry of a static PIE: it relocates the program (src/reloc.c,
+    # with no system call) and goes on as _start.
+    asm_sys["_start_pie"] = "exit_group";            asm_cb["_start_pie"] = 1
     for (i = 0; i <= 6; i++) asm_sys["lc_syscall" i] = ""
     for (af in asm_sys) defined[af] = "assembly"
     file_no = 0

@@ -466,6 +466,9 @@ typedef struct {
 #define DT_RELA         7
 #define DT_RELASZ       8
 #define DT_RELAENT      9
+#define DT_REL          17
+#define DT_RELSZ        18
+#define DT_RELENT       19
 #define DT_STRSZ        10
 #define DT_SYMENT       11
 #define DT_INIT         12

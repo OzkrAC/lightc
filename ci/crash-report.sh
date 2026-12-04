@@ -29,14 +29,22 @@
 # timeout(1) stops it with SIGTERM, or SIGKILL when that does not end it,
 # and the script says the log has no report.
 #
-# lightc's binaries are static and not PIE, so addr2line takes those
-# addresses as they are. It names the source line only in a build with
-# symbols, debug or ubsan; release and tiny binaries are stripped.
+# A static executable (ET_EXEC) runs at the addresses of its file, so
+# addr2line takes those addresses as they are. A static PIE (ET_DYN, as
+# configure --pie links) runs at a base the kernel chose, which the report
+# gives as the start of the mapping, the 401000 or 55d1c0000000 of
+# "[55d1c0000000+3000]": the PIE scripts link the text segment, from the
+# ELF header on, at 0, so the address in the file of an ip, pc or lr in
+# it is the address less that base. An address in no file of the program
+# has no base, and the script says so. addr2line names the source line
+# only in a build with symbols, debug or ubsan; release and tiny binaries
+# are stripped.
 #
 # Usage: sudo dmesg | sh ci/crash-report.sh [BUILDDIR]
 # BUILDDIR defaults to build, relative to the source root; its regress/
-# directory is searched too. ADDR2LINE defaults to addr2line. It exits 0
-# whether or not there was a report.
+# directory is searched too. ADDR2LINE defaults to addr2line, and READELF,
+# which tells a PIE, to readelf. It exits 0 whether or not there was a
+# report.
 
 set -eu
 
@@ -45,6 +53,7 @@ CDPATH= cd -- "$(dirname -- "$0")/.."
 
 dir=${1:-build}
 ADDR2LINE=${ADDR2LINE:-addr2line}
+READELF=${READELF:-readelf}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -56,7 +65,9 @@ trap 'exit 1' HUP INT TERM
 # test_thread_syn), so the full name is taken from " in NAME[" when the
 # address is in the program's own file. The awk script prints each report
 # of a binary in $dir or $dir/regress, with the lines that follow it, and
-# writes "binary address kind" for each address to $work/addrs.
+# writes "binary address kind start" for each address to $work/addrs,
+# where start is the start of the program's mapping that " in NAME[...]"
+# gives, or - where the report gives none.
 sed 's/^\(\[[^]]*\] *\)*//' | LC_ALL=C awk -v dir="$dir" -v addrs="$work/addrs" '
 # The executable in dir or dir/regress called name, or whose name starts
 # with a 15-byte name. name has only [A-Za-z0-9_.+-], so the shell takes
@@ -74,10 +85,18 @@ match($0, /^(traps: )?[A-Za-z0-9_.+-]+\[[0-9]+\]:? /) && /segfault at|trap |gene
     name = substr($0, RSTART, RLENGTH)
     sub(/^traps: /, "", name)
     sub(/\[.*/, "", name)
+    start = "-"
     if (match($0, / in [A-Za-z0-9_.+-]+\[([0-9a-f]+,)?[0-9a-f]+\+[0-9a-f]+\]/)) {
         file = substr($0, RSTART + 4, RLENGTH - 4)
+        mapping = file
         sub(/\[.*/, "", file)
-        if (index(file, name) == 1) name = file
+        if (index(file, name) == 1) {
+            name = file
+            sub(/^[^[]*\[/, "", mapping)
+            sub(/^[0-9a-f]+,/, "", mapping)
+            sub(/\+.*/, "", mapping)
+            start = mapping
+        }
     }
     bin = binary(name)
     if (bin == "") next
@@ -85,13 +104,13 @@ match($0, /^(traps: )?[A-Za-z0-9_.+-]+\[[0-9]+\]:? /) && /segfault at|trap |gene
     print
     reports++
     if (match($0, / ip[: ][0-9a-f]+ /)) {
-        print bin, substr($0, RSTART + 4, RLENGTH - 5), "ip" > addrs
+        print bin, substr($0, RSTART + 4, RLENGTH - 5), "ip", start > addrs
     }
     next
 }
 bin != "" && /^(Code: |CPU: |Hardware name: |pstate: |pc : |lr : |sp : |pmr_save: |x[0-9]+ *: )/ {
     print
-    if ($1 == "pc" || $1 == "lr") print bin, $3, $1 > addrs
+    if ($1 == "pc" || $1 == "lr") print bin, $3, $1, start > addrs
     next
 }
 { bin = "" }
@@ -104,13 +123,29 @@ END {
 
 echo
 echo "Where they stopped ($ADDR2LINE):"
-while read -r bin addr kind; do
+while read -r bin addr kind start; do
     addr=0x$addr
     # lr holds the return address. The call is the instruction before it,
     # 4 bytes back on aarch64, and its line is the one that matters.
     if [ "$kind" = lr ]; then
         addr=$(printf '0x%x' $((addr - 4)))
         kind="lr-4"
+    fi
+    # A static PIE's address, less the base the kernel loaded it at.
+    if [ "$("$READELF" -hW "$bin" 2>/dev/null | awk '$1 == "Type:" { print $2 }')" = DYN ]; then
+        if [ "$start" = - ]; then
+            # The kernel names the mapping, and so the load base, only for
+            # the address it reports first: lr shares pc's, which is unknown
+            # when pc is in no mapping of the file, as after a call through
+            # a null pointer.
+            case $kind in
+                lr-4) printf '%s %s %s: no load base, as pc is in no mapping of the file\n' "$bin" "$kind" "$addr" ;;
+                *) printf '%s %s %s: in no mapping of the file, so no address in it\n' "$bin" "$kind" "$addr" ;;
+            esac
+            continue
+        fi
+        addr=$(printf '0x%x' $((addr - 0x$start)))
+        kind="$kind-0x$start"
     fi
     printf '%s %s %s: ' "$bin" "$kind" "$addr"
     "$ADDR2LINE" -f -i -p -e "$bin" "$addr" 2>&1 || true
