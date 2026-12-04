@@ -69,7 +69,7 @@ In a tree built with `./configure faultinject`, every system call of the library
 
 Each test of a suite or regress program runs in a child process that `TEST_RUN` forks, so no test sees what another changed, under a limit of 10 s: a test that dies by a signal, runs past its limit or ends the process fails with a line that says how, and the rest of the suite runs. `TEST_RUN_TIMEOUT` gives one slow test a limit of its own, `LIGHTC_TEST_CASE_TIMEOUT` replaces every limit for a run, and `TEST_EXPECT_SIGNAL` and `TEST_EXPECT_EXIT` make death tests: `tests/test.h` says how.
 
-The other checks CI runs: `sh ci/headers.sh` compiles each public header alone, `sh ci/elfcheck.sh build` checks the program headers of every binary built, `sh ci/size-ceiling.sh` fails when a tiny build's `build/hello` is over 2 KB, and `sh ci/agents-check.sh` checks this file.
+The other checks CI runs: `sh ci/headers.sh` compiles each public header alone, `sh ci/elfcheck.sh build` checks the program headers of every binary built, `sh ci/size-ceiling.sh` fails when `examples/hello.c`, built by `./configure tiny`, is over 2 KB, and `sh ci/agents-check.sh` checks this file.
 
 ## How a change lands
 
