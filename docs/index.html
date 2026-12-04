@@ -43,7 +43,7 @@ Two invariants hold throughout the API:
 - **No hidden state.** There is no global `errno` and no implicit allocator. A fallible call returns its status in an `lc_result` or `lc_result_ptr` value (see [the error model](guide.html#errors)); memory comes from an allocator you name.
 - **The kernel ABI is the only dependency.** Every external effect is a syscall. Only two source files are per-architecture: the startup stub and the syscall trampoline.
 
-Coming from 0.1.1? [Migrating to 0.2.0-rc1](migration-0.2.0-rc1.html) gives what to change in a program, what was added and what behaves differently. Coming from 0.2.0-rc1? [Migrating to 0.2.0-rc2](migration-0.2.0-rc2.html) gives the same for the next release candidate. Coming from 0.2.0-rc2? [Migrating to 0.2.0-rc3](migration-0.2.0-rc3.html) gives the same for the next release candidate.
+Coming from 0.1.1? [Migrating to 0.2.0-rc1](migration-0.2.0-rc1.html) gives what to change in a program, what was added and what behaves differently. Coming from 0.2.0-rc1? [Migrating to 0.2.0-rc2](migration-0.2.0-rc2.html) gives the same for the next release candidate. Coming from 0.2.0-rc2? [Migrating to 0.2.0-rc3](migration-0.2.0-rc3.html) gives the same for the next release candidate. Coming from 0.2.0-rc3 or 0.2.0? [Migrating to 0.2.1](migration-0.2.1.html) gives the same for 0.2.1, which comes out before 0.2.0, as 0.2.0 is rc3 unchanged.
 
 ## Modules {#modules}
 

@@ -10,7 +10,7 @@
  */
 #define LC_VERSION_MAJOR 0
 #define LC_VERSION_MINOR 2
-#define LC_VERSION_PATCH 0
+#define LC_VERSION_PATCH 1
 
 /* The version as one integer: major * 10000 + minor * 100 + patch. */
 [[gnu::const]]
