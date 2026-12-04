@@ -7,9 +7,10 @@
  * The startup hooks are those of arch/x86_64/start.S, which says what each
  * does, why each is a weak reference and why it is never 0 where the
  * program needs it, and where what comes later attaches. Each gets the
- * stack as the kernel left it, at argc, in x0. lc_tcb_bootstrap_main sets
- * TPIDR_EL0 to main's control block, which is below the thread pointer
- * here (src/tcb.h), with no system call.
+ * stack as the kernel left it, at argc, in x0. lc_tcb_bootstrap_main seeds
+ * the stack protector's canary, which is the global __stack_chk_guard
+ * here, of tcb.o, and sets TPIDR_EL0 to main's control block, which is
+ * below the thread pointer here (src/tcb.h), with no system call.
  */
 
 .section .text

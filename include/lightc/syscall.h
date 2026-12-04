@@ -286,8 +286,18 @@ lc_sysret lc_kernel_fork(void);
  *     unless it frees it.
  * lc_kernel_clone has no TLS argument: with CLONE_SETTLS in flags, the
  * child gets a control block of its own at the top of its stack, as
- * above, also without CLONE_VM, or a thread pointer of 0 in a program that
- * links no tcb.o, as one that never allocates and starts no thread does.
+ * above, also without CLONE_VM, which holds, on x86_64, the caller's
+ * canary of the stack protector, as each thread's block does. A raw clone,
+ * lc_syscall5(SYS_clone, ...), with CLONE_SETTLS and a thread pointer of
+ * the caller's own gives the child that pointer, and on x86_64 every
+ * function built with the stack protector, the library's and so the
+ * clone-safe functions of api/index.md among them, reads its canary at
+ * the word 0x28 bytes past it, as it starts and as it returns: that word
+ * must be readable, and must hold the caller's canary, the word at
+ * %fs:0x28, for such a function to return rather than end the process
+ * through __stack_chk_fail. On aarch64 they read the global
+ * __stack_chk_guard, which every thread shares, and nothing through the
+ * thread pointer.
  * Nor has it a child_tid argument: CLONE_CHILD_CLEARTID and
  * CLONE_CHILD_SETTID in flags name no word of the caller's, and with
  * CLONE_VM and without CLONE_VFORK the word is the heap's, as above.

@@ -25,7 +25,11 @@
  *   a raw clone    whatever its flags give it: the caller's thread's, or
  *                  what its CLONE_SETTLS names. It may call only the
  *                  clone-safe functions of api/index.md, which read no
- *                  thread pointer.
+ *                  word of a block but, on x86_64, the stack protector's
+ *                  canary at 0x28, as each function built with it does
+ *                  as it starts and returns: so what a CLONE_SETTLS
+ *                  names must be readable there, and hold the canary
+ *                  for a function to return (lc_kernel_clone's comment).
  *
  * Where it is placed: per the TLS variant of each arch's ELF ABI, so that
  * a static TLS block can be placed beside it one day, and so that code
@@ -73,7 +77,7 @@ struct lc_tcb {
 #if defined(__x86_64__)
     lc_tcb    *self;             /* 0x00, %fs:0: this block's own address */
     uintptr_t  abi_reserved[4];  /* 0x08 to 0x27: the ABI's dtv and the others; 0 */
-    uintptr_t  canary;           /* 0x28, %fs:0x28: the stack protector's guard; 0 until it is seeded */
+    uintptr_t  canary;           /* 0x28, %fs:0x28: the stack protector's guard, the hook's seed in main's */
 #endif
     void      *tls_slots[LC_TLS_MAX_KEYS];   /* lc_tls_get and lc_tls_set's, NULL in a new block */
     void      *scheduler;        /* coroutine.c: the current lc_scheduler, or NULL */
@@ -116,11 +120,12 @@ extern lc_tcb lc_tcb_main;
 
 /*
  * _start's hook in tcb.o, called through a weak reference with the stack
- * as the kernel left it: installs lc_tcb_main as main's block, and makes
- * no other system call. The stack protector's seed of AT_RANDOM, read from
- * the auxiliary vector above that stack, and __stack_chk_fail go in
+ * as the kernel left it: seeds the stack protector's canary from the
+ * AT_RANDOM of the auxiliary vector above that stack, and installs
+ * lc_tcb_main as main's block, with no system call but the arch_prctl of
+ * x86_64. __stack_chk_fail, and on aarch64 __stack_chk_guard, are in
  * tcb.o beside it, so that any code built with the stack protector pulls
- * them in with the block (B.5).
+ * them in with the block and its seed (src/tcb.c).
  */
 void lc_tcb_bootstrap_main(void *stack);
 

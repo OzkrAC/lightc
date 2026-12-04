@@ -323,7 +323,27 @@ case "$ARCH" in
         ;;
 esac
 
-COMMON_FLAGS="-ffreestanding -nostdlib -nostartfiles -nodefaultlibs -fno-stack-protector${ARCH_FLAGS:+ ${ARCH_FLAGS}} -Iinclude"
+COMMON_FLAGS="-ffreestanding -nostdlib -nostartfiles -nodefaultlibs${ARCH_FLAGS:+ ${ARCH_FLAGS}} -Iinclude"
+
+# The stack protector, in every mode, tiny's too, and in every compile, the
+# library's, the tests', the examples' and the benchmarks': each function
+# with an array or a local whose address it takes checks, as it returns,
+# the canary it put in its frame as it started, and calls __stack_chk_fail
+# when an overrun changed it. -strong, as distributions' GCC builds by
+# default, and as lightc.pc's Cflags, which give no such flag, leave a
+# program's compiler to choose; named here so that a compiler that does
+# not default to it, as clang, builds the same. src/tcb.c seeds the canary
+# from AT_RANDOM before main and defines __stack_chk_fail, so an object
+# built with it links tcb.o and its startup hook, unless the program
+# defines its own __stack_chk_fail (src/tcb.c); the code that runs
+# before the seed, _start_pie, lc_start_relocate, _start and the hook, is
+# built without it whatever these flags say (src/tcb.c says why). Tiny
+# takes it as every mode does: a tiny program then links tcb.o when an
+# object it links has a function so built, as hello's main, with its
+# array, is, which costs its size the hook and __stack_chk_fail, and on
+# x86_64 an arch_prctl before main; one that links no such object links
+# neither, as before.
+COMMON_FLAGS="$COMMON_FLAGS -fstack-protector-strong"
 
 # The math functions' flags, which every source takes. -fno-math-errno, as
 # lightc has no errno and lightc.pc gives it to programs too: with it a
@@ -405,7 +425,7 @@ EOF
 
 # Their build edges are under "Test plugins" in build.ninja below.
 TEST_PLUGINS=""
-for plugin in plt relr based abs tls_ie tls_gd imp weak page64k page4k align ifunc ifunc_symbol versioned embedded hash_cycle relaent1 unknown_reloc wild_reloc none_reloc; do
+for plugin in plt relr based abs tls_ie tls_gd imp weak page64k page4k align ifunc ifunc_symbol versioned embedded hash_cycle relaent1 unknown_reloc wild_reloc none_reloc ssp; do
     TEST_PLUGINS="$TEST_PLUGINS${TEST_PLUGINS:+ }\$builddir/plugins/$plugin.so"
 done
 
@@ -1042,9 +1062,13 @@ build \$builddir/lightio_test.o: cc examples/lightio_test.c
 build \$builddir/lightio_test: link \$builddir/lightio_test.o \$builddir/liblightc.a | \$ldscript
 
 # so_flags, empty for test_plugin.so, are the link flags a test plugin is
-# about (see Test plugins below).
+# about (see Test plugins below). Every plugin is built with the stack
+# protector, as the library is and as a plugin built with lightc.pc's
+# Cflags is wherever the compiler defaults to it: one with a function so
+# built imports __stack_chk_fail, and on aarch64 __stack_chk_guard, which
+# lc_library_open resolves to the program's (src/library.c).
 rule cc_shared
-  command = \$cc -shared -fPIC -nostdlib \$so_flags -o \$out \$in
+  command = \$cc -shared -fPIC -nostdlib -fstack-protector-strong \$so_flags -o \$out \$in
   description = SO \$out
 
 build \$builddir/test_plugin.so: cc_shared examples/test_plugin.c
@@ -1119,6 +1143,10 @@ build \$builddir/plugins/none_reloc.so: corrupt_plugin \$builddir/plugins/based.
   how = none-reloc
 build \$builddir/plugins/abs.so: corrupt_plugin \$builddir/plugins/based.so | tests/plugins/corrupt.sh
   how = abs-symbol
+# ssp.so has a function built with the stack protector, which imports
+# __stack_chk_fail, and on aarch64 __stack_chk_guard: test_library loads
+# it, and an overrun in it ends the program by SIGABRT.
+build \$builddir/plugins/ssp.so: cc_shared tests/plugins/ssp.c
 
 # --- Tests ---
 
@@ -1186,7 +1214,7 @@ build \$builddir/test_lifecycle: link \$builddir/test_lifecycle.o \$builddir/lib
 # plugins/versioned.so from its own directory, so building the suite builds
 # those plugins too.
 build \$builddir/test_library.o: cc_test tests/test_library.c
-build \$builddir/test_library: link \$builddir/test_library.o \$builddir/liblightc.a | \$ldscript || \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so
+build \$builddir/test_library: link \$builddir/test_library.o \$builddir/liblightc.a | \$ldscript || \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so \$builddir/plugins/ssp.so
 
 build \$builddir/test_thread_sync.o: cc_test tests/test_thread_sync.c
 build \$builddir/test_thread_sync: link \$builddir/test_thread_sync.o \$builddir/liblightc.a | \$ldscript
@@ -1325,6 +1353,12 @@ build \$builddir/test_tcb.o: cc_test tests/test_tcb.c
 build \$builddir/test_tcb_ssp.o: cc_test tests/test_tcb_ssp.c
   cflags = \$cflags -fstack-protector-all
 build \$builddir/test_tcb: link \$builddir/test_tcb.o \$builddir/test_tcb_ssp.o \$builddir/liblightc.a | \$ldscript
+# test_stack_protector checks the stack protector: the canary that
+# _start's hook seeds from AT_RANDOM, the threads and children that read
+# it, and __stack_chk_fail, by overrunning an array of a frame, as death
+# tests.
+build \$builddir/test_stack_protector.o: cc_test tests/test_stack_protector.c
+build \$builddir/test_stack_protector: link \$builddir/test_stack_protector.o \$builddir/liblightc.a | \$ldscript
 # test_pie checks a static PIE's relocation of itself (src/reloc.c) on
 # programs made up in memory, and that the suite, linked as the build's
 # programs are, is a static PIE where configure was given --pie, and holds
@@ -1335,7 +1369,7 @@ build \$builddir/test_pie.o: cc_test tests/test_pie.c
 build \$builddir/test_pie: link \$builddir/test_pie.o \$builddir/liblightc.a | \$ldscript \$builddir/reloc.check
 ${PIE_RELR_EDGES}
 ${FAULT_SUITE_EDGES}
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_stack_protector \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -1346,7 +1380,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_stack_protector \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so \$builddir/plugins/ssp.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 

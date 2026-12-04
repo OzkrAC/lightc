@@ -81,9 +81,9 @@
  *   of its thread inside its frame and takes and gives back pages of the
  *   smallest class there, which used to move the thread pointer and change
  *   the word at %fs:0x28, the head of that class's list, so that it called
- *   __stack_chk_fail; and, with a canary written into main's block as the
- *   stack protector's seed will be, a thread that reads it in its own
- *   block.
+ *   __stack_chk_fail; and, with a canary written into main's block in
+ *   place of the seed of _start's hook, a thread that reads it in its own
+ *   block. tests/test_stack_protector.c checks the seed itself.
  */
 
 #include "test.h"
@@ -110,18 +110,12 @@
 #define MAPS_SLACK       4
 #define EMULATOR_KB      (64 * 1024)
 
-/* For tests/test_tcb_ssp.c, whose functions call __stack_chk_fail when the
- * canary they read as they started differs from the one at their return,
- * and on aarch64 read __stack_chk_guard. Weak, so that the library's,
- * which the stack protector's own work adds, takes their place. */
-[[gnu::weak, noreturn]] void __stack_chk_fail(void) {
-    static const char message[] = "test_tcb: __stack_chk_fail: the canary changed under a frame\n";
-    lc_kernel_write_bytes(2, message, sizeof(message) - 1);
-    lc_kernel_exit(SSP_FAILED);
-}
-#if defined(__aarch64__)
-[[gnu::weak]] uintptr_t __stack_chk_guard = 0x2a5eed;
-#endif
+/* The functions of tests/test_tcb_ssp.c, and every function of the suite
+ * with an array or a local whose address it takes, call the library's
+ * __stack_chk_fail (src/tcb.c) when the canary they read as they started
+ * differs from the one at their return, which ends the process by SIGABRT,
+ * and so fails the test that ran it, and on aarch64 read the library's
+ * __stack_chk_guard. */
 
 /* --- What /proc says of the process --- */
 
@@ -259,7 +253,10 @@ static bool slots_all_null(const lc_tcb *tcb) {
 
 /* ===== Main's block ===== */
 
-static void test_main_runs_on_its_static_block(void) {
+/* It writes its process's canary on x86_64, so it is built without the
+ * stack protector, whose check of its own frame would fail as it returned;
+ * the functions it calls after the write start and end with the new one. */
+__attribute__((no_stack_protector)) static void test_main_runs_on_its_static_block(void) {
     lc_tcb *tcb = lc_tcb_self();
     TEST_ASSERT(tcb == &lc_tcb_main);
     TEST_ASSERT_EQ((uint64_t)thread_pointer(), (uint64_t)lc_tcb_thread_pointer(&lc_tcb_main));
@@ -271,6 +268,9 @@ static void test_main_runs_on_its_static_block(void) {
     uintptr_t canary;
     __asm__ volatile("movq %%fs:0x28, %0" : "=r"(canary));
     TEST_ASSERT_EQ((uint64_t)canary, (uint64_t)tcb->canary);
+    /* The seed of _start's hook: not 0, and its low byte is 0. */
+    TEST_ASSERT(canary != 0);
+    TEST_ASSERT_EQ((uint64_t)(canary & 0xff), (uint64_t)0);
     tcb->canary = 0x0123456789abcdefu;   /* this process only: the test's own child */
     __asm__ volatile("movq %%fs:0x28, %0" : "=r"(canary) :: "memory");
     TEST_ASSERT_EQ((uint64_t)canary, (uint64_t)0x0123456789abcdefu);
@@ -328,7 +328,9 @@ static int32_t probe_thread(void *arg) {
     return 0;
 }
 
-static void test_thread_block_is_at_the_top_of_its_mapping(void) {
+/* It writes its process's canary on x86_64, as the test above does, so
+ * it is built without the stack protector too. */
+__attribute__((no_stack_protector)) static void test_thread_block_is_at_the_top_of_its_mapping(void) {
     lc_tls_key key;
     TEST_REQUIRE(lc_tls_key_create(&key));
     lc_tls_set(key, &key);   /* main's, which the thread must not see */
@@ -923,7 +925,9 @@ static void test_stack_protector_canary_stays_across_the_first_allocation(void) 
     TEST_ASSERT_EQ(report.failed, 0);
 }
 
-static void test_stack_protector_canary_is_inherited(void) {
+/* It writes its process's canary on x86_64, so it is built without the
+ * stack protector, as test_main_runs_on_its_static_block is. */
+__attribute__((no_stack_protector)) static void test_stack_protector_canary_is_inherited(void) {
 #if defined(__x86_64__)
     const uintptr_t seed = 0xa5a5c3c35a5a3c00u;   /* a low byte of 0, as a seed's */
     lc_tcb_self()->canary = seed;

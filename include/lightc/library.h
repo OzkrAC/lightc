@@ -13,9 +13,14 @@
  *   lc_library_close(lib);
  *
  * lc_library_open loads an ELF64 shared object of this arch that needs no
- * other object: it searches none for the symbols the library imports. It
- * maps the library with the kernel's page size, at a base that keeps the
- * largest p_align of its PT_LOADs, applies every relocation at once
+ * other object: it searches none for the symbols the library imports, but
+ * gives those of the stack protector, __stack_chk_fail and on aarch64
+ * __stack_chk_guard, which code built with it imports, the program's
+ * own, so that a library built with the compiler's default flags, which
+ * add it on most distributions, loads, and checks its frames with the
+ * program's canary. It maps the library with the kernel's page size, at
+ * a base that keeps the largest p_align of its PT_LOADs, applies every
+ * relocation at once
  * (DT_RELA, DT_JMPREL and DT_RELR; RELATIVE, GLOB_DAT, JUMP_SLOT and
  * R_X86_64_64 or R_AARCH64_ABS64), makes PT_GNU_RELRO read-only, then runs
  * DT_INIT and .init_array. The file is open close-on-exec while it reads
@@ -32,7 +37,8 @@
  *                         defines lc_heap_*, lc_tls_*, lc_tcb_* or
  *                         lc_abi_* symbols;
  *   LC_ERR_RELOC_FAILED   for a relocation against an undefined symbol that
- *                         is not weak (a weak one is 0), of a type no
+ *                         is not weak, nor the stack protector's (a weak
+ *                         one is 0), of a type no
  *                         psABI of the arch gives a shared object (COPY,
  *                         ...), or with a target outside the library;
  *   LC_ERR_MALFORMED_ELF  for a file shorter than its headers say, a

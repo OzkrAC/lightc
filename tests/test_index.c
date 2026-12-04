@@ -14,10 +14,13 @@
  * other call traps, and the SIGSYS handler reports it to the parent through
  * a shared page. For a function that api/index.md calls clone-safe, enter()
  * first also makes the program's writable segment read-only and points the
- * thread pointer at a page that cannot be read: the child of a raw clone has
- * no lightc thread, so a write to a variable of lightc, or a use of TLS or
- * of the heap, then kills the child with SIGSEGV. A case still running after
- * 10 s dies of SIGALRM.
+ * thread pointer at a page that holds no control block: the child of a raw
+ * clone has no lightc thread, so a write to a variable of lightc, or a use
+ * of TLS or of the heap, then kills the child with SIGSEGV. On x86_64 that
+ * page holds the canary of the stack protector at 0x28, which code built
+ * with it reads there, and nothing else a load can follow
+ * (tests/thread_pointer_guard.h); on aarch64, whose canary is a global, it
+ * cannot be read. A case still running after 10 s dies of SIGALRM.
  *
  * A call that could block or change the machine gets arguments that make
  * the kernel refuse it, such as fd -1. The filter sees a system call when it
@@ -56,6 +59,7 @@
 #include <lightc/digest.h>
 #include <lightc/deflate.h>
 #include "../src/kernel.h"   /* SA_RESTORER, ARCH_SET_FS, Elf64_Ehdr, Elf64_Phdr */
+#include "thread_pointer_guard.h"
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
 
@@ -1678,8 +1682,8 @@ static bool setup(void) {
     if (!load_all()) return false;
     if (!report) {
         report = lc_kernel_map_memory(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        tls_guard = lc_kernel_map_memory(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (report == MAP_FAILED || tls_guard == MAP_FAILED) {
+        tls_guard = thread_pointer_guard();
+        if (report == MAP_FAILED || tls_guard == NULL) {
             _test_print_text("  cannot map the report and guard pages\n");
             report = NULL;
             return false;

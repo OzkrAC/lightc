@@ -24,12 +24,12 @@
  *
  * The whole program is built with -fstack-protector-all
  * (tests/regress/HEAP-ssp-canary.cflags), so every function of it, the
- * tests' and those of tests/test.h, checks its canary as it returns. Its
- * __stack_chk_fail ends the process with SSP_FAILED, which fails the test
- * that called it; on x86_64 each test also compares the word at %fs:0x28
- * before and after, for a message that names the change. Each test runs
- * in a process of its own that has not allocated, so its first allocation
- * is the one inside the frame:
+ * tests' and those of tests/test.h, checks its canary as it returns. The
+ * library's __stack_chk_fail (src/tcb.c) ends the process by SIGABRT,
+ * which fails the test that called it; on x86_64 each test also compares
+ * the word at %fs:0x28 before and after, for a message that names the
+ * change. Each test runs in a process of its own that has not allocated,
+ * so its first allocation is the one inside the frame:
  *
  *   test_first_allocation_inside_a_frame: a protected frame makes main's
  *   first allocation, holds 768 blocks of 8 bytes, which take pages of the
@@ -43,7 +43,8 @@
  *   made the create and the join keeps its canary too.
  *
  * Before the fix, on x86_64, the first and third failed with
- * __stack_chk_fail and SSP_FAILED. The second passed: its first
+ * __stack_chk_fail, which this program then defined to end the process
+ * with status 86, as lightc defined none. The second passed: its first
  * allocation moved the thread pointer from the sentinel to the local, but
  * the word at 0x28 was 0 in both, as no page of the smallest class came.
  */
@@ -54,24 +55,8 @@
 #include <lightc/syscall.h>
 #include <lightc/thread.h>
 
-/* The status __stack_chk_fail ends the process with. */
-#define SSP_FAILED 86
-
 /* The most blocks allocate_inside_a_frame holds at once. */
 #define HELD_MAX 768
-
-/* Called by a protected function whose canary changed between its start
- * and its return. Weak, so that one the library defines, as the stack
- * protector's own work will, takes its place. */
-[[gnu::weak, noreturn]] void __stack_chk_fail(void) {
-    static const char message[] = "HEAP-ssp-canary: __stack_chk_fail: the canary changed under a frame\n";
-    lc_kernel_write_bytes(2, message, sizeof(message) - 1);
-    lc_kernel_exit(SSP_FAILED);
-}
-#if defined(__aarch64__)
-/* The canary GCC reads on aarch64; weak, as __stack_chk_fail is. */
-[[gnu::weak]] uintptr_t __stack_chk_guard = 0x2a5eed;
-#endif
 
 /* The canary as a protected function reads it: the word at %fs:0x28 on
  * x86_64; 0 on aarch64, where it is a global that no heap call touches. */

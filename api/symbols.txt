@@ -3,6 +3,8 @@ T __extendhfdf2
 T __extendhfsf2
 T __popcountdi2
 T __popcountsi2
+W __stack_chk_fail
+V __stack_chk_guard # only on aarch64
 T __truncdfbf2
 T __truncdfhf2
 T __trunchfbf2

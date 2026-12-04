@@ -22,6 +22,15 @@
 #     with -fPIC before the Cflags that reads a variable of its own, which
 #     must hold no .lightc_abi and no reference to the ABI tag, as the
 #     Cflags must give neither -fPIE nor -fPIC;
+#   - the stack protector: the Cflags must give no stack protector flag,
+#     so that a program gets its compiler's default; a -fPIC plugin with a
+#     function built with -fstack-protector-strong, which imports
+#     __stack_chk_fail, and on aarch64 __stack_chk_guard, must load and
+#     run, and an overrun of an array in it must end its host by SIGABRT
+#     with __stack_chk_fail's line on fd 2; a program with a
+#     __stack_chk_fail of its own must run, and call its own on an
+#     overrun, when linked with -Wl,-u,lc_tcb_bootstrap_main, and without
+#     it die by SIGSEGV on x86_64, as the docs say;
 #   - a call to a deprecated function, lc_socket_create, must warn, with the
 #     message that names its replacement, and still build;
 #   - a program that tests #if LC_HAS_SOCKET_OPEN and keeps its own copy
@@ -41,7 +50,9 @@
 #     heap's lc_heap_thread_exit and lc_heap_clone_child, and the control
 #     block's lc_tcb_clone_child as a weak reference (nm type w),
 #     and the program's link map must have neither heap.o nor thread.o,
-#     nor tcb.o. It must run and exit 0.
+#     and tcb.o only where process.o calls __stack_chk_fail, as it does
+#     when the library is built with the stack protector. It must run and
+#     exit 0.
 #   - a program that forks, clones and execs but never uses the lifecycle
 #     must link no lifecycle.o, on every arch: process.o must name the
 #     lifecycle's fork hook and the signals its shutdown setup blocked as
@@ -51,10 +62,17 @@
 #     no thread links no thread.o; it must run its exit handler and end by
 #     the SIGTERM it reads from its fd.
 #   - --gc-sections, which Libs pass: hello's link map must hold no
-#     heap.o, thread.o, tcb.o or memory.o of liblightc.a, and hello keep nothing
+#     heap.o, thread.o or memory.o of liblightc.a, and hello keep nothing
 #     of thread_asm.o, as _start reaches the heap's and the startup data's
-#     setup through weak references; hello must run under a seccomp filter
-#     that kills it on any system call but execve, write and exit_group,
+#     setup through weak references. Its main has an array, which the
+#     stack protector instruments: built with -fno-stack-protector it must
+#     link no tcb.o either, and run under a seccomp filter that kills it on
+#     any system call but execve, write and exit_group; built with
+#     -fstack-protector-strong, and with the Cflags where the compiler
+#     defaults to it, it must link tcb.o, for __stack_chk_fail, and run
+#     under that filter with, on x86_64, the arch_prctl(ARCH_SET_FS) of
+#     tcb.o's hook added, and no other call, and on x86_64 be killed
+#     under the filter without it. hello must
 #     keep its .lightc_abi, and fail to link against the other minor
 #     version's liblightc.a with lightc-tiny.ld too; a program with a
 #     thread_local variable that nothing refers to must still fail to link
@@ -62,8 +80,9 @@
 #     the library's assembly objects must define each and run;
 #     tests/test_start.c, built as the suite that reads the startup data
 #     and never allocates and as the one that allocates, must pass, the
-#     first linking memory.o and no heap.o, thread.o or tcb.o, the second
-#     heap.o and tcb.o; and in each program built here, nm must show each
+#     first linking memory.o and no heap.o or thread.o, and tcb.o only for
+#     the stack protector, the second heap.o and tcb.o; and in each
+#     program built here, nm must show each
 #     startup hook defined where a symbol of its object is, or of an object
 #     that reads the thread pointer, for tcb.o's.
 #   - the intrinsics headers, <immintrin.h>, <x86intrin.h> and <cpuid.h> on
@@ -158,6 +177,15 @@ for flag in $pc_cflags; do
 done
 cflags_pie=$(pkg-config --define-variable=prefix="$prefix" --variable=cflags_pie lightc)
 [ "$cflags_pie" = -fPIE ] || fail "lightc.pc's cflags_pie are '$cflags_pie', not -fPIE"
+# Nor a stack protector flag: a program gets its compiler's default, or
+# what it gives, as liblightc.a's tcb.o seeds the canary and defines
+# __stack_chk_fail, and on aarch64 __stack_chk_guard.
+for flag in $pc_cflags; do
+    case $flag in
+        -fstack-protector*|-fno-stack-protector*)
+            fail "the Cflags give $flag, which would undo the compiler's default stack protector or a program's own" ;;
+    esac
+done
 pie_cflags="$pc_cflags $cflags_pie"
 
 # The kind of program the Libs link: lightc.pc's ${libs_pie} or
@@ -416,6 +444,127 @@ status=0
 [ "$status" -eq 0 ] || fail "the plugin compiled with -fPIC before the Cflags did not load and run: status $status"
 echo "ok: a plugin compiled with -fPIC before the Cflags links, holds no ABI tag reference and loads"
 
+# A plugin with a function built with the stack protector, as a plugin
+# built with the Cflags is wherever the compiler defaults to it: it
+# imports __stack_chk_fail, and on aarch64 __stack_chk_guard, which
+# lc_library_open gives the host's own, so it loads and runs. Its function
+# writes `length` bytes into an array of 16 of its frame, through a
+# pointer the compiler cannot bound: past 16 it overruns the array, over
+# the canary's copy, and the host then ends by SIGABRT, 134 from the
+# shell, with __stack_chk_fail's line on fd 2. The host makes itself not
+# dumpable, so that the death dumps no core.
+cat > "$work/plugin-ssp.c" << 'EOF'
+int plugin_fill(unsigned char byte, unsigned long length) {
+    unsigned char array[16];
+    unsigned char *p = array;
+    __asm__ volatile("" : "+r"(p) : : "memory");
+    for (unsigned long i = 0; i < length; i++) p[i] = byte;
+    __asm__ volatile("" : : "r"(p) : "memory");
+    int sum = 0;
+    for (unsigned long i = 0; i < sizeof array; i++) sum += array[i];
+    return sum;
+}
+EOF
+cat > "$work/host-ssp.c" << 'EOF'
+#include <lightc/library.h>
+#include <lightc/syscall.h>
+
+int main(int argc, char **argv, char **envp) {
+    (void)envp;
+    if (argc < 3) return 2;
+    lc_result_ptr lib = lc_library_open(argv[1]);
+    if (lc_ptr_is_err(lib)) return 3;
+    lc_result_ptr sym = lc_library_find_symbol(lib.value, "plugin_fill");
+    if (lc_ptr_is_err(sym)) return 4;
+    int (*fill)(unsigned char, unsigned long);
+    __builtin_memcpy(&fill, &sym.value, sizeof fill);
+    unsigned long length = 0;
+    for (const char *d = argv[2]; *d >= '0' && *d <= '9'; d++) length = length * 10 + (unsigned long)(*d - '0');
+    if (lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 5;
+    int sum = fill(1, length);
+    lc_library_close(lib.value);
+    return sum == 16 ? 0 : 6;
+}
+EOF
+$CC $cflags -fPIC -shared -nostdlib -fstack-protector-strong "$work/plugin-ssp.c" -o "$work/plugin-ssp.so" ||
+    fail "the plugin built with the stack protector did not build"
+nm -u "$work/plugin-ssp.so" | awk '$NF == "__stack_chk_fail" { found = 1 } END { exit !found }' ||
+    fail "the plugin built with -fstack-protector-strong imports no __stack_chk_fail: $(nm -u "$work/plugin-ssp.so" | tr '\n' ' ')"
+$CC $cflags "$work/host-ssp.c" $libs -o "$work/host-ssp" || fail "the host of the plugin with the stack protector did not build"
+status=0
+"$work/host-ssp" "$work/plugin-ssp.so" 16 || status=$?
+[ "$status" -eq 0 ] || fail "the plugin built with the stack protector did not load and run: status $status"
+status=0
+"$work/host-ssp" "$work/plugin-ssp.so" 64 2> "$work/host-ssp.err" || status=$?
+[ "$status" -eq 134 ] || fail "an overrun in the plugin built with the stack protector ended its host with status $status, not 134 (SIGABRT)"
+grep -q '^lightc: __stack_chk_fail: the stack protector found a smashed stack$' "$work/host-ssp.err" || {
+    cat "$work/host-ssp.err" >&2
+    fail "an overrun in the plugin built with the stack protector did not write __stack_chk_fail's line"
+}
+echo "ok: a plugin built with the stack protector imports __stack_chk_fail, loads, runs, and its overrun ends the host by SIGABRT"
+
+# A program with a __stack_chk_fail of its own, as one built with the
+# stack protector had to define before lightc did, and a function built
+# with it. Its definition takes the place of lightc's and satisfies every
+# reference to it, so the program links tcb.o only for another of its
+# symbols, and this one, which neither allocates nor starts a thread,
+# links none: _start runs no hook. Linked with -Wl,-u,lc_tcb_bootstrap_main,
+# as src/tcb.c and the docs tell such a program to be, it links tcb.o and
+# its hook, runs, and an overrun calls its own __stack_chk_fail, which
+# exits 77. Linked without, on x86_64 its first function built with the
+# stack protector reads %fs:0x28 with no thread pointer and dies by
+# SIGSEGV, 139 from the shell, as the docs say; on aarch64 lightc's
+# __stack_chk_guard, which the function reads, links tcb.o all the same.
+# Where the link links tcb.o for another object, as a mode's own objects
+# may, it runs there too: the link map says which this is.
+cat > "$work/own-chk.c" << 'EOF'
+#include <lightc/syscall.h>
+
+void __stack_chk_fail(void) { lc_kernel_exit(77); }
+
+__attribute__((noinline)) static int fill(unsigned long length) {
+    unsigned char array[16];
+    unsigned char *p = array;
+    __asm__ volatile("" : "+r"(p) : : "memory");
+    for (unsigned long i = 0; i < length; i++) p[i] = 1;
+    __asm__ volatile("" : : "r"(p) : "memory");
+    int sum = 0;
+    for (unsigned long i = 0; i < sizeof array; i++) sum += array[i];
+    return sum;
+}
+
+int main(int argc, char **argv, char **envp) {
+    (void)argv; (void)envp;
+    return fill(argc > 1 ? 64 : 16) == 16 ? 0 : 6;
+}
+EOF
+$CC $cflags -fstack-protector-strong "$work/own-chk.c" $libs -Wl,-u,lc_tcb_bootstrap_main -o "$work/own-chk-u" ||
+    fail "the program with its own __stack_chk_fail did not build with -Wl,-u,lc_tcb_bootstrap_main"
+$CC $cflags -fstack-protector-strong "$work/own-chk.c" $libs -Wl,-Map,"$work/own-chk.map" -o "$work/own-chk" ||
+    fail "the program with its own __stack_chk_fail did not build"
+status=0
+"$work/own-chk-u" || status=$?
+[ "$status" -eq 0 ] || fail "the program with its own __stack_chk_fail, linked with -Wl,-u,lc_tcb_bootstrap_main, ended with status $status, not 0"
+status=0
+"$work/own-chk-u" overrun || status=$?
+[ "$status" -eq 77 ] || fail "an overrun in the program with its own __stack_chk_fail ended it with status $status, not its own 77"
+if grep -q 'liblightc\.a(tcb\.o)' "$work/own-chk.map"; then
+    own_tcb="links tcb.o"
+    own_status=0
+else
+    case $($CC -dumpmachine) in
+        x86_64*) ;;
+        *) fail "the program with its own __stack_chk_fail links no tcb.o, though its code reads lightc's __stack_chk_guard" ;;
+    esac
+    own_tcb="links no tcb.o"
+    own_status=139
+fi
+status=0
+(ulimit -c 0; exec "$work/own-chk") > /dev/null 2>&1 || status=$?
+[ "$status" -eq "$own_status" ] ||
+    fail "the program with its own __stack_chk_fail, linked without -Wl,-u,lc_tcb_bootstrap_main, $own_tcb and ended with status $status, not $own_status, which the docs say"
+echo "ok: a program with its own __stack_chk_fail runs, and calls its own, when linked with -Wl,-u,lc_tcb_bootstrap_main, and without it $own_tcb and ends with status $own_status"
+
 # --- A deprecated function warns, and still builds ---
 
 cat > "$work/deprecated.c" << 'EOF'
@@ -547,11 +696,29 @@ member() {
 [ -n "$(member process.o)" ] || fail "the program that forks and clones links no process.o"
 # _start reaches the setup of main's control block through a weak
 # reference too, so on every arch the map shows what process.o refers to.
-if [ -n "$(member heap.o)$(member thread.o)$(member tcb.o)" ]; then
+if [ -n "$(member heap.o)$(member thread.o)" ]; then
     cat "$work/forker.members" >&2
-    fail "a program that forks and clones but never allocates links heap.o, thread.o or tcb.o"
+    fail "a program that forks and clones but never allocates links heap.o or thread.o"
 fi
-echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o nor tcb.o"
+# tcb.o only for the stack protector: process.o, built with it as the
+# library is, calls __stack_chk_fail, which tcb.o defines, and then the
+# program keeps it. Where process.o calls none, the program links no tcb.o.
+nm_tool=${NM:-$($CC -print-prog-name=nm)}
+process_ssp=$("$nm_tool" "$lib" 2>/dev/null | awk '/^process\.o:$/ { on = 1; next }
+                                                /^[^ ].*:$/ { on = 0 }
+                                                on && $1 == "U" && $2 == "__stack_chk_fail" { print "yes"; exit }')
+if [ "$process_ssp" = yes ]; then
+    [ -n "$(member tcb.o)" ] || fail "a program that forks and clones links no tcb.o, though process.o calls __stack_chk_fail"
+    "$nm_tool" "$work/forker" | awk '$NF == "__stack_chk_fail" && $(NF - 1) ~ /^[TW]$/ { found = 1 } END { exit !found }' ||
+        fail "a program that forks and clones links tcb.o but keeps no __stack_chk_fail, so something else took it"
+    echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o, and tcb.o for process.o's stack protector"
+else
+    if [ -n "$(member tcb.o)" ]; then
+        cat "$work/forker.members" >&2
+        fail "a program that forks and clones but never allocates links tcb.o, though process.o calls no __stack_chk_fail"
+    fi
+    echo "ok: a program that forks and clones but never allocates links neither heap.o nor thread.o nor tcb.o"
+fi
 # process.o names the heap's fork hooks, its release of a thread's heap
 # state and its state for a child of lc_kernel_clone as weak references
 # (nm type w), which pull in no heap.o; a strong one (U) would. The same
@@ -703,23 +870,64 @@ kept_of() {
     comm -12 "$work/kept.object" "$work/kept.program"
 }
 
+# hello's main has an array, msg, which -fstack-protector-strong
+# instruments: then it calls __stack_chk_fail, which links tcb.o, whose
+# hook seeds the canary before main. hello is built three ways: with the
+# Cflags alone, so with the compiler's default, which most distributions'
+# GCC make -fstack-protector-strong and clang may not; with
+# -fno-stack-protector, so that nothing it reaches is built with the
+# stack protector, as the library functions it calls, inline system calls,
+# are not; and with -fstack-protector-strong. Each links no heap.o,
+# thread.o or memory.o, and keeps nothing of thread_asm.o; the first links
+# tcb.o where its main calls __stack_chk_fail, the second none, and the
+# third does.
+# Checks the program $1, whose link map is $2, built with the stack
+# protector where $3 is yes.
+check_hello_links() {
+    link_members "$2" > "$2.members"
+    for object in heap.o thread.o memory.o; do
+        if has_member "$2.members" "$object"; then
+            cat "$2.members" >&2
+            fail "$1 links $object"
+        fi
+    done
+    if [ "$3" = yes ]; then
+        has_member "$2.members" tcb.o || fail "$1, whose main is built with the stack protector, links no tcb.o"
+    elif has_member "$2.members" tcb.o; then
+        cat "$2.members" >&2
+        fail "$1, built with nothing of the stack protector, links tcb.o"
+    fi
+    [ -z "$(kept_of thread_asm.o "$1")" ] || fail "$1 keeps $(kept_of thread_asm.o "$1") of thread_asm.o"
+    echo "ok: $1 links no heap.o, thread.o or memory.o, $([ "$3" = yes ] && echo "tcb.o for the stack protector" || echo "no tcb.o"), and keeps nothing of thread_asm.o; its members:" \
+        $(sed 's/^[^(]*(\([^)]*\)).*/\1/' "$2.members")
+}
+$CC $cflags -c examples/hello.c -o "$work/hello-cflags.o" || fail "hello did not compile with the Cflags"
+if "$nm_tool" -u "$work/hello-cflags.o" | awk '$NF == "__stack_chk_fail" { found = 1 } END { exit !found }'; then
+    hello_ssp=yes
+else
+    hello_ssp=no
+fi
+echo "hello built with the Cflags is built with the stack protector: $hello_ssp"
 $CC $cflags examples/hello.c $libs -Wl,-Map,"$work/hello.map" -o "$work/hello-map" ||
     fail "hello did not build with a link map"
-link_members "$work/hello.map" > "$work/hello.members"
-for object in heap.o thread.o tcb.o memory.o; do
-    if has_member "$work/hello.members" "$object"; then
-        cat "$work/hello.members" >&2
-        fail "hello links $object"
-    fi
-done
-[ -z "$(kept_of thread_asm.o "$work/hello-map")" ] || fail "hello keeps $(kept_of thread_asm.o "$work/hello-map") of thread_asm.o"
-echo "ok: hello links no heap.o, thread.o, tcb.o or memory.o and keeps nothing of thread_asm.o; its members:" \
-    $(sed 's/^[^(]*(\([^)]*\)).*/\1/' "$work/hello.members")
+check_hello_links "$work/hello-map" "$work/hello.map" "$hello_ssp"
+$CC $cflags -fno-stack-protector examples/hello.c $libs -Wl,-Map,"$work/hello-nossp.map" -o "$work/hello-nossp" ||
+    fail "hello did not build with -fno-stack-protector"
+check_hello_links "$work/hello-nossp" "$work/hello-nossp.map" no
+$CC $cflags -fstack-protector-strong examples/hello.c $libs -Wl,-Map,"$work/hello-ssp.map" -o "$work/hello-ssp" ||
+    fail "hello did not build with -fstack-protector-strong"
+check_hello_links "$work/hello-ssp" "$work/hello-ssp.map" yes
 
 # Nor does hello make a system call before main, as the heap's setup did
-# (arch_prctl, on x86_64): under a seccomp filter that allows the execve
-# that starts it, write and exit_group, and kills the process on any other
-# call, it must print and exit 0.
+# (arch_prctl, on x86_64), unless it is built with the stack protector:
+# under a seccomp filter that allows the execve that starts it, write and
+# exit_group, and kills the process on any other call, it must print and
+# exit 0. With the stack protector, tcb.o's hook installs main's control
+# block, whose word at %fs:0x28 is the canary, with one
+# arch_prctl(ARCH_SET_FS) on x86_64, and on aarch64 sets its thread
+# pointer and __stack_chk_guard with no system call: the second filter
+# allows that arch_prctl too, and only with ARCH_SET_FS, and is the first
+# on aarch64. ONLY_THREAD_POINTER builds the second.
 cat > "$work/only.c" << 'EOF'
 #include <lightc/syscall.h>
 
@@ -740,7 +948,9 @@ typedef struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } only_insn;
 typedef struct { uint16_t length; const only_insn *filter; } only_program;
 
 /* Executes argv[1] under a filter that allows execve, write and exit_group,
- * by the offsets of struct seccomp_data: nr at 0, arch at 4. */
+ * and with ONLY_THREAD_POINTER on x86_64 arch_prctl(ARCH_SET_FS) too, by
+ * the offsets of struct seccomp_data: nr at 0, arch at 4, the low half of
+ * the first argument at 16. */
 int main(int argc, char **argv, char **envp) {
     if (argc < 2) return 2;
     static const only_insn filter[] = {
@@ -748,9 +958,18 @@ int main(int argc, char **argv, char **envp) {
         { ONLY_JEQ_K, 1, 0, ONLY_AUDIT_ARCH },
         { ONLY_RET_K, 0, 0, ONLY_RET_KILL_PROCESS },
         { ONLY_LD_W_ABS, 0, 0, 0 },
+#if defined(ONLY_THREAD_POINTER) && defined(__x86_64__)
+        { ONLY_JEQ_K, 6, 0, SYS_execve },
+        { ONLY_JEQ_K, 5, 0, SYS_write },
+        { ONLY_JEQ_K, 4, 0, SYS_exit_group },
+        { ONLY_JEQ_K, 0, 2, SYS_arch_prctl },
+        { ONLY_LD_W_ABS, 0, 0, 16 },
+        { ONLY_JEQ_K, 1, 0, 0x1002 },    /* ARCH_SET_FS */
+#else
         { ONLY_JEQ_K, 3, 0, SYS_execve },
         { ONLY_JEQ_K, 2, 0, SYS_write },
         { ONLY_JEQ_K, 1, 0, SYS_exit_group },
+#endif
         { ONLY_RET_K, 0, 0, ONLY_RET_KILL_PROCESS },
         { ONLY_RET_K, 0, 0, ONLY_RET_ALLOW },
     };
@@ -762,19 +981,48 @@ int main(int argc, char **argv, char **envp) {
 }
 EOF
 $CC $cstd $cflags "$work/only.c" $libs -o "$work/only" || fail "the seccomp launcher did not build"
-status=0
-out=$("$work/only" "$work/hello-map") || status=$?
-case $status in
-    0) ;;
-    3|4) fail "the seccomp launcher could not install its filter (status $status)" ;;
-    159) fail "hello made a system call other than write and exit_group, which killed it with SIGSYS" ;;
-    *) fail "hello under a filter of execve, write and exit_group ended with status $status" ;;
+$CC $cstd $cflags -DONLY_THREAD_POINTER "$work/only.c" $libs -o "$work/only-tp" ||
+    fail "the seccomp launcher that allows the thread pointer's arch_prctl did not build"
+# Runs the program $2 under the launcher $1, which must let it print and
+# exit 0; $3 names the calls the launcher allows.
+run_only() {
+    status=0
+    out=$("$1" "$2") || status=$?
+    case $status in
+        0) ;;
+        3|4) fail "the seccomp launcher could not install its filter (status $status)" ;;
+        159) fail "$2 made a system call other than $3, which killed it with SIGSYS" ;;
+        *) fail "$2 under a filter of $3 ended with status $status" ;;
+    esac
+    case $out in
+        "hello from lightc"*) ;;
+        *) fail "$2 under a filter of $3 printed '$out'" ;;
+    esac
+}
+run_only "$work/only" "$work/hello-nossp" "execve, write and exit_group"
+echo "ok: hello built with -fno-stack-protector makes no system call but write and exit_group"
+case $($CC -dumpmachine) in
+    x86_64*) tp_calls="execve, write, exit_group and arch_prctl(ARCH_SET_FS)" ;;
+    *) tp_calls="execve, write and exit_group" ;;
 esac
-case $out in
-    "hello from lightc"*) ;;
-    *) fail "hello under a filter of execve, write and exit_group printed '$out'" ;;
+run_only "$work/only-tp" "$work/hello-ssp" "$tp_calls"
+# On x86_64 that arch_prctl is needed, not only allowed: under the first
+# filter, hello built with the stack protector is killed by SIGSYS, 159
+# from the shell, with no core.
+case $($CC -dumpmachine) in
+    x86_64*)
+        status=0
+        (ulimit -c 0; exec "$work/only" "$work/hello-ssp") > /dev/null 2>&1 || status=$?
+        [ "$status" -eq 159 ] ||
+            fail "hello built with the stack protector under a filter of execve, write and exit_group ended with status $status, not 159 (SIGSYS): has its arch_prctl gone?"
+        ;;
 esac
-echo "ok: hello makes no system call but write and exit_group"
+if [ "$hello_ssp" = yes ]; then
+    run_only "$work/only-tp" "$work/hello-map" "$tp_calls"
+else
+    run_only "$work/only" "$work/hello-map" "execve, write and exit_group"
+fi
+echo "ok: hello built with the stack protector makes no system call but $tp_calls, and with the Cflags as its build says"
 
 # What a program needs and nothing refers to, which the linker scripts
 # KEEP. The build ID check_hello checks above. The references to the ABI
@@ -915,9 +1163,12 @@ echo "ok: a program that reaches the $asm_symbols functions of the assembly obje
 # The startup hooks: tests/test_start.c, built as the suite that reads the
 # startup data and never allocates, and as the one that allocates. Each
 # must pass. The first links memory.o, whose lc_runtime_init _start called,
-# and no heap.o, thread.o or tcb.o, and keeps nothing of thread_asm.o (see
-# hello above); the second heap.o, and tcb.o, whose lc_tcb_bootstrap_main
-# _start called, and memory.o.
+# and no heap.o or thread.o, and keeps nothing of thread_asm.o (see hello
+# above); it links tcb.o only for the stack protector, as the functions of
+# tests/test.h and of the library's objects it links, print.o's among
+# them, are built with it, and then keeps __stack_chk_fail, and the suite
+# checks the block and the seed; the second heap.o, and tcb.o, whose
+# lc_tcb_bootstrap_main _start called, and memory.o.
 for suite in data heap; do
     case $suite in
         data) define= ;;
@@ -934,12 +1185,16 @@ for suite in data heap; do
     has_member "$exe.members" memory.o || fail "test_start_$suite links no memory.o"
     case $suite in
         data)
-            for object in heap.o thread.o tcb.o; do
+            for object in heap.o thread.o; do
                 if has_member "$exe.members" "$object"; then
                     cat "$exe.members" >&2
                     fail "test_start_data, which never allocates, links $object"
                 fi
             done
+            if has_member "$exe.members" tcb.o; then
+                "$nm_tool" "$exe" | awk '$NF == "__stack_chk_fail" && $(NF - 1) ~ /^[TW]$/ { found = 1 } END { exit !found }' ||
+                    fail "test_start_data links tcb.o but keeps no __stack_chk_fail, so something else took it"
+            fi
             [ -z "$(kept_of thread_asm.o "$exe")" ] || fail "test_start_data, which never allocates, keeps code of thread_asm.o"
             ;;
         heap)
@@ -948,7 +1203,7 @@ for suite in data heap; do
             ;;
     esac
 done
-echo "ok: test_start_data passes with memory.o and no heap.o or tcb.o, and test_start_heap with heap.o and tcb.o"
+echo "ok: test_start_data passes with memory.o, no heap.o, and tcb.o only for the stack protector, and test_start_heap with heap.o and tcb.o"
 
 # Each startup hook is a weak reference of _start, which is 0 where the
 # program does not link the hook's object: then nothing the hook sets up
@@ -963,8 +1218,8 @@ for object in heap thread tcb coroutine lightio memory; do
     [ -s "$work/$object.syms" ] || fail "the installed $object.o defines no symbol"
 done
 hook_programs=0
-for exe in "$work/hello-map" "$work/forker" "$work/execer" "$work/stopper" "$work/asm" \
-           "$work/test_start_data" "$work/test_start_heap" "$work/host" "$work/arena"; do
+for exe in "$work/hello-map" "$work/hello-nossp" "$work/hello-ssp" "$work/forker" "$work/execer" "$work/stopper" "$work/asm" \
+           "$work/test_start_data" "$work/test_start_heap" "$work/host" "$work/host-ssp" "$work/arena"; do
     program_symbols "$exe" > "$work/exe.syms"
     for pair in heap:lc_tcb_bootstrap_main thread:lc_tcb_bootstrap_main tcb:lc_tcb_bootstrap_main \
                 coroutine:lc_tcb_bootstrap_main lightio:lc_tcb_bootstrap_main memory:lc_runtime_init; do

@@ -9,9 +9,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The status the suite's __stack_chk_fail ends the process with. */
-#define SSP_FAILED 86
-
 /* The most blocks ssp_allocate_inside_a_frame holds at once. */
 #define SSP_HELD_MAX 768
 

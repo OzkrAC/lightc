@@ -23,8 +23,11 @@
  * links no heap.o for them, and then none runs: a fork or clone then
  * touches no state of the library but the program's hooks. A program that
  * allocates nothing and starts no thread links neither heap.o nor
- * thread.o, nor tcb.o, on both arches, as _start too reaches the control
- * block's setup through a weak reference. lc_atfork references nothing
+ * thread.o, on both arches. It links tcb.o all the same, for the stack
+ * protector: functions of this file are built with it, and call
+ * __stack_chk_fail, which tcb.o defines, so _start runs the hook that
+ * seeds the canary and installs main's block, unless the program defines
+ * its own __stack_chk_fail (src/tcb.c). lc_atfork references nothing
  * outside this file but inline system calls, so it links nothing more into
  * a program that forks.
  *
@@ -58,9 +61,12 @@
 [[gnu::weak]] int32_t *lc_heap_clone_child(void *tls);
 
 /* The block of a child of lc_kernel_clone with CLONE_SETTLS, in tcb.c:
- * src/tcb.h. Weak, as including that header would link tcb.o into every
- * program that forks: a program that links no tcb.o has no thread that
- * reads the thread pointer, and its child gets 0 there, as before. */
+ * src/tcb.h. Weak, as this file reads no thread pointer itself: built
+ * with the stack protector, as the library is, it links tcb.o through
+ * __stack_chk_fail, unless the program defines its own (src/tcb.c), and
+ * every child of a CLONE_SETTLS gets a block, with the caller's canary;
+ * where the program links no tcb.o its child gets 0 there (see
+ * lc_kernel_clone below). */
 [[gnu::weak]] void *lc_tcb_clone_child(void *stack_top, void **tls);
 
 /* The thread module's fork hook, in thread.c: src/thread_internal.h. */
@@ -328,8 +334,17 @@ lc_sysret lc_kernel_clone(int64_t flags, void *stack_top, int (*fn)(void *), voi
      * which it can use while the caller does not: forced onto one of its
      * own, it would leave that behind at its exec or exit. lc_kernel_clone
      * has no TLS argument, so a CLONE_SETTLS the caller asks for gets a
-     * block of its own too, also without CLONE_VM. Without tcb.o nothing
-     * reads the thread pointer, and the child gets 0. */
+     * block of its own too, also without CLONE_VM, which holds the caller's
+     * canary on x86_64, so that the child's code built with the stack
+     * protector, this file's among it, checks its frames with the canary
+     * of every thread of the process. In a program that links no tcb.o the
+     * child gets 0, the thread pointer that nothing set before main. Such
+     * a program links this file built with the stack protector only where
+     * it defines its own __stack_chk_fail, and on aarch64 its own
+     * __stack_chk_guard (src/tcb.c): on aarch64 code built with it reads
+     * the canary from that global, not through the thread pointer, but on
+     * x86_64 the program's first function built with it, this one among
+     * them, has already faulted reading %fs:0x28. */
     if ((flags & (CLONE_VM | CLONE_VFORK)) == CLONE_VM) flags |= CLONE_SETTLS;
     void *tls = NULL;
     if ((flags & CLONE_SETTLS) && lc_tcb_clone_child) stack_top = lc_tcb_clone_child(stack_top, &tls);

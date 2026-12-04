@@ -258,6 +258,14 @@ test_bpf                         7
 # HEAP-thread-exit-leak above), and says so without a SKIP: line.
 test_tcb                         4
 
+# test_stack_protector's test that __stack_chk_fail ends the process with
+# exit_group(134) where its tgkill fails needs a seccomp filter, which
+# qemu-user does not run, so it skips, and so do its two tests of a
+# CLONE_VM child of lc_kernel_clone, as qemu-user refuses CLONE_VM without
+# CLONE_THREAD: three. Its deaths by SIGABRT run, in main, in a thread and
+# in a fork's child.
+test_stack_protector             3
+
 # The torture programs of ninja torture (tests/torture.h) are not run by
 # the aarch64-qemu job, so none has a count here: a count of a program the
 # job does not run would fail its comparison. Run by hand under qemu-user,

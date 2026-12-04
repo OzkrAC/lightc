@@ -62,6 +62,18 @@
 #include <lightc/memory.h>   /* LC_AT_* */
 #include "kernel.h"          /* Elf64_*, PT_DYNAMIC, DT_*, R_* */
 
+/* The attribute no_stack_protector keeps the stack protector out of
+ * lc_start_relocate whatever the flags, and a compiler that did not know
+ * it would only warn and build one that reads the canary before it is
+ * set, on x86_64 at %fs:0x28 with no thread pointer: so one that does not
+ * know it builds nothing. It is spelled __attribute__((no_stack_protector)),
+ * which GCC and clang have both known since their version 11. */
+#if !defined(__has_attribute)
+#error "lightc: this compiler has no __has_attribute, to say it knows __attribute__((no_stack_protector)), which src/reloc.c needs"
+#elif !__has_attribute(no_stack_protector)
+#error "lightc: this compiler does not know __attribute__((no_stack_protector)), which src/reloc.c needs"
+#endif
+
 #if defined(__x86_64__)
 #define RELOC_NONE     R_X86_64_NONE
 #define RELOC_RELATIVE R_X86_64_RELATIVE
@@ -78,7 +90,7 @@ void lc_start_relocate(const uint64_t *stack, const Elf64_Dyn *dynamic);
 /* Applies the program's own relative relocations, with `stack` the stack
  * the kernel left at entry (argc, argv, envp, the auxiliary vector) and
  * `dynamic` the address of the program's dynamic section now: see above. */
-[[gnu::no_stack_protector, gnu::no_sanitize("undefined"), gnu::no_instrument_function]]
+[[gnu::no_sanitize("undefined"), gnu::no_instrument_function]] __attribute__((no_stack_protector))
 void lc_start_relocate(const uint64_t *stack, const Elf64_Dyn *dynamic) {
     /* argc, then argv's argc pointers and NULL, then envp to its NULL,
      * then the auxiliary vector. */

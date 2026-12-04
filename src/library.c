@@ -224,12 +224,56 @@ static int32_t symbol_address(const lc_library *lib, const Elf64_Sym *sym, uint6
     return LC_OK;
 }
 
-/* The value of `sym` for a relocation: S. An undefined weak symbol is 0. An
- * undefined strong one has no definition to bind to, since the loader has
- * no other object to search, so it fails the load with LC_ERR_RELOC_FAILED;
- * a TLS or IFUNC symbol fails it with LC_ERR_UNSUPPORTED. */
+/*
+ * The stack protector's symbols, in src/tcb.c: the program's own, which
+ * the loader gives a plugin that imports them. Code built with
+ * -fstack-protector imports them though its source names neither, as a
+ * plugin built with lightc.pc's Cflags is wherever the compiler defaults
+ * to it, as distributions' GCC does: each function with an array calls
+ * __stack_chk_fail when its canary changed, and on aarch64 reads the
+ * canary from __stack_chk_guard; on x86_64 it reads the canary at
+ * %fs:0x28, which is the program's already, as a plugin runs on the
+ * program's threads. So the plugin's functions check their frames with
+ * the program's canary, and end the process as the program's do. A plugin
+ * that defines either itself keeps its own, as a symbol it defines is not
+ * an import. Naming them here links tcb.o into a program that links
+ * lc_library_open and defines neither itself, as the heap it allocates
+ * with does anyway.
+ */
+extern void __stack_chk_fail(void);
+#if defined(__aarch64__)
+extern uintptr_t __stack_chk_guard;
+#endif
+
+/* The program's address for `sym`, an undefined symbol of the library,
+ * into *out, where it is one of the stack protector's. False for any other
+ * name: the loader searches no other object. */
+static bool program_symbol(const lc_library *lib, const Elf64_Sym *sym, uint64_t *out) {
+    if (lib->strtab == NULL || sym->st_name >= lib->strtab_size) return false;
+    const char *name = lib->strtab + sym->st_name;
+    const char *end = lib->strtab + lib->strtab_size;
+    if (str_equal_bounded(name, end, "__stack_chk_fail")) {
+        *out = (uint64_t)(uintptr_t)&__stack_chk_fail;
+        return true;
+    }
+#if defined(__aarch64__)
+    if (str_equal_bounded(name, end, "__stack_chk_guard")) {
+        *out = (uint64_t)(uintptr_t)&__stack_chk_guard;
+        return true;
+    }
+#endif
+    return false;
+}
+
+/* The value of `sym` for a relocation: S. An undefined symbol of the stack
+ * protector's is the program's (program_symbol), and any other undefined
+ * weak one is 0. Any other undefined strong one has no definition to bind
+ * to, since the loader has no other object to search, so it fails the
+ * load with LC_ERR_RELOC_FAILED; a TLS or IFUNC symbol fails it with
+ * LC_ERR_UNSUPPORTED. */
 static int32_t reloc_symbol_value(const lc_library *lib, const Elf64_Sym *sym, uint64_t *out) {
     if (sym->st_shndx == SHN_UNDEF) {
+        if (program_symbol(lib, sym, out)) return LC_OK;
         if (ELF64_ST_BIND(sym->st_info) != STB_WEAK) return LC_ERR_RELOC_FAILED;
         *out = 0;
         return LC_OK;

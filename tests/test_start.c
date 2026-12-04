@@ -13,16 +13,25 @@
  *                    allocates. It links memory.o, whose lc_runtime_init
  *                    _start must have called for those to give main's
  *                    arguments and the kernel's auxiliary vector, and no
- *                    heap.o, thread.o or tcb.o: no setup of the thread
- *                    pointer was made, so on x86_64 no arch_prctl ran
- *                    before main.
+ *                    heap.o or thread.o. It links tcb.o only for the
+ *                    stack protector: its functions with an array, and
+ *                    the library's in the objects it links, call
+ *                    __stack_chk_fail, which tcb.o defines, so _start
+ *                    must have run tcb.o's hook before main, which
+ *                    installed main's control block and seeded the
+ *                    canary. Built and linked with no code built with
+ *                    the stack protector, it would link no tcb.o, and
+ *                    then no setup of the thread pointer was made, so
+ *                    on x86_64 no arch_prctl ran before main; the suite
+ *                    checks whichever it links.
  *   test_start_heap  (TEST_START_HEAP) allocates and frees, and of the
  *                    startup data reads only the page size, as the heap
  *                    does. It links heap.o, and so tcb.o, whose setup
  *                    _start must have made before main, so that the
  *                    heap's first read of the thread pointer finds main's
  *                    control block, and memory.o, from which the heap
- *                    takes the page size.
+ *                    takes the page size. The hook seeded the canary
+ *                    too.
  *
  * Each finds what it links through weak references of its own to the two
  * hooks and to main's control block: the address of one whose object the
@@ -63,8 +72,27 @@
 #else
 [[gnu::weak]] void lc_tcb_bootstrap_main(void *stack);
 [[gnu::weak]] extern unsigned char lc_tcb_main[];
+/* The hooks of a fork in heap.o and thread.o, which process.c names
+ * through weak references, as weak references of this suite's own: NULL,
+ * as the suite links neither. */
+[[gnu::weak]] void lc_heap_fork_prepare(void);
+[[gnu::weak]] void lc_thread_fork_child(void);
 #endif
 #pragma weak lc_runtime_init
+
+/* The stack protector's canary on aarch64, in tcb.o: a weak reference of
+ * this suite's own, NULL where the program links no tcb.o. */
+#if defined(__aarch64__)
+[[gnu::weak]] extern uintptr_t __stack_chk_guard;
+#endif
+
+/* Whether this file is built with the stack protector: its functions with
+ * an array then call __stack_chk_fail, which links tcb.o. */
+#if defined(__SSP__) || defined(__SSP_STRONG__) || defined(__SSP_ALL__) || defined(__SSP_EXPLICIT__)
+#define TEST_START_SSP 1
+#else
+#define TEST_START_SSP 0
+#endif
 
 /* The entry point, which the kernel gives as AT_ENTRY: _start, or in a
  * static PIE _start_pie (arch/<arch>/start_pie.S), which relocates the
@@ -83,6 +111,32 @@ static char **main_envp;
  * FS's base on x86_64, TPIDR_EL0 on aarch64. */
 static uintptr_t main_thread_pointer;
 static bool      main_thread_pointer_read;
+
+/* The stack protector's canary as main found it: the word at %fs:0x28 on
+ * x86_64, __stack_chk_guard on aarch64; 0 where the program links no
+ * tcb.o, whose hook seeds it. */
+static uint64_t main_canary;
+
+static void read_canary(void) {
+#if defined(__x86_64__)
+    if (main_thread_pointer_read && main_thread_pointer != 0)
+        __asm__ volatile("movq %%fs:0x28, %0" : "=r"(main_canary));
+#elif defined(__aarch64__)
+    if (&__stack_chk_guard != NULL) main_canary = __stack_chk_guard;
+#endif
+}
+
+/* The canary _start's hook seeds (src/tcb.c): the first 8 of the 16
+ * bytes AT_RANDOM names, as a word whose lowest byte is then 0; 0 when
+ * the auxiliary vector has no AT_RANDOM. */
+static uint64_t seeded_canary(void) {
+    lc_result random = lc_auxv_get(LC_AT_RANDOM);
+    if (random.error != 0 || random.value == 0) return 0;
+    const uint8_t *bytes = (const uint8_t *)(uintptr_t)random.value;
+    uint64_t seed = 0;
+    for (unsigned i = 0; i < 8; i++) seed |= (uint64_t)bytes[i] << (8 * i);
+    return seed & ~(uint64_t)0xff;
+}
 
 #if defined(__x86_64__)
 #define ARCH_GET_FS_CODE 0x1003     /* ARCH_GET_FS of <asm/prctl.h> */
@@ -211,14 +265,34 @@ static void test_auxv_is_the_kernels(void) {
     TEST_ASSERT_EQ((uint64_t)entry.value, (uint64_t)ENTRY_POINT);
 }
 
-/* No heap.o and no tcb.o: neither the hook nor main's control block is
- * linked, and nothing set the thread pointer before main, which the
- * kernel starts at 0 on both arches. */
-static void test_no_heap_and_no_thread_pointer(void) {
-    TEST_ASSERT(lc_tcb_bootstrap_main == NULL);
-    TEST_ASSERT(lc_tcb_main == NULL);
+/* No heap.o or thread.o. tcb.o only where code built with the stack
+ * protector needs it, as this file's is in the tree's builds: then _start
+ * ran its hook before main, the thread pointer is main's control block,
+ * lc_tcb_main, at its start on x86_64 and below its last 16 bytes on
+ * aarch64, and the canary is the seed of AT_RANDOM. Without tcb.o neither
+ * the hook nor main's block is linked, and nothing set the thread pointer
+ * or a canary before main: the kernel starts the thread pointer at 0 on
+ * both arches. */
+static void test_no_heap_and_a_block_only_for_the_stack_protector(void) {
+    TEST_ASSERT(lc_heap_fork_prepare == NULL);
+    TEST_ASSERT(lc_thread_fork_child == NULL);
     TEST_REQUIRE(main_thread_pointer_read);
-    TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)0);
+    if (TEST_START_SSP) TEST_ASSERT(lc_tcb_bootstrap_main != NULL);
+    if (lc_tcb_bootstrap_main == NULL) {
+        TEST_ASSERT(lc_tcb_main == NULL);
+        TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)0);
+        TEST_ASSERT_EQ(main_canary, (uint64_t)0);
+        return;
+    }
+    TEST_REQUIRE(lc_tcb_main != NULL);
+#if defined(__x86_64__)
+    TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)(uintptr_t)lc_tcb_main);
+#else
+    TEST_ASSERT(main_thread_pointer > (uintptr_t)lc_tcb_main);
+    TEST_ASSERT(main_thread_pointer - (uintptr_t)lc_tcb_main < 4096);
+#endif
+    TEST_ASSERT(main_canary != 0);
+    TEST_ASSERT_EQ(main_canary, seeded_canary());
 }
 
 #else
@@ -228,9 +302,9 @@ static void test_no_heap_and_no_thread_pointer(void) {
 /* tcb.o and memory.o are linked, so both hooks are, and _start ran the
  * control block's before main: the thread pointer is main's block's, which
  * on x86_64 is the block's own address, whose first word, the read of
- * %fs:0, is that address again, and whose canary at %fs:0x28 is 0 until
- * the stack protector seeds it; on aarch64 it is the address of the
- * block's last 16 bytes, which are 0. */
+ * %fs:0, is that address again, and whose canary at %fs:0x28 is the seed
+ * of AT_RANDOM; on aarch64 it is the address of the block's last 16
+ * bytes, which are 0, and the seed is in __stack_chk_guard. */
 static void test_heap_setup_ran_before_main(void) {
     TEST_REQUIRE(lc_tcb_bootstrap_main != NULL);
     TEST_REQUIRE((void *)&lc_tcb_main != NULL);
@@ -239,11 +313,13 @@ static void test_heap_setup_ran_before_main(void) {
     TEST_ASSERT_EQ((uint64_t)main_thread_pointer, (uint64_t)lc_tcb_thread_pointer(&lc_tcb_main));
 #if defined(__x86_64__)
     TEST_ASSERT(*(void *const *)main_thread_pointer == (void *)&lc_tcb_main);
-    TEST_ASSERT_EQ((uint64_t)((const uint64_t *)main_thread_pointer)[5], (uint64_t)0);
+    TEST_ASSERT_EQ((uint64_t)((const uint64_t *)main_thread_pointer)[5], main_canary);
 #else
     TEST_ASSERT_EQ(((const uint64_t *)main_thread_pointer)[0], (uint64_t)0);
     TEST_ASSERT_EQ(((const uint64_t *)main_thread_pointer)[1], (uint64_t)0);
 #endif
+    TEST_ASSERT(main_canary != 0);
+    TEST_ASSERT_EQ(main_canary, seeded_canary());
 }
 
 /* The main thread allocates, small blocks and a large one, writes them and
@@ -269,6 +345,7 @@ static void test_heap_allocates_on_the_main_thread(void) {
 
 int main(int argc, char **argv, char **envp) {
     main_thread_pointer_read = read_thread_pointer(&main_thread_pointer);
+    read_canary();
     main_argc = argc;
     main_argv = argv;
     main_envp = envp;
@@ -278,7 +355,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_startup_data_is_mains);
     TEST_RUN(test_env_get_finds_mains_variable);
     TEST_RUN(test_auxv_is_the_kernels);
-    TEST_RUN(test_no_heap_and_no_thread_pointer);
+    TEST_RUN(test_no_heap_and_a_block_only_for_the_stack_protector);
 #else
     TEST_RUN(test_heap_setup_ran_before_main);
     TEST_RUN(test_heap_allocates_on_the_main_thread);

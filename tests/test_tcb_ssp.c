@@ -5,8 +5,8 @@
  * returns: on x86_64 the word at %fs:0x28, which is the canary of the
  * thread's control block (src/tcb.h), and on aarch64 __stack_chk_guard.
  * A function whose canary changed between the two calls __stack_chk_fail,
- * which the suite defines, weak, to end the process with SSP_FAILED, so
- * that the test that ran it fails with that status.
+ * the library's (src/tcb.c), which ends the process by SIGABRT, so that
+ * the test that ran it fails.
  *
  * Before the control block, FS pointed at the thread's heap local, or at
  * the heap's TLS sentinel until its first allocation, and the word at

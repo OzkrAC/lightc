@@ -24,17 +24,21 @@
  * program links, in this order, with the stack as the kernel left it, at
  * argc, in %rdi:
  *
- *   lc_tcb_bootstrap_main       tcb.o: points FS at main's control block,
- *                               lc_tcb_main, while the process has one
- *                               thread, so that every read of the thread
- *                               pointer finds a block (see src/tcb.h)
+ *   lc_tcb_bootstrap_main       tcb.o: seeds the stack protector's
+ *                               canary from AT_RANDOM, then points FS at
+ *                               main's control block, lc_tcb_main, while
+ *                               the process has one thread, so that every
+ *                               read of the thread pointer finds a block,
+ *                               and every read of %fs:0x28 the canary
+ *                               (see src/tcb.h and src/tcb.c)
  *   lc_runtime_init             memory.o: keeps argc, argv, envp and the
  *                               auxiliary vector for the startup data
  *                               functions, and the page size of AT_PAGESZ
  *
  * Each is a weak reference, which takes no object out of liblightc.a: a
  * program that never allocates links no heap.o, and so no thread.o, and,
- * using no TLS key, scheduler or lightio loop either, no tcb.o, and makes
+ * using no TLS key, scheduler or lightio loop either, and linking no
+ * object with code built with the stack protector, no tcb.o, and makes
  * no arch_prctl before main, and one that also reads neither the
  * startup data nor the page size, and uses no arena and no
  * lc_allocate_pages, links no memory.o. The hook's address is then 0, and
@@ -42,21 +46,30 @@
  * hook: what a hook sets is read only by functions of the object that
  * defines it, or of an object that references it, the thread pointer by
  * those of the sources that include src/tcb.h, whose reference to the
- * hook links tcb.o, and the startup data by memory.c's, so a program that
- * links any of them links that object, and the hook with it, and the
- * relocation of _start's reference keeps the hook's section through
- * --gc-sections. A hook stays in the object whose state it sets up, for
- * this to hold.
+ * hook links tcb.o, the canary by code built with the stack protector,
+ * whose calls of __stack_chk_fail, which tcb.o defines, link it, and the
+ * startup data by memory.c's, so a program that links any of them links
+ * that object, and the hook with it, and the relocation of _start's
+ * reference keeps the hook's section through --gc-sections. A hook stays
+ * in the object whose state it sets up, for this to hold. The objects are
+ * what count: a program that calls none of the functions of an object
+ * that are built with the stack protector but links the object for
+ * another links tcb.o and runs the hook all the same. The one exception
+ * is a program that defines its own __stack_chk_fail, which then links
+ * tcb.o only for another of its symbols: src/tcb.c says what that costs
+ * and how to link it all the same.
  *
  * What comes later attaches here. A step that must run before every hook,
  * as a static PIE's relocation of itself does, runs before _start: a
  * static PIE enters at _start_pie (start_pie.S), which relocates the
  * program, the hooks' GOT entries among them, and goes on as _start, so
  * that a program that is not a PIE links none of it. A hook that needs the
- * thread pointer, as a stack protector's canary at %fs:0x28 does, goes
- * after lc_tcb_bootstrap_main, or is part of it, and before any hook
- * built with the stack protector; one that reads the auxiliary vector
- * walks it from the stack in %rdi.
+ * thread pointer goes after lc_tcb_bootstrap_main, or is part of it, as
+ * the stack protector's seed is. Nothing that runs before the seed may be
+ * built with the stack protector, nor have a frame live across it: _start
+ * here, _start_pie and its lc_start_relocate, and the hook with what it
+ * calls, each built without it (src/tcb.c); every later hook may be. One
+ * that reads the auxiliary vector walks it from the stack in %rdi.
  */
 
 .section .text

@@ -1,9 +1,9 @@
 /*
  * test_library.c — tests for lightc dynamic library loading.
  *
- * Loads test_plugin.so, plugins/page64k.so and plugins/versioned.so from
- * the suite's own directory, the one argv[0] names. The build puts the
- * plugins beside the suite, so build/test_library opens
+ * Loads test_plugin.so, plugins/page64k.so, plugins/versioned.so and
+ * plugins/ssp.so from the suite's own directory, the one argv[0] names.
+ * The build puts the plugins beside the suite, so build/test_library opens
  * build/test_plugin.so from any current directory, and building the suite
  * builds the plugins.
  * test_plugin.so exports: int plugin_add(int a, int b)
@@ -14,6 +14,7 @@
 #include <lightc/syscall.h>
 #include <lightc/heap.h>
 #include <lightc/io.h>
+#include <lightc/signal.h>
 
 /* Set by main: the plugin, the scratch file the malformed copies of it
  * are written to, and the plugin of the RELRO test, all in the suite's
@@ -22,6 +23,7 @@ static char plugin_path[4096];
 static char malformed_path[4096];
 static char relro_plugin_path[4096];
 static char versioned_plugin_path[4096];
+static char ssp_plugin_path[4096];
 #define PLUGIN_PATH plugin_path
 #define TMP_PATH    malformed_path
 
@@ -402,6 +404,51 @@ static void test_library_p_align_not_power_of_two(void) {
     remove_tmp();
 }
 
+/* ===== the stack protector: plugins/ssp.so ===== */
+
+/* plugins/ssp.so's plugin_ssp_fill is built with the stack protector, so
+ * the plugin imports __stack_chk_fail, and on aarch64 __stack_chk_guard,
+ * which lc_library_open resolves to the program's own. It loads, and its
+ * function checks its frame with the program's canary and returns. */
+typedef int (*plugin_ssp_fill_fn)(unsigned char, unsigned long);
+
+/* Opens plugins/ssp.so into *lib and finds its function, or fails the
+ * test and returns false. */
+static bool open_ssp_plugin(lc_library **lib, plugin_ssp_fill_fn *fill) {
+    lc_result_ptr lib_r = lc_library_open(ssp_plugin_path);
+    TEST_ASSERT_PTR_OK(lib_r);
+    if (lc_ptr_is_err(lib_r)) return false;
+    *lib = lib_r.value;
+    lc_result_ptr sym_r = lc_library_find_symbol(*lib, "plugin_ssp_fill");
+    TEST_ASSERT_PTR_OK(sym_r);
+    if (lc_ptr_is_err(sym_r)) return false;
+    __builtin_memcpy(fill, &sym_r.value, sizeof *fill);
+    return true;
+}
+
+static void test_library_ssp_plugin_loads_and_runs(void) {
+    lc_library *lib = NULL;
+    plugin_ssp_fill_fn fill;
+    TEST_REQUIRE(open_ssp_plugin(&lib, &fill));
+    TEST_ASSERT_EQ(fill(1, 16), 16);
+    TEST_ASSERT_EQ(fill(3, 16), 48);
+    /* What it imports is not its own to give. */
+    TEST_ASSERT_PTR_ERR(lc_library_find_symbol(lib, "__stack_chk_fail"));
+    lc_library_close(lib);
+}
+
+/* An overrun in the plugin's function ends the program by SIGABRT, as the
+ * program's __stack_chk_fail does. Not dumpable, so that it dumps no
+ * core (tests/test_harness.c says why). */
+static void test_library_ssp_plugin_overrun_dies_by_sigabrt(void) {
+    lc_library *lib = NULL;
+    plugin_ssp_fill_fn fill;
+    TEST_REQUIRE(open_ssp_plugin(&lib, &fill));
+    TEST_REQUIRE(lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0);
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    (void)fill(0x41, 64);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -413,6 +460,7 @@ int main(int argc, char **argv, char **envp) {
     path_beside_suite(malformed_path, sizeof malformed_path, argv0, "malformed_plugin.so");
     path_beside_suite(relro_plugin_path, sizeof relro_plugin_path, argv0, "plugins/page64k.so");
     path_beside_suite(versioned_plugin_path, sizeof versioned_plugin_path, argv0, "plugins/versioned.so");
+    path_beside_suite(ssp_plugin_path, sizeof ssp_plugin_path, argv0, "plugins/ssp.so");
 
     TEST_RUN(test_library_open_close);
     TEST_RUN(test_library_find_symbol);
@@ -420,6 +468,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_library_open_nonexistent);
     TEST_RUN(test_library_versioned_refused);
     TEST_RUN(test_library_relro_read_only);
+    TEST_RUN(test_library_ssp_plugin_loads_and_runs);
+    TEST_RUN(test_library_ssp_plugin_overrun_dies_by_sigabrt);
 
     /* Malformed-ELF hardening (C6) */
     TEST_RUN(test_library_roundtrip_control);

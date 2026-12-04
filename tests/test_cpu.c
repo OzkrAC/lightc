@@ -63,6 +63,7 @@
 #include <lightc/thread.h>
 #include <stdatomic.h>
 #include "../src/kernel.h"   /* CLONE_VM, CLONE_VFORK, ARCH_SET_FS */
+#include "thread_pointer_guard.h"
 
 /* --- The features of this arch, by cpuinfo's names --- */
 
@@ -822,13 +823,14 @@ static void test_fork_child_gets_the_same_set(void) {
 }
 
 /* The child of a raw clone has no thread pointer of lightc's: a child
- * whose thread pointer points at a page it cannot read fixes the set, with
- * no system call but its exit. */
+ * whose thread pointer points at a page that holds no control block, but
+ * on x86_64 the stack protector's canary (tests/thread_pointer_guard.h),
+ * fixes the set, with no system call but its exit. */
 static void test_child_without_thread_pointer_fixes_the_set(void) {
     probed base;
     TEST_REQUIRE(baseline(&base));
-    void *guard = lc_kernel_map_memory(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    TEST_REQUIRE(guard != MAP_FAILED);
+    void *guard = thread_pointer_guard();
+    TEST_REQUIRE(guard != NULL);
     lc_sysret pid = lc_kernel_fork();
     if (pid == 0) {
 #if defined(__x86_64__)

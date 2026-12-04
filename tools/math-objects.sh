@@ -28,7 +28,17 @@
 #       to a symbol that is not a lightc_ one, which the sweep would take
 #       from the host's libc or libm: the oracle would then be compared
 #       with itself. An lc_ one passes: the math objects define it, as
-#       src/math_exp.c defines lc_expf, and no libc or libm does.
+#       src/math_exp.c defines lc_expf, and no libc or libm does. So do
+#       the stack protector's __stack_chk_fail and, on aarch64,
+#       __stack_chk_guard, the one names the sweep takes from the host:
+#       the objects are the library's, built with -fstack-protector-strong
+#       as it ships, and a function of theirs with an array calls
+#       __stack_chk_fail, and on aarch64 reads its canary from
+#       __stack_chk_guard, where src/tcb.c defines both in liblightc.a.
+#       The host's C library defines and seeds them as lightc does, and
+#       on x86_64 keeps the canary at %fs:0x28 as lightc does; neither is
+#       a function the sweep compares, so the oracle is not compared with
+#       itself.
 #
 # READELF and OBJCOPY name the tools (default readelf and objcopy); readelf
 # reads the objects of either arch.
@@ -93,7 +103,7 @@ case $command in
     rename)
         [ $# -eq 3 ] || fail "usage: math-objects.sh rename MAP IN OUT"
         "$OBJCOPY" --redefine-syms="$1" -R .lightc_abi --strip-unneeded "$2" "$3"
-        others=$("$READELF" -sW "$3" | awk '$7 == "UND" && $8 != "" && $8 !~ /^(lightc|lc)_/ { print $8 }')
+        others=$("$READELF" -sW "$3" | awk '$7 == "UND" && $8 != "" && $8 !~ /^(lightc|lc)_/ && $8 != "__stack_chk_fail" && $8 != "__stack_chk_guard" { print $8 }')
         if [ -n "$others" ]; then
             rm -f "$3"
             fail "$2 refers to what lightc does not define, which the sweep would take from the host:" $others

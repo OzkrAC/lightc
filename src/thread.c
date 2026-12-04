@@ -235,6 +235,10 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
      * is a new thread's (lc_tcb_init), with its alternate stack and the
      * room for its local, and its thread pointer goes to the clone's
      * CLONE_SETTLS, so the thread runs on it from its first instruction.
+     * On x86_64 lc_tcb_init copies the creator's canary of the stack
+     * protector into it, so that the thread's code built with it,
+     * thread_entry first, checks its frames with the canary every thread
+     * of the process has.
      * Stack grows downward — pass the top, below the room. */
     thread_start *start = thread_start_of(stack, total_size);
     start->func = func;

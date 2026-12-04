@@ -27,6 +27,13 @@ compatdir=${includedir}/lightc/compat
 # entry: liblightc.a puts each function and each variable in a section of
 # its own, and the linker scripts KEEP what a program needs that nothing
 # refers to, the build ID and the ABI tag's references among them.
+# Cflags give no stack protector flag, so that a program gets its
+# compiler's default, -fstack-protector-strong on most distributions, or
+# what it asks for: liblightc.a, built with -fstack-protector-strong,
+# seeds the canary from AT_RANDOM before main and defines
+# __stack_chk_fail, and on aarch64 __stack_chk_guard, in tcb.o, which any
+# object built with it links, unless the program defines its own: src/tcb.c
+# says why it should not.
 cflags_pie=-fPIE
 libs_nopie=-static -nostdlib -nostartfiles -Wl,--build-id=sha1 -Wl,--gc-sections -L${libdir} -T${libdir}/lightc/lightc.ld -llightc
 libs_pie=-static-pie -Wl,-e,_start_pie -nostdlib -nostartfiles -Wl,--build-id=sha1 -Wl,--gc-sections -L${libdir} -T${ldscript_pie} -llightc
@@ -34,5 +41,5 @@ libs_pie=-static-pie -Wl,-e,_start_pie -nostdlib -nostartfiles -Wl,--build-id=sh
 Name: lightc
 Description: Freestanding C runtime for Linux
 Version: @VERSION@
-Cflags: -I${compatdir} -I${includedir} -ffreestanding -fno-stack-protector -fno-math-errno @ARCH_CFLAGS@
+Cflags: -I${compatdir} -I${includedir} -ffreestanding -fno-math-errno @ARCH_CFLAGS@
 Libs: ${libs_@LIBS_KIND@}
