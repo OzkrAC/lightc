@@ -4,6 +4,7 @@
 #include <lightc/syscall.h>
 #include <lightc/string.h>
 #include <lightc/print.h>
+#include <lightc/format.h>
 #include <lightc/thread.h>
 #include <lightc/heap.h>
 #include <stdatomic.h>
@@ -84,11 +85,7 @@ int main(int argc, char **argv, char **envp) {
     if (ok) lc_thread_join(&t2);
     say_pass_fail(ok && child_tid != 0 && child_tid != parent_tid);
 
-    lc_print_string(STDOUT, S("  parent tid: "));
-    lc_print_signed(STDOUT, parent_tid);
-    lc_print_string(STDOUT, S(" child tid: "));
-    lc_print_signed(STDOUT, child_tid);
-    lc_print_newline(STDOUT);
+    LC_PRINT_LINE(STDOUT, "  parent tid: ", parent_tid, " child tid: ", child_tid);
 
     /* --- Multiple threads --- */
     lc_print_string(STDOUT, S("thread_multiple"));
@@ -130,11 +127,7 @@ int main(int argc, char **argv, char **envp) {
     int64_t actual = atomic_load(&shared_counter);
     say_pass_fail(ok && actual == expected);
 
-    lc_print_string(STDOUT, S("  expected: "));
-    lc_print_signed(STDOUT, expected);
-    lc_print_string(STDOUT, S(" actual: "));
-    lc_print_signed(STDOUT, actual);
-    lc_print_newline(STDOUT);
+    LC_PRINT_LINE(STDOUT, "  expected: ", expected, " actual: ", actual);
 
     /* --- Spinlock try_acquire --- */
     lc_print_string(STDOUT, S("spinlock_try_acquire"));

@@ -24,7 +24,7 @@ Asynchronous I/O over Linux `io_uring`, and a coroutine-per-connection event loo
 
 Two layers. `async.h` is a thin wrapper over **io_uring**: two shared ring buffers between the program and the kernel — a submission queue the program fills and a completion queue the kernel fills. `lightio` is built on it and on [coroutines](coroutines.html): an event loop that runs **one coroutine per connection**, so a handler reads and writes in a straight line while the loop multiplexes many connections.
 
-The submission path has three moves: **submit** stages an operation in the submission queue; **flush** publishes staged entries to the kernel (`io_uring_enter`); **wait**/**peek** reap completions. Staging and publishing are separate so many submissions batch into one `io_uring_enter`. A full queue fails a submit with `LC_ERR_AGAIN` rather than overrunning, and `flush` retries short or interrupted `enter` calls so no submission is lost.
+The submission path has three moves: **submit** stages an operation in the submission queue; **flush** publishes staged entries to the kernel (`io_uring_enter`); **wait**/**peek** reap completions. Staging and publishing are separate so many submissions batch into one `io_uring_enter`. A full queue fails a submit with `LC_ERR_AGAIN` rather than overrunning. `flush` retries short or interrupted `enter` calls, and an entry the kernel refuses, with `EAGAIN` or `EBUSY`, stays queued: the next flush or wait offers it again, so no submission is lost.
 
 ```text
 submit_read/write ──stage──▶ submission queue
@@ -49,7 +49,18 @@ void lc_async_ring_destroy(lc_async_ring *ring);
 ```
 Create or tear down a ring. `queue_size` is the submission-queue depth (rounded up to a power of two).
 
-**Returns** — `lc_result_ptr`: the ring on success; an error if io_uring is unavailable (it needs Linux 5.1+), which the caller should treat as "fall back to synchronous I/O".
+**Returns** — `lc_result_ptr`: the ring on success; an error if io_uring is unavailable, which the caller should treat as "fall back to synchronous I/O". The ring needs `IORING_FEAT_NODROP`, from Linux 5.5, so that a full completion queue holds completions back rather than dropping them; without it the call fails with `LC_ERR_OPNOTSUPP`. Reads, writes, sends and receives need Linux 5.6; lightc as a whole needs [5.10](contracts.html#kernel).
+
+The ring's three mappings, of the submission queue, the completion queue and the entries, are marked `MADV_DONTFORK`, and the call fails with the errno of `madvise` when one cannot be. So a child of `fork` gets no copy of them. A copy was the parent's ring itself, shared: a child that used it took the parent's completions, and its submissions raced the parent's with no lock between the two. Now a call that reads the ring in the child faults, with `SIGSEGV`. The child still inherits the ring's fd, which is [close-on-exec](contracts.html#fds), and with it keeps the ring, and any request in flight on it, alive past the parent's `lc_async_ring_destroy`, which only closes the parent's fd: a program that destroys a ring must first see each of its requests complete, cancelled or not, as `lio_loop_destroy` does, or the kernel may still write into the request's buffer. `lc_async_ring_destroy` in such a child unmaps nothing, as the mappings' addresses may hold what the child has mapped since: it closes the child's copy of the fd and frees the struct. It tells the child by its process id, so a child with its parent's, as one in a new pid namespace of a parent that is pid 1 in its own may be, is taken for the parent. `test_async`'s `test_async_ring_not_in_a_forked_child` checks this.
+:::
+
+:::member{#lc_async_ring_fd}
+```c
+int32_t lc_async_ring_fd(const lc_async_ring *ring);
+```
+The ring's io_uring fd, for a call of the kernel's on the ring that `async.h` does not make. The ring keeps it: `lc_async_ring_destroy` closes it, so the caller does not. One such call is an `io_uring_enter` with `IORING_ENTER_GETEVENTS`, a `min_complete` of 1 and nothing to submit: it waits for a completion and touches nothing of the ring in the process's memory, so a thread can wait so without the lock under which the threads that share a ring call the `lc_async_*` functions, where `lc_async_wait`, which submits too, would have to hold it and keep the others from submitting. `examples/httpd.c`'s main thread waits so, then takes the lock to peek.
+
+**Returns** — the fd. It makes no system call and cannot fail.
 :::
 
 :::member{#lc_async_submit_read}
@@ -64,6 +75,16 @@ Stage a read or write. `offset` is the file offset, or `(uint64_t)-1` for "curre
 **Returns** — `LC_OK`, or `LC_ERR_AGAIN` when the submission queue is full.
 :::
 
+:::member{#lc_async_submit_send}
+```c
+[[nodiscard]] lc_result lc_async_submit_send   (lc_async_ring *ring, int32_t fd, const void *buf,
+                                                uint32_t count, int32_t flags, uint64_t tag);
+[[nodiscard]] lc_result lc_async_submit_receive(lc_async_ring *ring, int32_t fd, void *buf,
+                                                uint32_t count, int32_t flags, uint64_t tag);
+```
+Stage a send or a receive on a socket, with the flags of `send` or `recv`. A send always adds `MSG_NOSIGNAL`: a write to a socket whose peer has reset the connection raises SIGPIPE, which ends the process, where the send completes with `-EPIPE`. Use these, not `submit_write` and `submit_read`, for sockets.
+:::
+
 :::member{#lc_async_submit_raw}
 ```c
 [[nodiscard]] lc_result lc_async_submit_raw(lc_async_ring *ring, uint8_t opcode, int32_t fd,
@@ -76,16 +97,24 @@ Stage an arbitrary io_uring operation by opcode (timeouts, accept, and so on). T
 :::member{#lc_async_flush}
 ```c
 uint32_t lc_async_flush(lc_async_ring *ring);
+[[nodiscard]] lc_result lc_async_flush_ex(lc_async_ring *ring);
 ```
-Publish all staged submissions to the kernel. Returns the number submitted. Retries interrupted or short `io_uring_enter` calls.
+Publish all staged submissions to the kernel. Retries interrupted or short `io_uring_enter` calls; on any other error it returns at once, and what the kernel did not take stays queued for the next flush or wait. `EAGAIN` and `EBUSY` clear as completions are reaped, so reap, then flush again.
+
+**Returns** — `lc_async_flush`: the number submitted. It cannot report an error, so the ring keeps it for the next `_ex` call. `lc_async_flush_ex`: `value` is the number submitted, and `error` the errno of the `enter` that failed, or of one an earlier call kept, or 0.
 :::
 
 :::member{#lc_async_wait}
 ```c
 uint32_t lc_async_wait(lc_async_ring *ring, lc_async_result *results, uint32_t max);
+[[nodiscard]] lc_result lc_async_wait_ex(lc_async_ring *ring, lc_async_result *results, uint32_t max);
 uint32_t lc_async_peek(lc_async_ring *ring, lc_async_result *results, uint32_t max);
 ```
-Reap completions into `results` (up to `max`). `lc_async_wait` flushes, then blocks until at least one completion is available; `lc_async_peek` returns immediately with whatever is ready. Both return the number written.
+Reap completions into `results` (up to `max`). `lc_async_wait` flushes, then blocks until at least one completion is available; `lc_async_peek` returns immediately with whatever is ready. When the completion queue was full, the kernel holds further completions back; `lc_async_peek` moves them into the queue as room allows, so a loop that only peeks sees them all.
+
+**Returns** — `lc_async_wait` and `lc_async_peek`: the number written. `lc_async_wait` retries `EINTR`; it and `lc_async_peek` cannot report another error, so the ring keeps it for the next `_ex` call. `lc_async_wait_ex`: `value` is the number written, and `error` the errno of the failed `enter`, or 0. An error an earlier call kept is reported at once, without waiting. A signal ends the wait with `error` 0, so a loop can look at what its handler set; `value` may then be 0.
+
+A loop that a signal handler stops waits with `lc_async_wait_ex`, which returns on a signal in the thread it interrupts. For a stop from another thread, or from a handler that runs on one, it keeps a read of an eventfd in flight, which the stop writes: lightio's loop does both.
 :::
 
 :::member{#lc_async_get_free_slots}
@@ -106,9 +135,10 @@ char buf[4096];
 lc_async_submit_read(ring, fd, buf, sizeof(buf), (uint64_t)-1, /*tag=*/7);
 
 lc_async_result done[16];
-uint32_t n = lc_async_wait(ring, done, 16);  // flush + block for ≥1 completion
-for (uint32_t i = 0; i < n; i++)
+lc_result w = lc_async_wait_ex(ring, done, 16);  // flush + block for ≥1 completion
+for (int64_t i = 0; i < w.value; i++)
     if (done[i].tag == 7) { /* done[i].result bytes read, or -errno */ }
+if (w.error != 0) { /* io_uring_enter failed: EAGAIN and EBUSY pass, others do not */ }
 
 lc_async_ring_destroy(ring);
 ```
@@ -132,6 +162,21 @@ lio_loop *lio_loop_create(void);
 void      lio_loop_destroy(lio_loop *loop);
 ```
 Create a loop (with its own ring and scheduler), or tear one down. Returns `NULL` on failure.
+
+A loop holds two fds, both [close-on-exec](contracts.html#fds): its ring's, and an eventfd by which `lio_loop_stop` wakes it. `lio_loop_destroy` closes both.
+
+`lio_loop_destroy` leaves nothing of the loop's in flight in the kernel. A request in flight reads into a handler's buffer, which is often on its coroutine's stack, and outlives a close of the ring's fd while another reference holds the ring, as a child of `fork` does: unmapped under it, the stack's pages could be mapped again, and the kernel would write what the socket received into that memory. So its teardown cancels, with `IORING_OP_ASYNC_CANCEL`, the accept that a run leaves armed and each connection's `lio_read`, `lio_write` or `lio_sleep`, and gives `shutdown(2)` to the socket of one that its cancel finds running (`-EALREADY`). It reaps them until none is in flight, then closes each connection's socket, unmaps each stack and destroys the ring, and only then closes the listener, so that the port binds again at once. A handler suspended in one of those calls is not resumed: it never returns, and what it allocated stays allocated. A connection accepted meanwhile is closed unserved.
+
+The wait is bounded: a timeout of 1 s ends a wait that nothing else would. What is still in flight then, or when `io_uring_enter` fails with an error it cannot wait out, gets `shutdown(2)` on its socket, without a wait, and keeps its stack mapped, unused, as the loop keeps its memory while the eventfd's read is among them, so that a late completion writes into memory that nothing else holds. In a child of `fork`, the loop's ring is the parent's, and so are its requests: there the destroy closes the child's copies of the fds, unmaps its copies of the stacks, and cancels nothing. `regress/xm-destroy-inflight-unmap` checks that no data reaches the old stack's address, with a forked child holding the ring, and that a teardown whose `io_uring_enter` fails keeps the stack; `regress/LIO-shutdown-leak` that the process holds the fds and the memory it held before the loop was made.
+:::
+
+:::member{#lio_loop_create_ex}
+```c
+[[nodiscard]] lc_result_ptr lio_loop_create_ex(void);
+```
+Create a loop as `lio_loop_create` does, and say why one cannot be made.
+
+**Returns** — `lc_result_ptr`: the loop. Where `lio_loop_create` gives `NULL`, `error` says why: `LC_ERR_NOMEM`, or the errno of `io_uring_setup`, as `lc_async_ring_create` gives it, such as `LC_ERR_NOSYS` or `LC_ERR_PERM` where io_uring is not available or not allowed, and `LC_ERR_MFILE` at the fd limit.
 :::
 
 :::member{#lio_tcp_serve}
@@ -139,15 +184,36 @@ Create a loop (with its own ring and scheduler), or tear one down. Returns `NULL
 [[nodiscard]] lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler);
 ```
 Listen on `port` and run `handler` in a fresh coroutine for each accepted connection. Returns an error if the socket could not be created, bound or listened.
+
+The loop keeps one accept in flight on the listener, and deals with an accept that fails by its errno, so that none spins the loop, as one tried again at once would when it fails at once each time. `ECONNABORTED` and `EINTR` end that try and leave the listener as it was: the loop accepts again at once.
+
+`EMFILE`, `ENFILE`, `ENOBUFS` and `ENOMEM` last until an fd or memory is freed, and any errno not named here may last too, so for each the loop waits, with an `IORING_OP_TIMEOUT`, before it tries again: 10 ms after the first such failure, twice as long after each next one up to 100 ms, and 10 ms again once an accept succeeds. It serves its connections meanwhile, and one that comes waits in the listener's backlog. At the fd limit, where each accept fails at once, the loop so uses next to no CPU, and serves the next connection within 100 ms of an fd's freeing.
+
+`EINVAL`, `EBADF` and `ENOTSOCK` are the listener's own: it no longer listens, as after `shutdown(2)`, or its fd is closed, or is no socket. The loop stops accepting, serves its connections until they finish, and then its run returns, with that errno for `lio_loop_error`, as each later run does until `lio_tcp_serve` gives the loop a new listener. A backoff's timeout that fails stops the accepting too, with the timeout's errno. `regress/lio-2` checks each class that can be made to happen: the fd limit, single and threaded, a listener shut down while it serves, and one closed or replaced by `/dev/null` before the run.
+
+`EBADF` and `ENOTSOCK` also say that the listener's fd number is not the listener's any more, and may be the program's file by the time the loop ends: the loop drops it, and closes it neither in `lio_loop_destroy` nor in a later `lio_tcp_serve`. A loop has one listener: while it has one that accepts, a second call fails with `LC_ERR_BUSY` and makes no socket, as the accept may be in flight on the first; once an error has stopped the accepting, a call gives the loop a new listener, and closes the old one if the loop still holds it, as after `EINVAL`. The listener has `SO_REUSEADDR`, so that its port binds again at once after the loop, past the loop's own closed connections waiting in `TIME_WAIT`, and the call fails with the errno of `setsockopt` when it cannot be set. `test_lightio`'s `test_lightio_one_listener_a_loop` and `test_lightio_port_binds_again_after_the_loop` check these.
 :::
 
 :::member{#lio_loop_run}
 ```c
-void lio_loop_run(lio_loop *loop);
-void lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
-void lio_loop_stop(lio_loop *loop);
+void          lio_loop_run(lio_loop *loop);
+[[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
+void          lio_loop_stop(lio_loop *loop);
+int32_t       lio_loop_error(const lio_loop *loop);
 ```
-`lio_loop_run` drives the loop until `lio_loop_stop` is called. `lio_loop_run_threaded` runs `thread_count` worker threads, each with its own loop and ring accepting on the shared socket — the kernel spreads connections across them, so it scales near-linearly with no shared state.
+`lio_loop_run` drives the loop until `lio_loop_stop` is called, or until `io_uring_enter` fails with an error it cannot wait out, such as `EBADF`: `EINTR`, `EAGAIN` and `EBUSY` it waits out. `lio_loop_error` then gives that errno, and 0 after a stop. A worker of `lio_loop_run_threaded` stops alone on one, and `lio_loop_error` gives the first worker's errno once the call returns.
+
+`lio_loop_run_threaded` runs `thread_count` worker threads, 4 for 0 and at most 16, each with its own loop, ring and coroutines, accepting on the loop's listening socket, which they share: the kernel spreads connections across them. It creates each worker's loop in the calling thread, then starts the worker's thread, and leaves out a worker whose loop or thread cannot be made.
+
+`lio_loop_stop` may be called from any thread, and from a signal handler, whatever the thread it interrupts is doing, even running that loop: it sets an atomic flag and writes the loop's eventfd, takes no lock and allocates nothing. While `lio_loop_run` waits, it keeps an `IORING_OP_READ` of the eventfd in flight, so the write ends the wait, and it looks at the flag on entry, after running the coroutines that are ready, and after each wait. A stop made while no run is going is kept: the next run returns at once. A run clears the flag as it returns, so a stop ends one run only.
+
+`lio_loop_run_threaded` waits for the stop in `read(2)` of the loop's eventfd, then stops each worker's loop the same way and joins the workers. No connection to its own listener is needed, so it stops on port 0 too, and in a network namespace whose loopback is down. A stop made before the call is kept: the workers start, stop at once and are joined.
+
+A run also returns once an error of its listener's has stopped its accepting and its connections have finished, as [`lio_tcp_serve`](#lio_tcp_serve) says; a worker of `lio_loop_run_threaded` so ends alone. A stop ends a run whose accept is backing off as soon as any other: the run cancels the backoff's timeout with `IORING_OP_ASYNC_CANCEL`, and returns with none in flight, unless io_uring has failed.
+
+Each worker of `lio_loop_run_threaded`, as its run returns, tears its loop down on its own thread, as [`lio_loop_destroy`](#lio_loop_create) does, but for the listener, which is the caller's: its connections are closed, their handlers not resumed, their stacks unmapped, and nothing is left in flight on its ring, its accept on the listener either. The call closes each worker's eventfd and frees its loop after the join. So once the call returns, the process holds the fds and the memory it held before it, and the listener's port binds again at once after `lio_loop_destroy`. When every worker's accepting has stopped, the call still waits for `lio_loop_stop`, as before; a worker that found the listener's fd closed or another file's makes the loop drop it, and a later call fails at once with that errno.
+
+**Returns** — `lio_loop_run_threaded`: once stopped, `value` is the number of workers that started. When none starts it returns at once, with the errno of the first that failed, such as `LC_ERR_MFILE` for a loop at the fd limit or `LC_ERR_AGAIN` for a thread, and with `LC_ERR_BADF` when the loop has no listener, as when `lio_tcp_serve` was not called or failed. `lio_loop_error` then gives the same errno.
 :::
 
 :::member{#lio_read}
@@ -155,7 +221,7 @@ void lio_loop_stop(lio_loop *loop);
 int32_t lio_read (lio_stream *stream, void *buf, uint32_t count);
 int32_t lio_write(lio_stream *stream, const void *buf, uint32_t count);
 ```
-Read or write within a handler, suspending the coroutine until the operation completes. `lio_read` returns the byte count (`0` = peer closed, `<0` = error). `lio_write` writes fully, or returns what it managed. If a submission cannot be staged (a full queue), these return an error instead of suspending forever, so a connection fails cleanly rather than hanging.
+Read or write within a handler, suspending the coroutine until the operation completes. They receive and send, and the send has `MSG_NOSIGNAL`, so a client that resets the connection makes `lio_write` return `-EPIPE` or `-ECONNRESET` rather than end the server with SIGPIPE. `lio_read` returns the byte count (`0` = peer closed, `<0` = error). `lio_write` writes fully, or returns what it managed. If a submission cannot be staged (a full queue), these return an error instead of suspending forever, so a connection fails cleanly rather than hanging.
 :::
 
 :::member{#lio_sleep}
@@ -192,7 +258,7 @@ int main(void) {
 ```
 
 :::warning
-io_uring requires Linux 5.1+ (later for some opcodes). `lc_async_ring_create` and `lio_loop_create` fail when it is unavailable; check the result and fall back to the synchronous socket API if older kernels must be supported.
+lightc's ring needs Linux 5.10, as [Contracts](contracts.html#kernel) says. `lc_async_ring_create` and `lio_loop_create` fail when io_uring is unavailable; check the result and fall back to the synchronous socket API if older kernels must be supported.
 :::
 
 {.source}

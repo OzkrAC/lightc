@@ -4,6 +4,7 @@
 
 #include "test.h"
 #include <lightc/string.h>
+#include <lightc/memory.h>
 
 /* ===== lc_string_length ===== */
 
@@ -203,6 +204,121 @@ static void test_contains_not_found(void) {
     TEST_ASSERT(!lc_string_contains("hello world", 11, "xyz", 3));
 }
 
+/* ===== lc_string_copy ===== */
+
+/* A text that fits is copied whole, with a NUL after it. */
+static void test_string_copy_fits(void) {
+    char dst[16];
+    lc_bytes_fill(dst, 0x7f, sizeof dst);
+    lc_result r = lc_string_copy(dst, sizeof dst, "hello", 5);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, (int64_t)5);
+    TEST_ASSERT_STR_EQ(dst, 5, "hello", 5);
+    TEST_ASSERT_EQ(dst[5], '\0');
+    TEST_ASSERT_EQ(dst[6], (char)0x7f);
+}
+
+/* "hello" and its NUL need 6 bytes: in 6 it fits; in 5, one byte short,
+ * dst holds "hell" and a NUL, .value is 4 and .error LC_ERR_NAMETOOLONG,
+ * and nothing past the 5 bytes is written. */
+static void test_string_copy_cut_by_one(void) {
+    char dst[8];
+    lc_bytes_fill(dst, 0x7f, sizeof dst);
+    lc_result r = lc_string_copy(dst, 6, "hello", 5);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, (int64_t)5);
+    TEST_ASSERT_EQ(dst[5], '\0');
+
+    lc_bytes_fill(dst, 0x7f, sizeof dst);
+    r = lc_string_copy(dst, 5, "hello", 5);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NAMETOOLONG);
+    TEST_ASSERT_EQ(r.value, (int64_t)4);
+    TEST_ASSERT_STR_EQ(dst, 4, "hell", 4);
+    TEST_ASSERT_EQ(dst[4], '\0');
+    TEST_ASSERT_EQ(dst[5], (char)0x7f);
+}
+
+/* A size of 1 holds only the NUL; a size of 0 nothing, with dst NULL or
+ * not, and is a cut even of the empty text. */
+static void test_string_copy_small_sizes(void) {
+    char dst[4] = { 0x7f, 0x7f, 0x7f, 0x7f };
+    lc_result r = lc_string_copy(dst, 1, "x", 1);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NAMETOOLONG);
+    TEST_ASSERT_EQ(r.value, (int64_t)0);
+    TEST_ASSERT_EQ(dst[0], '\0');
+    TEST_ASSERT_EQ(dst[1], (char)0x7f);
+
+    r = lc_string_copy(dst, 1, "", 0);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, (int64_t)0);
+
+    dst[0] = 0x7f;
+    r = lc_string_copy(dst, 0, "x", 1);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NAMETOOLONG);
+    TEST_ASSERT_EQ(r.value, (int64_t)0);
+    TEST_ASSERT_EQ(dst[0], (char)0x7f);
+
+    r = lc_string_copy(NULL, 0, "", 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NAMETOOLONG);
+
+    /* src may be NULL when there is nothing to read. */
+    r = lc_string_copy(dst, sizeof dst, NULL, 0);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(dst[0], '\0');
+}
+
+/* It reads no byte past length: src ends at a page that cannot be read,
+ * with no NUL after it, whether it fits or is cut. */
+static void test_string_copy_reads_only_length(void) {
+    size_t page = lc_runtime_page_size();
+    void *map = lc_kernel_map_memory(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(map != MAP_FAILED);
+    char *base = map;
+    TEST_REQUIRE_EQ(lc_kernel_protect_memory(base + page, page, PROT_NONE), 0);
+    char *src = base + page - 5;
+    lc_bytes_copy(src, "edges", 5);
+
+    char dst[8];
+    lc_result r = lc_string_copy(dst, sizeof dst, src, 5);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_STR_EQ(dst, 5, "edges", 5);
+    r = lc_string_copy(dst, 3, src, 5);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NAMETOOLONG);
+    TEST_ASSERT_STR_EQ(dst, 2, "ed", 2);
+    lc_kernel_unmap_memory(map, 2 * page);
+}
+
+/* A NUL among the length bytes is copied as any other byte. */
+static void test_string_copy_inner_nul(void) {
+    char dst[8];
+    lc_result r = lc_string_copy(dst, sizeof dst, "a\0b", 3);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, (int64_t)3);
+    TEST_ASSERT_EQ(dst[1], '\0');
+    TEST_ASSERT_EQ(dst[2], 'b');
+    TEST_ASSERT_EQ(dst[3], '\0');
+    TEST_ASSERT_EQ(lc_string_length(dst), (size_t)1);
+}
+
+/* dst and src may overlap, either way round. */
+static void test_string_copy_overlap(void) {
+    char buf[16] = "abcdefgh";
+    lc_result r = lc_string_copy(buf + 2, sizeof buf - 2, buf, 6);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_STR_EQ(buf, 9, "ababcdef\0", 9);
+
+    char back[16] = "abcdefgh";
+    r = lc_string_copy(back, sizeof back, back + 3, 5);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_STR_EQ(back, 6, "defgh\0", 6);
+
+    char cut[16] = "abcdefgh";
+    r = lc_string_copy(cut + 1, 4, cut, 8);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NAMETOOLONG);
+    TEST_ASSERT_STR_EQ(cut, 6, "aabc\0f", 6);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -270,6 +386,14 @@ int main(int argc, char **argv, char **envp) {
     /* lc_string_contains */
     TEST_RUN(test_contains_found);
     TEST_RUN(test_contains_not_found);
+
+    /* lc_string_copy */
+    TEST_RUN(test_string_copy_fits);
+    TEST_RUN(test_string_copy_cut_by_one);
+    TEST_RUN(test_string_copy_small_sizes);
+    TEST_RUN(test_string_copy_reads_only_length);
+    TEST_RUN(test_string_copy_inner_nul);
+    TEST_RUN(test_string_copy_overlap);
 
     return test_main();
 }

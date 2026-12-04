@@ -1,18 +1,280 @@
-# SKIP: lines per test suite when the aarch64 debug build runs under
-# qemu-user, in the aarch64-qemu job of .github/workflows/build.yml.
-# The job counts the SKIP: lines each suite prints and fails unless every
-# count equals the one here, so a skip that appears or goes away fails it.
-# Suites that print no SKIP: line are not listed; a count of 0 means the same.
+# SKIP: lines per test suite and per regress program when the aarch64
+# debug build runs under qemu-user, in the aarch64-qemu job of
+# .github/workflows/build.yml. The job counts the SKIP: lines each prints
+# and fails unless every count equals the one here, so a skip that appears
+# or goes away fails it. Those that print no SKIP: line are not listed; a
+# count of 0 means the same.
 #
-# Format: one "suite count" pair per line; "#" starts a comment.
+# Format: one "name count" pair per line; "#" starts a comment. A suite is
+# named as test_async, a regress program as regress/async-1.
 
 # qemu-user has no io_uring, so every test in these suites skips, one SKIP:
 # line each. Adding a test to either suite adds one here. The job's
 # LIGHTC_TEST_ALLOW_SKIP names both, so tests/run.sh lets them skip every test.
-test_async      7
-test_lightio    3
+test_async      15
+test_lightio    14
 
 # The tmpfs mount case: unshare(CLONE_NEWUSER) fails in a threaded process,
 # and qemu-user runs threads of its own. The fchmodat case's check of the
 # pre-6.6 ENOSYS path: qemu-user does not implement seccomp.
-test_syscall    2
+# test_chroot_in_user_namespace and test_statfs_flags_of_mounts, which
+# unshare(CLONE_NEWUSER) too, skip for the same reason: 2 more.
+# test_execveat_memfd_copy runs: the job's binfmt_misc handler runs the
+# aarch64 copy of the suite in a memfd (on a machine without one it skips).
+# test_prctl_seccomp skips, as qemu-user answers PR_GET_SECCOMP and
+# PR_SET_SECCOMP with EINVAL, and test_capabilities_in_a_sandbox, as its
+# clone refuses the namespace flags of tests/sandbox.h: 2 more.
+test_syscall    6
+
+# qemu-user does not run a guest's seccomp filter, and test_index runs each
+# function under one, so its twenty-four tests that do skip, one for each
+# header it covers, one for async.h's lc_async_ring_fd and one for heap.h's
+# lc_heap_collect and lc_heap_trim: string.h,
+# path.h, parse.h, assert.h, sort.h, digest.h and deflate.h, whose functions
+# make no system call or only end the process, are among them, and so is
+# cpu.h, whose calls are lc_cpu_count_available's sched_getaffinity, mmap
+# and munmap. The twenty-fifth, that every covered function has a case,
+# needs no filter and runs.
+test_index      24
+
+# test_probe stands in for a kernel without a feature with a seccomp filter,
+# so its six tests that install one skip. The other three run: the probes'
+# answers agree with real uses of the features, whatever qemu-user
+# implements, and threads that probe at once agree.
+test_probe      6
+
+# qemu-user 8.2, which this job runs, has no openat2 and answers it with
+# ENOSYS, so test_openat's seven tests that need openat2 skip, and its test
+# of lc_openat_in without openat2 runs against qemu's own ENOSYS, with no
+# filter. Its test of a filter's EPERM skips, as qemu-user runs no seccomp
+# filter, and so does its test of bind and tmpfs mounts in a user
+# namespace, as unshare(CLONE_NEWUSER) fails in qemu-user's threaded
+# process: 9. A later qemu-user, as 11.1, passes openat2 to the host, and
+# there 3 skip: the ENOSYS test then has no ENOSYS to meet, and the two
+# others.
+test_openat     9
+
+# test_random stands in for a sandbox that refuses getrandom with a seccomp
+# filter, which answers it with EPERM, ENOSYS or errno 0, so its three tests
+# that install one skip. The others run: qemu-user passes getrandom to the
+# host's kernel, the 64 MiB draws under SIGALRM every millisecond among
+# them, and fails a buffer that is not all writable with EFAULT.
+test_random     3
+
+# test_file_map stops lc_file_map at its statx with a seccomp filter whose
+# listener hands the call to a process of the test's, to rename a file over
+# the path there and to read the flags of the fd the call holds. qemu-user
+# runs no seccomp filter of a guest's, so those two tests skip.
+test_file_map   2
+
+# test_process stands in for a kernel without pidfds, or without waitid,
+# and for a sandbox without the clock or ppoll, with a seccomp filter, so
+# its four tests that install one skip. The others run: qemu-user has
+# pidfd_open, pidfd_send_signal, waitid(P_PIDFD) and ppoll, and passes them
+# to the host's kernel, which also reports a guest's pidfd ready to ppoll.
+test_process    4
+
+# test_spawn stands in for a sandbox without close_range, or without /proc,
+# and for Linux 5.10, which lacks CLOSE_RANGE_CLOEXEC, with a seccomp
+# filter, so its four tests that install one skip; and the test that a
+# fork holding a copy of the spawn's pipe does not hold the spawn needs
+# the child to run in the caller's memory, which qemu-user makes a fork:
+# five. Its other tests run, as their children are the host's /bin/cat,
+# /bin/sh and /bin/true, which qemu-user's execve runs natively.
+test_spawn      5
+
+# qemu-user's clone refuses CLONE_NEWUSER and the other namespace flags, so
+# every test of test_sandbox, each of which runs in a sandbox of
+# tests/sandbox.h, skips, one SKIP: line each. Adding a test adds one here.
+# The job's LIGHTC_TEST_ALLOW_SKIP names it, so tests/run.sh lets it skip
+# every test.
+test_sandbox    12
+
+# test_userns's tests that map children in new user namespaces, and the one
+# that runs a program as pid 1 in a sandbox of tests/sandbox.h, skip, as
+# qemu-user's clone refuses the namespace flags: seven, one SKIP: line
+# each. Its six tests of lc_userns_set_maps's checks make no namespace and
+# run, so the suite needs no place in the job's LIGHTC_TEST_ALLOW_SKIP.
+test_userns     7
+
+# test_netlink makes and changes interfaces in a network namespace of its
+# own, in a sandbox of tests/sandbox.h, whose user namespace qemu-user's
+# clone refuses, so its four tests that do skip. Its others, of the
+# builder and the reader and of requests that need no privilege, run:
+# qemu-user passes route netlink's messages to the host's kernel.
+test_netlink    4
+
+# test_mount's three tests of the mount API's calls without privilege
+# run: qemu-user 8.2 has open_tree and move_mount, and answers
+# mount_setattr with ENOSYS, which the test checks the probe agrees with;
+# 11.1 has all three. Its three tests that install a seccomp filter skip,
+# as qemu-user runs no guest's filter, and so do its six others that run
+# in sandboxes of tests/sandbox.h, as qemu-user's clone refuses the
+# namespace flags: nine, one SKIP: line each. So the suite needs no place
+# in the job's LIGHTC_TEST_ALLOW_SKIP.
+test_mount      9
+
+# test_time's test that sees the boot clock run ahead of the monotonic one
+# in a time namespace, which a user namespace of its own lets it make, and
+# its test that gives lc_process_start_time stat lines of its own, on a
+# tmpfs mounted on /proc in a sandbox of tests/sandbox.h, skip, as
+# qemu-user's clone refuses the namespace flags: two. Its other tests run:
+# qemu-user writes /proc/self/stat itself, with a start time, but leaves a
+# child's /proc/<pid>/stat to the host's kernel, so the start time of a
+# child named ") (" is read from the line the kernel writes.
+test_time       2
+
+# The regress programs of the async ring's and lightio's defects need
+# io_uring, and async-1 seccomp too, and LOG-ts-uninit needs seccomp, so
+# under qemu-user each of their tests skips. The job's
+# LIGHTC_TEST_ALLOW_SKIP names them, so tests/run.sh lets them.
+# NET-no-cloexec's lightio test needs io_uring too and skips, but its
+# others run, so that program is not in LIGHTC_TEST_ALLOW_SKIP.
+regress/async-1                  2
+regress/async-2                  2
+regress/xm-wait-swallows-errors  1
+regress/LIO-coro-stack-align     1
+regress/lio-3                    1
+regress/LOG-ts-uninit            1
+regress/NET-no-cloexec           1
+regress/NET-uring-sigpipe        1
+
+# lio-4 and v-lio-noserver-spin run lio_loop_run_threaded, which needs
+# io_uring, so under qemu-user each of their tests skips, and the job's
+# LIGHTC_TEST_ALLOW_SKIP names them. lio-4's two fault-rule tests are built
+# only in the faultinject mode, which this job does not build.
+regress/lio-4                    1
+regress/v-lio-noserver-spin      2
+
+# lio-1 and lio-5 run lightio loops, which need io_uring, so under
+# qemu-user each of their tests skips, and the job's LIGHTC_TEST_ALLOW_SKIP
+# names them.
+regress/lio-1                    4
+regress/lio-5                    5
+
+# lio-2 runs lightio loops at the fd limit and on broken listeners, which
+# need io_uring, so under qemu-user each of its tests skips, and the job's
+# LIGHTC_TEST_ALLOW_SKIP names it.
+regress/lio-2                    6
+
+# xm-destroy-inflight-unmap and LIO-shutdown-leak run lightio loops, which
+# need io_uring, so under qemu-user each of their tests skips, and the job's
+# LIGHTC_TEST_ALLOW_SKIP names them. A fourth test of
+# xm-destroy-inflight-unmap, its fault rule's, is built only in the
+# faultinject mode, which this job does not build.
+regress/xm-destroy-inflight-unmap 3
+regress/LIO-shutdown-leak        2
+
+# qemu-user 8.2 hangs the child of a fork made while another thread was
+# starting one, at the child's first thread start, and HEAP-fork-locks
+# makes such forks by design, so its two tests skip under qemu-user and
+# the job's LIGHTC_TEST_ALLOW_SKIP names it. The native aarch64 jobs run it.
+regress/HEAP-fork-locks          2
+
+# Under qemu-user, VmRSS in /proc/self/status is the emulator's, which
+# counts memory that none of the program's mappings holds, so the three
+# tests of HEAP-thread-exit-leak that check VmRSS skip. The program tells
+# by VmSize, which is then more than 64 MiB above the size of the
+# mappings /proc/self/maps lists. Its two tests of the mapping counts run.
+regress/HEAP-thread-exit-leak    3
+
+# qemu-user makes CLONE_VFORK a fork, whose child shares no memory and does
+# not hold its parent, so test_heap's three tests of a vfork skip. Its test
+# that lc_heap_collect and lc_heap_trim bring VmRSS back after 100 exited
+# threads skips too, as VmRSS is the emulator's there (see
+# HEAP-thread-exit-leak above): 4. Its other tests of the two run.
+test_heap                        4
+
+# Under qemu-user the minor faults of /proc/self/stat are the emulator's,
+# all 0, so a gating guard of tests/heap_policy.h that counts them measures
+# nothing and skips: the four of HEAP-reclaim-thrash, gating since 3.4, in
+# test_heap_policy and in the id's regress program. That is every test of
+# the program, so the job's LIGHTC_TEST_ALLOW_SKIP names it; the suite's
+# other guards run.
+# VmRSS is the emulator's there too, as for HEAP-thread-exit-leak above,
+# so the two guards of HEAP-large-retention, gating since 3.6, measure
+# nothing and skip, in test_heap_policy and in the id's regress program,
+# every test of it, which the job's LIGHTC_TEST_ALLOW_SKIP names too.
+# HEAP-large-bestfit's guard, gating since 3.6, says it cannot measure
+# VmRSS and still checks which mapping each request got: it runs.
+test_heap_policy                 6
+regress/HEAP-reclaim-thrash      4
+regress/HEAP-large-retention     2
+
+# HEAP-large-shrink's guard, gating since 3.7, measures the size of the
+# program's mappings as well as VmRSS: qemu-user's /proc/self/maps gives the
+# program's own, so there the guard leaves VmRSS out and still gates on the
+# mappings. It runs, and so does HEAP-stats-peak's, which reads the heap's
+# statistics: neither test_heap_policy nor either regress program gains a
+# skip, so neither program is listed here.
+
+# test_httpd and EX-httpd-robustness start examples/httpd.c's server, which
+# needs io_uring, which qemu-user lacks, so each of their tests that starts
+# one skips, and so does the regress program's test of a short send, which
+# makes a ring: eleven of test_httpd's twelve and six of the regress
+# program's nine. The others run, so neither is in the job's
+# LIGHTC_TEST_ALLOW_SKIP: each one's test of the ports that the server
+# refuses before it makes its ring, and the regress program's tests of the
+# slot race and of build_response, which call the server's functions in
+# the program's own process.
+test_httpd                       11
+regress/EX-httpd-robustness      6
+
+# test_lifecycle's test of a shutdown signal in the init of a pid namespace
+# makes one with unshare(CLONE_NEWUSER | CLONE_NEWPID), which fails in a
+# threaded process, and qemu-user runs threads of its own: it skips.
+test_lifecycle                   1
+
+# HEAP-fork-identity makes thread ids collide in new pid namespaces of
+# tests/sandbox.h, which qemu-user's clone refuses, and qemu-user refuses
+# CLONE_VM without CLONE_THREAD: five of its seven tests skip. The other
+# two, that lc_kernel_clone refuses CLONE_THREAD and CLONE_VM | CLONE_NEWPID
+# without CLONE_VFORK, make no clone and run.
+regress/HEAP-fork-identity       5
+
+# qemu-user makes CLONE_VFORK a fork, whose child shares no memory, so
+# test_cpu's test that a CLONE_VM child fixes the CPU feature set for its
+# parent skips. The rest runs: qemu-user writes /proc/cpuinfo for an
+# aarch64 guest from the AT_HWCAP it gives it, so the set is compared with
+# that, and each feature runs an instruction on qemu's emulated CPU.
+# qemu-user does not run a guest's seccomp filter, so the two tests of
+# lc_cpu_count_available under one, a kernel that refuses its mask as too
+# small and a refusal of the call, skip: 2 more. The other tests of the
+# count run, as qemu-user passes the affinity calls and getcpu to the host.
+test_cpu                         3
+
+# qemu-user has no bpf and answers it with ENOSYS, so test_bpf's test of a
+# load without privilege skips. Its six tests that need root skip too, as
+# the job runs as the runner's user, and would skip for ENOSYS as root:
+# seven. Its three tests of the encoding of an instruction need no kernel
+# and run.
+test_bpf                         7
+
+# test_tcb's test of the control block of a CLONE_VM child of
+# lc_kernel_clone without CLONE_VFORK skips, and its three tests of the
+# heap state such children leave, as qemu-user refuses CLONE_VM without
+# CLONE_THREAD with EINVAL. Its test of 10,000 creates and joins checks
+# only the mapping count there, as VmRSS is the emulator's (see
+# HEAP-thread-exit-leak above), and says so without a SKIP: line.
+test_tcb                         4
+
+# test_stack_protector's test that __stack_chk_fail ends the process with
+# exit_group(134) where its tgkill fails needs a seccomp filter, which
+# qemu-user does not run, so it skips, and so do its two tests of a
+# CLONE_VM child of lc_kernel_clone, as qemu-user refuses CLONE_VM without
+# CLONE_THREAD: three. Its deaths by SIGABRT run, in main, in a thread and
+# in a fork's child.
+test_stack_protector             3
+
+# The torture programs of ninja torture (tests/torture.h) are not run by
+# the aarch64-qemu job, so none has a count here: a count of a program the
+# job does not run would fail its comparison. Run by hand under qemu-user,
+# 8.2 or 11.1, torture_sync, stress_heap_handoff, stress_thread_exit and
+# stress_fork_locks skip no test. Their VmRSS guards say they cannot
+# measure it there, as HEAP-thread-exit-leak's do, and stress_fork_locks
+# leaves out its thread churner, as qemu-user 8.2 hangs the child of a fork
+# made while a thread starts one. stress_clone_vm's two tests skip, as
+# qemu-user refuses CLONE_VM without CLONE_THREAD and makes CLONE_VFORK a
+# fork, so a run of it there needs LIGHTC_TEST_ALLOW_SKIP=stress_clone_vm.
+# The nightly workflow, .github/workflows/torture.yml, runs them on native
+# runners, where none may skip.

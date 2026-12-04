@@ -22,11 +22,11 @@ Preemptive OS threads over `clone`, and futex-based synchronization primitives. 
 
 ## Detailed description {#detail}
 
-Threads are real kernel threads created with `clone`; there is no pthread library underneath. Each gets its own `mmap`'d stack with a one-page `PROT_NONE` guard at the low end, sized from the kernel's [real page size](guide.html#lc_runtime_page_size) so a stack overflow faults instead of corrupting a neighbour. The synchronization primitives are built on the kernel's `futex`: each is initialized by a value macro (no constructor call), and blocks in the kernel only under contention — the uncontended path is a single atomic operation. The mutex, condition variable, read-write lock, barrier and once synchronize the threads of one process only: they wait on private futexes, so in `MAP_SHARED` memory that two processes share, a waiter in one process is never woken by the other and can block for ever.
+Threads are real kernel threads created with `clone`; there is no pthread library underneath. Each gets its own `mmap`'d stack with a one-page `PROT_NONE` guard at the low end, sized from the kernel's [real page size](guide.html#lc_runtime_page_size) so a stack overflow faults instead of corrupting a neighbour, and an alternate signal stack below that guard, with a guard of its own, on which the [crash handler](guide.html#crashes) runs, so that an overflow runs it too. Each thread has a control block, which its thread pointer points at from its first instruction: main's is static, installed by `_start` before `main`, and a thread's is carved from the top of its stack's mapping and installed by the clone's `CLONE_SETTLS`. It holds the thread's [TLS slots](#tls), its coroutine scheduler and lightio loop, its alternate signal stack, its [heap state](heap.html#tls) and room for it, and, on x86_64, the stack protector's canary at `%fs:0x28`, where GCC and clang read it; on aarch64 the block is below the thread pointer, whose first 16 bytes are left to the ABI, as its TLS variant has it. The synchronization primitives are built on the kernel's `futex`: each is initialized by a value macro (no constructor call), and blocks in the kernel only under contention — the uncontended path is a single atomic operation. All six, the spinlock, mutex, condition variable, read-write lock, barrier and once, synchronize the threads of one process only: they wait on private futexes, so in `MAP_SHARED` memory that two processes share, a waiter in one process is never woken by the other and can block for ever.
 
 | Primitive | Init | Use for |
 |---|---|---|
-| `lc_spinlock` | `LC_SPINLOCK_INIT` | very short critical sections (busy-wait) |
+| `lc_spinlock` | `LC_SPINLOCK_INIT` | short critical sections (spins a few microseconds, then sleeps) |
 | `lc_mutex` | `LC_MUTEX_INIT` | general mutual exclusion (sleeps when contended) |
 | `lc_condvar` | `LC_CONDVAR_INIT` | waiting for a condition, with a mutex |
 | `lc_rwlock` | `LC_RWLOCK_INIT` | many readers, occasional writer |
@@ -40,9 +40,13 @@ Threads are real kernel threads created with `clone`; there is no pthread librar
 typedef int32_t (*lc_thread_func)(void *arg);
 typedef struct { int32_t tid; /* … stack, liveness … */ } lc_thread;
 
-#define LC_DEFAULT_STACK_SIZE (1024 * 1024)   /* 1 MiB */
+#define LC_DEFAULT_STACK_SIZE    (1024 * 1024)   /* 1 MiB */
+#define LC_THREAD_MIN_STACK_SIZE (16 * 1024)     /* the least the _with_stack form takes */
+size_t lc_thread_min_stack_size(void);           /* the least stack a thread gets here */
 ```
-A thread runs an `lc_thread_func` and is represented by an `lc_thread` the caller owns. After a successful create, `tid` is the kernel thread id. The function's `int32_t` return is the thread's result, available to the joiner.
+A thread runs an `lc_thread_func` and is represented by an `lc_thread` the caller owns. After a successful create, `tid` is the kernel thread id. The function's `int32_t` return is the thread's result, which [`lc_thread_join_result`](#lc_thread_join_result) gives the joiner; the thread keeps it in a block at the top of its stack mapping, above its control block and the stack, until the join unmaps the mapping. A function may also hand results back through `arg`: the join makes those stores visible to the joiner.
+
+When the function returns, the thread ends in this order: it keeps the result, runs the [TLS destructors](#lc_tls_key_create_with_destructor) of the keys it holds values for, blocks every signal, gives its heap state back, and exits. A block it allocated, such as a result it hands back, stays valid, and any thread may free it: see [Thread exit](heap.html#thread-exit). From the moment it blocks every signal, no handler runs on it, and a signal sent to the process, such as a `SIGTERM`, is left for a thread that does not block it. A thread that ends itself with a raw `SYS_exit` skips all of this: it has no result and runs no destructor, and its heap state stays in its control block until the join gives it back, as [Thread exit](heap.html#thread-exit) says.
 :::
 
 :::member{#lc_thread_create}
@@ -53,20 +57,41 @@ A thread runs an `lc_thread_func` and is represented by an `lc_thread` the calle
 ```
 Map a guard-paged stack, set up thread-local storage for the child, and `clone`. `lc_thread_create` uses `LC_DEFAULT_STACK_SIZE`; the `_with_stack` form takes an explicit size.
 
+The mapping holds, from its lowest address, a guard page, the thread's alternate signal stack, a guard page, the stack, room for the thread's heap state, its control block, and the block that keeps the thread's result: the stack is at least `stack_size`, as neither the alternate stack nor what is above the stack, under 3 KiB, comes out of it. No guard page is between the stack's top and the room above it, which take the top page of the mapping: the stack grows down, away from them, but a write past the end of an object in the thread function's own frame, or in the frames just below it, runs up into the thread's heap state and control block, its TLS slots and lists of pages, and corrupts them instead of faulting. The alternate stack is `max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB`, rounded up to a page, and the thread sets it with `sigaltstack` before its function runs, as a thread of a `CLONE_VM` clone starts with none. A stack overflow faults in the guard between the two stacks, and the crash handler of [`lc_on_crash`](guide.html#lc_on_crash) then runs on the alternate stack.
+
+`LC_THREAD_MIN_STACK_SIZE` is the least `stack_size` a program may ask for, the same on every machine and a constant it can size by. `lc_thread_min_stack_size()` is the least stack a thread gets on this one: the larger of `LC_THREAD_MIN_STACK_SIZE` and twice `AT_MINSIGSTKSZ`, the most a signal frame takes here, so that a frame pushed on the thread's stack takes at most half of it. A smaller `stack_size` is raised to it: on an x86_64 machine with AMX, whose `AT_MINSIGSTKSZ` is 11952 bytes, to 23904.
+
 | Parameter | |
 |---|---|
 | `thread` | out: filled with the thread handle |
 | `func`, `arg` | the entry function and its argument |
-| `stack_size` | stack bytes (the `_with_stack` form) |
+| `stack_size` | stack bytes (the `_with_stack` form): at least `LC_THREAD_MIN_STACK_SIZE`, raised to `lc_thread_min_stack_size()`, and rounded up to a whole number of pages |
 
-**Returns** — `lc_result`: `LC_OK`, or an error (e.g. `LC_ERR_NOMEM`) if the stack or thread could not be created.
+**Returns** — `lc_result`: `LC_OK`, or an error if the stack or thread could not be created: `LC_ERR_INVAL` for a `stack_size` below `LC_THREAD_MIN_STACK_SIZE`, or one that with the guard pages and the alternate stack does not fit in a `size_t`, `LC_ERR_NOMEM`, or the errno of `clone`, such as `EAGAIN`. A handle whose create failed is all zeros, so joining it returns at once.
 :::
 
 :::member{#lc_thread_join}
 ```c
 void lc_thread_join(lc_thread *thread);
 ```
-Block until the thread exits, then unmap its stack. **Idempotent**: a second join is a safe no-op, so it never double-unmaps a range a later `mmap` may have reused. There is no detached mode; join each thread you create, from the owning thread.
+Block until the thread exits, then unmap its stack. It returns nothing: [`lc_thread_join_result`](#lc_thread_join_result) is the join that gives the thread's result. A handle whose create failed is all zeros, and joins at once. **Idempotent**: a second join is a safe no-op, so it never double-unmaps a range a later `mmap` may have reused. There is no detached mode; join each thread you create, from the owning thread.
+:::
+
+:::member{#lc_thread_join_result}
+```c
+[[nodiscard]] lc_result lc_thread_join_result(lc_thread *thread);
+```
+Join the thread as `lc_thread_join` does, and return what its function returned. The thread keeps the value in the block at the top of its stack mapping, of either create: `lc_thread_create_with_stack` maps that block above the stack of the size it is given, which the block does not take from. The join reads it once the kernel has marked the thread exited, and before it unmaps the mapping, so only the first join of a thread gets it.
+
+**Returns** — `lc_result`: the function's value in `.value`. `LC_ERR_NODATA` for a thread that ended itself with a raw `SYS_exit`, which returned nothing; it is joined all the same. `LC_ERR_SRCH`, at once, for a handle that holds no thread: its create failed, or it was joined already.
+
+```c
+lc_thread t;
+if (lc_is_ok(lc_thread_create(&t, worker, &job))) {
+    lc_result r = lc_thread_join_result(&t);
+    if (lc_is_ok(r)) lc_print_signed(1, r.value);
+}
+```
 :::
 
 ## Spinlock {#spinlock}
@@ -77,7 +102,7 @@ void lc_spinlock_acquire(lc_spinlock *lock);
 void lc_spinlock_release(lc_spinlock *lock);
 bool lc_spinlock_try_acquire(lc_spinlock *lock);   // true if acquired
 ```
-A one-word busy-wait lock; cheapest when the critical section is a few instructions and contention is rare. Initialize with `LC_SPINLOCK_INIT`. `lc_spinlock_try_acquire` returns without blocking.
+A one-word lock for short critical sections. A waiter spins on a plain read of the word, with `PAUSE` on x86_64 and `YIELD` on aarch64 between reads, and takes the lock with a compare-and-swap as soon as it reads it free; after a few microseconds of that it sleeps on the word as a private futex, having marked it *locked-with-waiters*, and the release that finds that mark wakes one sleeper. So a waiter behind a short hold makes no system call, and one behind a long hold, or a holder that was preempted, costs no more CPU than its spin. Each acquire and release is one atomic read-modify-write; the release must be one, not a store, so that it cannot miss a waiter that marks the word as it releases it. Initialize with `LC_SPINLOCK_INIT`. `lc_spinlock_try_acquire` returns without blocking: one compare-and-swap of *unlocked* to *locked*. Process-private, as the others.
 :::
 
 ## Mutex {#mutex}
@@ -145,8 +170,25 @@ bool  lc_tls_key_create(lc_tls_key *key);   // false if no key is free
 void  lc_tls_set(lc_tls_key key, void *value);
 void *lc_tls_get(lc_tls_key key);           // NULL until set on this thread
 ```
-Generic thread-local slots, a `pthread_key`-style API with up to `LC_TLS_MAX_KEYS` keys. Each thread sees its own value for a given key, and a new thread starts with every slot `NULL`, even when the kernel reuses the id of a thread that has exited; the keys themselves are process-wide. The slots live in the same per-thread structure the [heap](heap.html#tls) uses.
+Generic thread-local slots, a `pthread_key`-style API with up to `LC_TLS_MAX_KEYS` keys, all of them the program's: the coroutine scheduler and lightio keep their per-thread state in fields of the thread's control block, not in slots. Each thread sees its own value for a given key, and a new thread starts with every slot `NULL`, even when the kernel reuses the id of a thread that has exited; the keys themselves are process-wide. The slots live in the thread's control block ([above](#detail)), so neither a key's first use nor a new thread makes a system call for them.
 :::
+
+:::member{#lc_tls_key_create_with_destructor}
+```c
+#define LC_TLS_DESTRUCTOR_ITERATIONS 4
+typedef void (*lc_tls_destructor)(void *value);
+[[nodiscard]] bool lc_tls_key_create_with_destructor(lc_tls_key *key, lc_tls_destructor destructor);
+```
+Make a key, from the same `LC_TLS_MAX_KEYS` as `lc_tls_key_create`, whose destructor runs at the end of each thread that holds a value for it, as `pthread_key_create`'s does. It returns `false` when every key is taken; a `NULL` destructor makes a key as `lc_tls_key_create` does.
+
+When the function of a thread of `lc_thread_create` returns, before the thread gives its heap state back, each key that has a destructor and a value other than `NULL` in that thread has its value set to `NULL`, and then its destructor called with the value. The keys go in the order they were created. A destructor may allocate, free, and get and set any key: a value it sets for a key with a destructor is destroyed in turn, later in the same pass or in another pass over the keys, for at most `LC_TLS_DESTRUCTOR_ITERATIONS` passes, as POSIX's `PTHREAD_DESTRUCTOR_ITERATIONS` allows. A value still set after the last pass is dropped.
+
+No destructor runs for a thread that `lc_thread_create` did not start: the main thread, whose return from `main` or call of `lc_exit` ends the process, as POSIX runs none at `exit`, or a child of `lc_kernel_clone`. None runs for a thread that ends itself with a raw `SYS_exit` either.
+:::
+
+## How the primitives are tortured {#torture}
+
+`tests/torture_sync.c`, which `ninja torture` runs for 12 s and a nightly CI job for an hour on x86_64 and on native arm64, runs each of the six from up to four threads, in rounds whose shapes a seed draws: holds short enough that the spinlock's waiters take it as they spin, and long enough that they sleep on its futex; two threads on a lock, where a lost wake-up leaves one asleep for ever, or four; and signals that stall a thread for up to 20 µs at any instruction, as a preempted one would. Cheap checks leave the races open: a counter of holders that must read 1, words on two cache lines that each holder must find as the last one wrote them, exact totals, no reader beside a writer, every generation of a barrier complete, each once run once. A watchdog fails a round in which no thread moves for 10 s, printing the primitive's words and each thread's state in the kernel. A release of the spinlock that never wakes, or that reads the word and then stores it, a signal of the condition variable that is lost, and a read lock that lets a reader in beside a writer, each seeded in a build of its own, failed it in every run, within 18 s of its test's start, on four CPUs and on two.
 
 {.source}
 Header `include/lightc/thread.h`; source `src/thread.c`, `arch/<arch>/thread.S`. For cooperative, single-threaded concurrency, see [Coroutines](coroutines.html).

@@ -1,11 +1,10 @@
-lc_arena size 24 align 8 # only with NDEBUG
-lc_arena size 48 align 8 # only without NDEBUG
+lc_arena size 48 align 8
 lc_arena.base offset 0 size 8: uint8_t *
 lc_arena.capacity offset 8 size 8: size_t
 lc_arena.used offset 16 size 8: size_t
-lc_arena.peak_used offset 24 size 8: size_t # only without NDEBUG
-lc_arena.alloc_count offset 32 size 8: size_t # only without NDEBUG
-lc_arena.reset_count offset 40 size 8: size_t # only without NDEBUG
+lc_arena.peak_used offset 24 size 8: size_t
+lc_arena.alloc_count offset 32 size 8: size_t
+lc_arena.reset_count offset 40 size 8: size_t
 lc_arena_stats size 56 align 8
 lc_arena_stats.capacity offset 0 size 8: size_t
 lc_arena_stats.used offset 8 size 8: size_t
@@ -26,6 +25,47 @@ lc_barrier size 12 align 4
 lc_barrier.count offset 0 size 4: _Atomic(uint32_t)
 lc_barrier.phase offset 4 size 4: _Atomic(uint32_t)
 lc_barrier.threshold offset 8 size 4: uint32_t
+lc_bpf_cgroup_dev_ctx size 12 align 4
+lc_bpf_cgroup_dev_ctx.access_type offset 0 size 4: uint32_t
+lc_bpf_cgroup_dev_ctx.major offset 4 size 4: uint32_t
+lc_bpf_cgroup_dev_ctx.minor offset 8 size 4: uint32_t
+lc_bpf_insn size 8 align 4
+lc_bpf_insn.code offset 0 size 1: uint8_t
+lc_bpf_insn.registers offset 1 size 1: uint8_t
+lc_bpf_insn.offset offset 2 size 2: int16_t
+lc_bpf_insn.immediate offset 4 size 4: int32_t
+lc_bpf_prog_attach size 16 align 4
+lc_bpf_prog_attach.target_fd offset 0 size 4: int32_t
+lc_bpf_prog_attach.program_fd offset 4 size 4: int32_t
+lc_bpf_prog_attach.attach_type offset 8 size 4: uint32_t
+lc_bpf_prog_attach.flags offset 12 size 4: uint32_t
+lc_bpf_prog_load size 64 align 8
+lc_bpf_prog_load.program_type offset 0 size 4: uint32_t
+lc_bpf_prog_load.instruction_count offset 4 size 4: uint32_t
+lc_bpf_prog_load.instructions offset 8 size 8: const lc_bpf_insn *
+lc_bpf_prog_load.license offset 16 size 8: const char *
+lc_bpf_prog_load.log_level offset 24 size 4: uint32_t
+lc_bpf_prog_load.log_size offset 28 size 4: uint32_t
+lc_bpf_prog_load.log_buffer offset 32 size 8: char *
+lc_bpf_prog_load.kernel_version offset 40 size 4: uint32_t
+lc_bpf_prog_load.flags offset 44 size 4: uint32_t
+lc_bpf_prog_load.name offset 48 size 16: char[16U]
+lc_cap_data size 12 align 4
+lc_cap_data.effective offset 0 size 4: uint32_t
+lc_cap_data.permitted offset 4 size 4: uint32_t
+lc_cap_data.inheritable offset 8 size 4: uint32_t
+lc_cap_header size 8 align 4
+lc_cap_header.version offset 0 size 4: uint32_t
+lc_cap_header.pid offset 4 size 4: int32_t
+lc_child_info size 128 align 4
+lc_child_info.signal offset 0 size 4: int32_t
+lc_child_info.error offset 4 size 4: int32_t
+lc_child_info.code offset 8 size 4: int32_t
+lc_child_info._pad0 offset 12 size 4: int32_t
+lc_child_info.pid offset 16 size 4: int32_t
+lc_child_info.uid offset 20 size 4: uint32_t
+lc_child_info.status offset 24 size 4: int32_t
+lc_child_info._pad offset 28 size 100: uint8_t[100]
 lc_condvar size 4 align 4
 lc_condvar.seq offset 0 size 4: _Atomic(uint32_t)
 lc_coroutine size 104 align 8
@@ -55,21 +95,68 @@ lc_date_time.day_of_week offset 24 size 4: int32_t
 lc_date_time.day_of_year offset 28 size 4: int32_t
 lc_directory size 4128 align 8
 lc_directory.fd offset 0 size 4: int32_t
-lc_directory.buffer offset 4 size 4096: uint8_t[4096]
+lc_directory.error offset 4 size 4: int32_t
+lc_directory.buffer offset 8 size 4096: _Alignas(8) uint8_t[4096]
 lc_directory.filled offset 4104 size 8: size_t
 lc_directory.position offset 4112 size 8: size_t
 lc_directory.done offset 4120 size 1: bool
 lc_directory_entry size 16 align 8
 lc_directory_entry.name offset 0 size 8: const char *
 lc_directory_entry.type offset 8 size 1: uint8_t
+lc_directory_walk_entry size 40 align 8
+lc_directory_walk_entry.visit offset 0 size 4: int32_t
+lc_directory_walk_entry.error offset 4 size 4: int32_t
+lc_directory_walk_entry.parent_fd offset 8 size 4: int32_t
+lc_directory_walk_entry.fd offset 12 size 4: int32_t
+lc_directory_walk_entry.name offset 16 size 8: const char *
+lc_directory_walk_entry.type offset 24 size 1: uint8_t
+lc_directory_walk_entry.depth offset 28 size 4: uint32_t
+lc_directory_walk_entry.walker offset 32 size 8: const struct lc_directory_walker *
 lc_duration size 16 align 8
 lc_duration.seconds offset 0 size 8: int64_t
 lc_duration.nanoseconds offset 8 size 8: int64_t
+lc_file_info size 168 align 8
+lc_file_info.mask offset 0 size 4: uint32_t
+lc_file_info.type offset 4 size 1: uint8_t
+lc_file_info.mode offset 6 size 2: uint16_t
+lc_file_info.links offset 8 size 4: uint32_t
+lc_file_info.uid offset 12 size 4: uint32_t
+lc_file_info.gid offset 16 size 4: uint32_t
+lc_file_info.block_size offset 20 size 4: uint32_t
+lc_file_info.inode offset 24 size 8: uint64_t
+lc_file_info.size offset 32 size 8: uint64_t
+lc_file_info.blocks offset 40 size 8: uint64_t
+lc_file_info.attributes offset 48 size 8: uint64_t
+lc_file_info.attributes_mask offset 56 size 8: uint64_t
+lc_file_info.accessed offset 64 size 16: lc_file_time
+lc_file_info.modified offset 80 size 16: lc_file_time
+lc_file_info.changed offset 96 size 16: lc_file_time
+lc_file_info.rdev_major offset 112 size 4: uint32_t
+lc_file_info.rdev_minor offset 116 size 4: uint32_t
+lc_file_info.dev_major offset 120 size 4: uint32_t
+lc_file_info.dev_minor offset 124 size 4: uint32_t
+lc_file_info.mount_id offset 128 size 8: uint64_t
+lc_file_info.reserved offset 136 size 32: uint64_t[4]
+lc_file_mapping size 16 align 8
+lc_file_mapping.data offset 0 size 8: const uint8_t *
+lc_file_mapping.size offset 8 size 8: size_t
+lc_file_time size 16 align 8
+lc_file_time.seconds offset 0 size 8: int64_t
+lc_file_time.nanoseconds offset 8 size 8: int64_t
+lc_flock size 32 align 8
+lc_flock.type offset 0 size 2: int16_t
+lc_flock.whence offset 2 size 2: int16_t
+lc_flock.start offset 8 size 8: int64_t
+lc_flock.length offset 16 size 8: int64_t
+lc_flock.pid offset 24 size 4: int32_t
 lc_format size 32 align 8
 lc_format.buffer offset 0 size 8: char *
 lc_format.capacity offset 8 size 8: size_t
 lc_format.used offset 16 size 8: size_t
 lc_format.overflow offset 24 size 1: bool
+lc_format_arg size 16 align 8
+lc_format_arg.kind offset 0 size 4: uint32_t
+lc_format_arg.value offset 8 size 8: uint64_t
 lc_hashmap size 24 align 8
 lc_hashmap.entries offset 0 size 8: lc_hashmap_entry *
 lc_hashmap.capacity offset 8 size 8: size_t
@@ -92,6 +179,64 @@ lc_heap_stats.large_allocations offset 64 size 8: uint64_t
 lc_heap_stats.large_cache_hits offset 72 size 8: uint64_t
 lc_heap_stats.large_cache_count offset 80 size 8: uint64_t
 lc_heap_stats.heap_pages_reclaimed offset 88 size 8: uint64_t
+lc_id_range size 12 align 4
+lc_id_range.inside offset 0 size 4: uint32_t
+lc_id_range.outside offset 4 size 4: uint32_t
+lc_id_range.count offset 8 size 4: uint32_t
+lc_ifaddrmsg size 8 align 4
+lc_ifaddrmsg.family offset 0 size 1: uint8_t
+lc_ifaddrmsg.prefix_length offset 1 size 1: uint8_t
+lc_ifaddrmsg.flags offset 2 size 1: uint8_t
+lc_ifaddrmsg.scope offset 3 size 1: uint8_t
+lc_ifaddrmsg.index offset 4 size 4: uint32_t
+lc_ifinfomsg size 16 align 4
+lc_ifinfomsg.family offset 0 size 1: uint8_t
+lc_ifinfomsg._pad offset 1 size 1: uint8_t
+lc_ifinfomsg.type offset 2 size 2: uint16_t
+lc_ifinfomsg.index offset 4 size 4: int32_t
+lc_ifinfomsg.flags offset 8 size 4: uint32_t
+lc_ifinfomsg.change offset 12 size 4: uint32_t
+lc_ifreq size 40 align 2
+lc_ifreq.name offset 0 size 16: char[16]
+lc_ifreq.flags offset 16 size 2: int16_t
+lc_ifreq._pad offset 18 size 22: uint8_t[22]
+lc_inflate_state size 39792 align 8
+lc_inflate_state.input_total offset 0 size 8: uint64_t
+lc_inflate_state.output_total offset 8 size 8: uint64_t
+lc_inflate_state.error_offset offset 16 size 8: uint64_t
+lc_inflate_state.bits offset 24 size 8: uint64_t
+lc_inflate_state.member_output offset 32 size 8: uint64_t
+lc_inflate_state.input_end offset 40 size 8: uint64_t
+lc_inflate_state.bit_count offset 48 size 4: uint32_t
+lc_inflate_state.mode offset 52 size 4: uint32_t
+lc_inflate_state.error offset 56 size 4: int32_t
+lc_inflate_state.format offset 60 size 4: uint32_t
+lc_inflate_state.final_block offset 64 size 4: uint32_t
+lc_inflate_state.tables offset 68 size 4: uint32_t
+lc_inflate_state.crc offset 72 size 4: uint32_t
+lc_inflate_state.window_next offset 76 size 4: uint32_t
+lc_inflate_state.length offset 80 size 4: uint32_t
+lc_inflate_state.distance offset 84 size 4: uint32_t
+lc_inflate_state.extra offset 88 size 4: uint32_t
+lc_inflate_state.value offset 92 size 4: uint32_t
+lc_inflate_state.have offset 96 size 4: uint32_t
+lc_inflate_state.gzip_flags offset 100 size 4: uint32_t
+lc_inflate_state.literal_codes offset 104 size 2: uint16_t
+lc_inflate_state.distance_codes offset 106 size 2: uint16_t
+lc_inflate_state.length_codes offset 108 size 2: uint16_t
+lc_inflate_state.reserved offset 110 size 2: uint16_t
+lc_inflate_state.literal_first offset 112 size 32: uint16_t[16]
+lc_inflate_state.literal_count offset 144 size 32: uint16_t[16]
+lc_inflate_state.literal_index offset 176 size 32: uint16_t[16]
+lc_inflate_state.distance_first offset 208 size 32: uint16_t[16]
+lc_inflate_state.distance_count offset 240 size 32: uint16_t[16]
+lc_inflate_state.distance_index offset 272 size 32: uint16_t[16]
+lc_inflate_state.literal_table offset 304 size 4096: uint32_t[1024]
+lc_inflate_state.distance_table offset 4400 size 1024: uint32_t[256]
+lc_inflate_state.literal_long offset 5424 size 1152: uint32_t[288]
+lc_inflate_state.distance_long offset 6576 size 128: uint32_t[32]
+lc_inflate_state.lengths offset 6704 size 320: uint8_t[320]
+lc_inflate_state.window offset 7024 size 32768: uint8_t[32768]
 lc_kernel_sigaction size 32 align 8
 lc_kernel_sigaction.handler offset 0 size 8: void *
 lc_kernel_sigaction.flags offset 8 size 8: uint64_t
@@ -107,10 +252,60 @@ lc_log_entry size 552 align 8
 lc_log_entry.level offset 0 size 4: lc_log_level
 lc_log_entry.fmt offset 8 size 32: lc_format
 lc_log_entry.buffer offset 40 size 512: char[512]
+lc_mount_attr size 32 align 8
+lc_mount_attr.set offset 0 size 8: uint64_t
+lc_mount_attr.clear offset 8 size 8: uint64_t
+lc_mount_attr.propagation offset 16 size 8: uint64_t
+lc_mount_attr.userns_fd offset 24 size 8: uint64_t
 lc_mutex size 4 align 4
 lc_mutex.state offset 0 size 4: _Atomic(uint32_t)
+lc_netlink_attr size 24 align 8
+lc_netlink_attr.type offset 0 size 2: uint16_t
+lc_netlink_attr.flags offset 2 size 2: uint16_t
+lc_netlink_attr.value offset 8 size 8: const uint8_t *
+lc_netlink_attr.length offset 16 size 8: size_t
+lc_netlink_builder size 64 align 8
+lc_netlink_builder.buffer offset 0 size 8: uint8_t *
+lc_netlink_builder.size offset 8 size 8: size_t
+lc_netlink_builder.length offset 16 size 8: size_t
+lc_netlink_builder.error offset 24 size 4: int32_t
+lc_netlink_builder.depth offset 28 size 4: uint32_t
+lc_netlink_builder.nests offset 32 size 32: uint32_t[8]
+lc_netlink_cursor size 16 align 8
+lc_netlink_cursor.next offset 0 size 8: const uint8_t *
+lc_netlink_cursor.left offset 8 size 8: size_t
+lc_netlink_message size 32 align 8
+lc_netlink_message.header offset 0 size 16: lc_nlmsghdr
+lc_netlink_message.payload offset 16 size 8: const uint8_t *
+lc_netlink_message.payload_length offset 24 size 8: size_t
+lc_nlmsgerr size 20 align 4
+lc_nlmsgerr.error offset 0 size 4: int32_t
+lc_nlmsgerr.message offset 4 size 16: lc_nlmsghdr
+lc_nlmsghdr size 16 align 4
+lc_nlmsghdr.length offset 0 size 4: uint32_t
+lc_nlmsghdr.type offset 4 size 2: uint16_t
+lc_nlmsghdr.flags offset 6 size 2: uint16_t
+lc_nlmsghdr.sequence offset 8 size 4: uint32_t
+lc_nlmsghdr.port_id offset 12 size 4: uint32_t
 lc_once size 4 align 4
 lc_once.state offset 0 size 4: _Atomic(uint32_t)
+lc_open_how size 24 align 8
+lc_open_how.flags offset 0 size 8: uint64_t
+lc_open_how.mode offset 8 size 8: uint64_t
+lc_open_how.resolve offset 16 size 8: uint64_t
+lc_pollfd size 8 align 4
+lc_pollfd.fd offset 0 size 4: int32_t
+lc_pollfd.events offset 4 size 2: int16_t
+lc_pollfd.revents offset 6 size 2: int16_t
+lc_queued_signal size 128 align 8
+lc_queued_signal.signal offset 0 size 4: int32_t
+lc_queued_signal.error offset 4 size 4: int32_t
+lc_queued_signal.code offset 8 size 4: int32_t
+lc_queued_signal._pad0 offset 12 size 4: int32_t
+lc_queued_signal.pid offset 16 size 4: int32_t
+lc_queued_signal.uid offset 20 size 4: uint32_t
+lc_queued_signal.value offset 24 size 8: uint64_t
+lc_queued_signal._pad offset 32 size 96: uint8_t[96]
 lc_reader size 48 align 8
 lc_reader.fd offset 0 size 4: int32_t
 lc_reader.buffer offset 8 size 8: uint8_t *
@@ -119,6 +314,25 @@ lc_reader.filled offset 24 size 8: size_t
 lc_reader.position offset 32 size 8: size_t
 lc_reader.end_of_file offset 40 size 1: bool
 lc_reader.error offset 44 size 4: int32_t
+lc_resource_usage size 144 align 8
+lc_resource_usage.user_seconds offset 0 size 8: int64_t
+lc_resource_usage.user_microseconds offset 8 size 8: int64_t
+lc_resource_usage.system_seconds offset 16 size 8: int64_t
+lc_resource_usage.system_microseconds offset 24 size 8: int64_t
+lc_resource_usage.max_resident_kib offset 32 size 8: int64_t
+lc_resource_usage.shared_kib offset 40 size 8: int64_t
+lc_resource_usage.data_kib offset 48 size 8: int64_t
+lc_resource_usage.stack_kib offset 56 size 8: int64_t
+lc_resource_usage.minor_faults offset 64 size 8: int64_t
+lc_resource_usage.major_faults offset 72 size 8: int64_t
+lc_resource_usage.swaps offset 80 size 8: int64_t
+lc_resource_usage.blocks_in offset 88 size 8: int64_t
+lc_resource_usage.blocks_out offset 96 size 8: int64_t
+lc_resource_usage.messages_sent offset 104 size 8: int64_t
+lc_resource_usage.messages_received offset 112 size 8: int64_t
+lc_resource_usage.signals offset 120 size 8: int64_t
+lc_resource_usage.voluntary_switches offset 128 size 8: int64_t
+lc_resource_usage.involuntary_switches offset 136 size 8: int64_t
 lc_result size 16 align 8
 lc_result.value offset 0 size 8: int64_t
 lc_result.error offset 8 size 4: int32_t
@@ -132,6 +346,19 @@ lc_ringbuf.capacity offset 16 size 8: size_t
 lc_ringbuf.mask offset 24 size 8: size_t
 lc_ringbuf.head offset 32 size 8: _Atomic(size_t)
 lc_ringbuf.tail offset 40 size 8: _Atomic(size_t)
+lc_rtattr size 4 align 2
+lc_rtattr.length offset 0 size 2: uint16_t
+lc_rtattr.type offset 2 size 2: uint16_t
+lc_rtmsg size 12 align 4
+lc_rtmsg.family offset 0 size 1: uint8_t
+lc_rtmsg.dst_length offset 1 size 1: uint8_t
+lc_rtmsg.src_length offset 2 size 1: uint8_t
+lc_rtmsg.tos offset 3 size 1: uint8_t
+lc_rtmsg.table offset 4 size 1: uint8_t
+lc_rtmsg.protocol offset 5 size 1: uint8_t
+lc_rtmsg.scope offset 6 size 1: uint8_t
+lc_rtmsg.type offset 7 size 1: uint8_t
+lc_rtmsg.flags offset 8 size 4: uint32_t
 lc_rwlock size 4 align 4
 lc_rwlock.state offset 0 size 4: _Atomic(uint32_t)
 struct lc_scheduler size 80 align 8
@@ -141,6 +368,10 @@ struct lc_scheduler.count offset 12 size 4: uint32_t
 struct lc_scheduler.active_count offset 16 size 4: uint32_t
 struct lc_scheduler.current offset 20 size 4: uint32_t
 struct lc_scheduler.main_context offset 24 size 56: lc_coroutine_context
+lc_sha256_context size 104 align 8
+lc_sha256_context.state offset 0 size 32: uint32_t[8]
+lc_sha256_context.length offset 32 size 8: uint64_t
+lc_sha256_context.block offset 40 size 64: uint8_t[64]
 lc_signal_info size 128 align 8
 lc_signal_info.signal offset 0 size 4: uint32_t
 lc_signal_info.error offset 4 size 4: int32_t
@@ -158,7 +389,23 @@ lc_signal_info.ptr_val offset 48 size 8: uint64_t
 lc_signal_info.utime offset 56 size 8: uint64_t
 lc_signal_info.stime offset 64 size 8: uint64_t
 lc_signal_info.addr offset 72 size 8: uint64_t
-lc_signal_info._pad offset 80 size 48: uint8_t[48]
+lc_signal_info.addr_lsb offset 80 size 2: uint16_t
+lc_signal_info._pad2 offset 82 size 2: uint16_t
+lc_signal_info.syscall offset 84 size 4: int32_t
+lc_signal_info.call_addr offset 88 size 8: uint64_t
+lc_signal_info.arch offset 96 size 4: uint32_t
+lc_signal_info._pad offset 100 size 28: uint8_t[28]
+lc_signal_set size 8 align 8
+lc_signal_set.bits offset 0 size 8: uint64_t
+lc_signal_stack size 24 align 8
+lc_signal_stack.base offset 0 size 8: void *
+lc_signal_stack.flags offset 8 size 4: int32_t
+lc_signal_stack.size offset 16 size 8: size_t
+lc_sockaddr_nl size 12 align 4
+lc_sockaddr_nl.family offset 0 size 2: uint16_t
+lc_sockaddr_nl._pad offset 2 size 2: uint16_t
+lc_sockaddr_nl.port_id offset 4 size 4: uint32_t
+lc_sockaddr_nl.groups offset 8 size 4: uint32_t
 lc_socket_address size 16 align 4
 lc_socket_address.family offset 0 size 2: uint16_t
 lc_socket_address.port offset 2 size 2: uint16_t
@@ -170,16 +417,68 @@ lc_socket_address6.port offset 2 size 2: uint16_t
 lc_socket_address6.flowinfo offset 4 size 4: uint32_t
 lc_socket_address6.addr offset 8 size 16: uint8_t[16]
 lc_socket_address6.scope_id offset 24 size 4: uint32_t
+lc_spawn_action size 32 align 8
+lc_spawn_action.kind offset 0 size 4: lc_spawn_action_kind
+lc_spawn_action.fd offset 4 size 4: int32_t
+lc_spawn_action.from offset 8 size 4: int32_t
+lc_spawn_action.last offset 12 size 4: uint32_t
+lc_spawn_action.flags offset 16 size 4: uint32_t
+lc_spawn_action.mode offset 20 size 4: uint32_t
+lc_spawn_action.path offset 24 size 8: const char *
+lc_spawn_options size 48 align 8
+lc_spawn_options.path offset 0 size 8: const char *
+lc_spawn_options.argv offset 8 size 8: char *const *
+lc_spawn_options.envp offset 16 size 8: char *const *
+lc_spawn_options.mask offset 24 size 8: uint64_t
+lc_spawn_options.default_signals offset 32 size 8: uint64_t
+lc_spawn_options.flags offset 40 size 4: uint32_t
+lc_spawn_result size 12 align 4
+lc_spawn_result.pid offset 0 size 4: int32_t
+lc_spawn_result.pidfd offset 4 size 4: int32_t
+lc_spawn_result.failed_step offset 8 size 4: int32_t
 lc_spinlock size 4 align 4
 lc_spinlock.state offset 0 size 4: _Atomic(uint32_t)
+lc_statfs size 120 align 8
+lc_statfs.type offset 0 size 8: uint64_t
+lc_statfs.block_size offset 8 size 8: uint64_t
+lc_statfs.blocks offset 16 size 8: uint64_t
+lc_statfs.blocks_free offset 24 size 8: uint64_t
+lc_statfs.blocks_available offset 32 size 8: uint64_t
+lc_statfs.files offset 40 size 8: uint64_t
+lc_statfs.files_free offset 48 size 8: uint64_t
+lc_statfs.fsid offset 56 size 8: int32_t[2]
+lc_statfs.name_max offset 64 size 8: uint64_t
+lc_statfs.fragment_size offset 72 size 8: uint64_t
+lc_statfs.flags offset 80 size 8: uint64_t
+lc_statfs.spare offset 88 size 32: uint64_t[4]
+lc_termios size 36 align 4
+lc_termios.input_flags offset 0 size 4: uint32_t
+lc_termios.output_flags offset 4 size 4: uint32_t
+lc_termios.control_flags offset 8 size 4: uint32_t
+lc_termios.local_flags offset 12 size 4: uint32_t
+lc_termios.line_discipline offset 16 size 1: uint8_t
+lc_termios.control_characters offset 17 size 19: uint8_t[19]
 lc_thread size 32 align 8
 lc_thread.tid offset 0 size 4: int32_t
 lc_thread.stack_base offset 8 size 8: void *
 lc_thread.stack_size offset 16 size 8: size_t
 lc_thread.alive offset 24 size 4: _Atomic(int32_t)
+lc_timer_spec size 32 align 8
+lc_timer_spec.interval offset 0 size 16: lc_timespec
+lc_timer_spec.value offset 16 size 16: lc_timespec
 lc_timespec size 16 align 8
 lc_timespec.seconds offset 0 size 8: int64_t
 lc_timespec.nanoseconds offset 8 size 8: int64_t
+lc_wait_status size 16 align 4
+lc_wait_status.state offset 0 size 4: lc_child_state
+lc_wait_status.code offset 4 size 4: int32_t
+lc_wait_status.signal offset 8 size 4: int32_t
+lc_wait_status.core_dumped offset 12 size 1: bool
+lc_winsize size 8 align 2
+lc_winsize.rows offset 0 size 2: uint16_t
+lc_winsize.columns offset 2 size 2: uint16_t
+lc_winsize.width_pixels offset 4 size 2: uint16_t
+lc_winsize.height_pixels offset 6 size 2: uint16_t
 lc_writer size 32 align 8
 lc_writer.fd offset 0 size 4: int32_t
 lc_writer.error offset 4 size 4: int32_t

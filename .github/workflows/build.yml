@@ -1,10 +1,14 @@
 name: Build & Test
 
+# A release's work collects on its own branch, such as 0.2.0-pre: feature
+# branches open pull requests into it, and it merges into main when the
+# release is ready. So CI runs on pushes to, and pull requests into, main and
+# every *-pre branch.
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, '*-pre']
   pull_request:
-    branches: [main, master]
+    branches: [main, master, '*-pre']
 
 # Branch protection should require the check of every job here except the
 # two with continue-on-error, clang and regress-pending, which report
@@ -23,7 +27,8 @@ jobs:
   # ci/elfcheck.sh checks the program headers of every binary the cell
   # built. Each cell also reports, as notices, the numbers README.md and
   # docs/index.html quote: the test totals, and in tiny the size of
-  # build/hello.
+  # build/hello, which then fails the cell when it is over 2 KB, the
+  # ceiling of ci/size-ceiling.sh.
   x86_64:
     name: x86_64 gcc ${{ matrix.gcc }} ${{ matrix.mode }}
     runs-on: ubuntu-24.04
@@ -32,11 +37,15 @@ jobs:
       fail-fast: false
       matrix:
         gcc: [13, 14]
-        mode: [debug, release, tiny, ubsan]
+        # "release --pie" is release with its programs linked as static
+        # PIEs, configure's --pie: each enters at _start_pie, which
+        # relocates it (src/reloc.c), and test_pie checks that two runs
+        # load at different bases.
+        mode: [debug, release, tiny, ubsan, release --pie]
     env:
       CC: gcc-${{ matrix.gcc }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-${{ matrix.gcc }}
       - name: Build
@@ -44,8 +53,24 @@ jobs:
           "$CC" --version | head -n 1
           ./configure ${{ matrix.mode }}
           ninja
+      # The nightly math sweep runs build/math-sweep, which plain ninja does
+      # not build: build it in each mode here, so a change that breaks it
+      # fails its push, not the next night's sweep.
+      - name: Build the math sweep
+        run: ninja math-sweep
+      # Only ./configure faultinject compiles the fault rules and chaos
+      # points of <lightc/fault.h>, so the library of each mode here must
+      # define none of their symbols.
+      - name: Check that the library has no fault injection
+        run: |
+          if nm -g --defined-only build/liblightc.a | grep -E ' (lc_fault_|lc_chaos_)'; then
+            echo "::error title=Fault injection::the ${{ matrix.mode }} build/liblightc.a defines the symbols above"
+            exit 1
+          fi
       # Ubuntu's AppArmor restricts unprivileged user namespaces by default,
       # and test_syscall then skips its tmpfs mount. Lift that so it runs.
+      # test_sandbox, which runs each of its tests in user, mount, pid and
+      # UTS namespaces of its own, would skip every test, which fails the run.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # HEAP-tid-reuse-tls checks a thread that gets the id of one that has
@@ -98,11 +123,36 @@ jobs:
             fi
           fi
           exit 0
+      # In tiny, build/hello against the ceiling of ci/size-ceiling.sh, 2 KB:
+      # a commit that grows hello past it fails the job, and the script says
+      # what the ceiling is for. Like the step above, it also runs when an
+      # earlier step failed.
+      - name: Check tiny hello against its size ceiling
+        if: ${{ !cancelled() && matrix.mode == 'tiny' }}
+        run: sh ci/size-ceiling.sh build/hello
+      # test_bpf's device programs need root, which loading one takes:
+      # ninja test runs as the runner's user, so those cases skip there, and
+      # this runs the suite again under sudo, where no case may skip. Each
+      # case that needs root makes a scratch cgroup under /sys/fs/cgroup,
+      # moves only a child of its own into it, and removes it. This also
+      # runs when a suite failed, so one run reports both.
+      - name: Run test_bpf as root
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja build/test_bpf
+          sudo sh tests/run.sh build/test_bpf 2>&1 | tee build/test-bpf-root.log
+          if grep -E '^[[:space:]]*SKIP:' build/test-bpf-root.log; then
+            echo "A case of test_bpf skipped as root."
+            exit 1
+          fi
       # The programs of the fixed defects that tests/regress/manifest marks
       # gating. This also runs when a suite failed, so one run reports both.
       - name: Run regress programs
         if: ${{ !cancelled() }}
-        run: ninja regress
+        run: |
+          set -o pipefail
+          ninja regress 2>&1 | tee build/regress.log
       # The examples that check their own results, and lightio_test: a
       # failed check makes its program exit 1 (see examples/checks.h).
       # heap.example skips its heap_pages_reclaimed check in release and
@@ -110,7 +160,45 @@ jobs:
       # above failed.
       - name: Run examples
         if: ${{ !cancelled() }}
-        run: ninja smoke
+        run: |
+          set -o pipefail
+          ninja smoke 2>&1 | tee build/smoke.log
+      # tests/stress_fork.c: 1000 children of lc_kernel_fork, and 1000 of
+      # lc_kernel_clone, made while eight threads allocate and log. Each
+      # must exit within 200 ms and run the lc_atfork child hook once. Its
+      # tests take longer than the 10 s that a test of ninja test has, so
+      # ninja stress runs it. This also runs when a step above failed.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
+      # ci/digest-check.sh: the SHA-256 and CRC-32 of <lightc/digest.h>, in
+      # this cell's compiler and mode, on every length from 0 to 130 bytes
+      # and four around 1 MiB, each fed in one piece and in pieces of odd
+      # lengths, against sha256sum and the CRC-32 in gzip's trailer; and
+      # nm of two programs, each of which calls one of them, shows that it
+      # links none of the other's code or tables. This also runs when a
+      # step above failed.
+      - name: Check SHA-256 and CRC-32 against sha256sum and gzip
+        if: ${{ !cancelled() }}
+        run: |
+          ninja digest-check
+          sh ci/digest-check.sh
+      # ci/consumer.sh, which the pkg-config consumer job runs on a release
+      # install, here on this cell's mode: an install's flags link with
+      # --gc-sections, so in every mode hello must keep its .lightc_abi and
+      # fail to link against another minor version's library, with
+      # lightc.ld and lightc-tiny.ld, link no heap.o or memory.o, and make
+      # no system call but write and exit_group; and the startup hooks of
+      # _start must be linked wherever what they set is read. The
+      # intrinsics job checks the other compilers. This also runs when a
+      # step above failed.
+      - name: Install and build consumers with pkg-config
+        if: ${{ !cancelled() }}
+        run: |
+          command -v pkg-config >/dev/null || sudo apt-get install -y pkg-config
+          INTRINSICS_CC="$CC" sh ci/consumer.sh
       # Every ELF executable and shared object in build/, which by now holds
       # the default target, the suites and the regress programs: no RWX
       # header and a GNU_STACK RW header, and in an executable no PT_TLS
@@ -127,6 +215,142 @@ jobs:
       - name: Show where crashed programs stopped
         if: ${{ failure() }}
         run: sudo dmesg | sh ci/crash-report.sh
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="${{ matrix.mode }}, gcc ${{ matrix.gcc }}" sh ci/failures.sh build/*.log build/*.diff
+
+  # The faultinject mode on x86_64 with GCC 14, as the x86_64 cells run the
+  # other modes. Its ninja test also runs test_fault, which only this mode
+  # builds: fault rules that make mmap, munmap, madvise, clone and the others
+  # fail as the kernel could, and the heap's state when they do at a thread's
+  # exit. The suites then run a second time with the chaos points seeded,
+  # which yield or spin at random in lc_spinlock_acquire and in the heap's
+  # remote free, so the threads of test_heap, test_thread, test_thread_sync
+  # and test_fault interleave in more ways; a fixed seed gives each thread
+  # the same delays in every run, and the suites print it, so a failure can
+  # be run again with it (see tests/test.h).
+  faultinject:
+    name: x86_64 gcc 14 faultinject
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: gcc-14
+      CHAOS_SEED: 20261127
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-14
+      - name: Build
+        run: |
+          "$CC" --version | head -n 1
+          ./configure faultinject
+          ninja
+      # The other way round from the x86_64 cells: here the library must
+      # define the fault rules and the chaos points.
+      - name: Check that the library has fault injection
+        run: |
+          for symbol in lc_fault_arm lc_chaos_seed; do
+            if ! nm -g --defined-only build/liblightc.a | grep -qE " T $symbol\$"; then
+              echo "::error title=Fault injection::the faultinject build/liblightc.a does not define $symbol"
+              exit 1
+            fi
+          done
+      # As in the x86_64 cells, so test_syscall's tmpfs mount runs.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # As in the x86_64 cells, so HEAP-tid-reuse-tls runs rather than skips.
+      - name: Wrap thread ids at 32768
+        run: sudo sysctl -w kernel.pid_max=32768
+      - name: Run tests
+        run: |
+          set -o pipefail
+          ninja test 2>&1 | tee build/test.log
+      # As in the x86_64 cells: the totals of the run above, here with
+      # test_fault's. It always exits 0.
+      - name: Report the measured numbers
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          cc=$("$CC" --version | head -n 1)
+          if [ -f build/test.log ]; then
+            awk -v cc="$cc" '
+                /^Suites: [0-9]/ { suites = $0 }
+                /^Tests: +[0-9]/ { tests = $0 }
+                END {
+                    if (suites == "" || tests == "") {
+                        print "::warning title=Test totals::build/test.log has no summary of tests/run.sh"
+                        exit
+                    }
+                    gsub(/ +/, " ", suites)
+                    gsub(/ +/, " ", tests)
+                    print "::notice title=Test totals::" tests ". " suites ". (faultinject, " cc ")"
+                }' build/test.log
+          else
+            echo "::warning title=Test totals::no build/test.log"
+          fi
+          exit 0
+      # This also runs when the suites failed above, so one run reports both.
+      - name: Run tests with the chaos points seeded
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          LC_CHAOS="$CHAOS_SEED" ninja test 2>&1 | tee build/test-chaos.log
+      - name: Run regress programs
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja regress 2>&1 | tee build/regress.log
+      # The fork hooks take heap_local_table_lock, which a thread holds for
+      # a few instructions only, so without the chaos points a fork seldom
+      # comes while another thread holds it; seeded, they stretch each hold,
+      # and HEAP-fork-locks checks that lock as well as the other two.
+      - name: Run HEAP-fork-locks with the chaos points seeded
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          LC_CHAOS="$CHAOS_SEED" sh tests/run.sh build/regress/HEAP-fork-locks 2>&1 | tee build/fork-locks-chaos.log
+      # As in the x86_64 cells, then again with the chaos points seeded,
+      # which stretch each hold of a heap lock, as for HEAP-fork-locks.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
+      - name: Run the fork stress test with the chaos points seeded
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          LC_CHAOS="$CHAOS_SEED" ninja stress 2>&1 | tee build/stress-chaos.log
+      - name: Run examples
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja smoke 2>&1 | tee build/smoke.log
+      # As in the x86_64 cells, on the faultinject library, whose
+      # lc_syscallN call the fault rules before the assembly's
+      # lc_fault_raw_syscallN.
+      - name: Install and build consumers with pkg-config
+        if: ${{ !cancelled() }}
+        run: |
+          command -v pkg-config >/dev/null || sudo apt-get install -y pkg-config
+          INTRINSICS_CC="$CC" sh ci/consumer.sh
+      - name: Check the program headers of every binary
+        if: ${{ !cancelled() }}
+        run: sh ci/elfcheck.sh build
+      - name: Show where crashed programs stopped
+        if: ${{ failure() }}
+        run: sudo dmesg | sh ci/crash-report.sh
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="faultinject, gcc 14" sh ci/failures.sh build/*.log build/*.diff
 
   # debug and release on a native aarch64 runner. These are the aarch64
   # checks of record: they run every case on a real arm64 kernel.
@@ -143,14 +367,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [debug, release]
+        # "debug --pie": debug's programs as static PIEs, as on x86_64.
+        mode: [debug, release, debug --pie]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # lld links the test plugin relr.so: GNU ld 2.42 ignores
       # -z pack-relative-relocs on aarch64, and LIB-relr needs DT_RELR.
       # configure picks lld only when ld does not pack.
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc lld
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc lld pkg-config
       # What an aarch64 failure can depend on, so the log alone can explain
       # one: the kernel, the toolchain, the CPU and its features, the page
       # size, and whether io_uring and user namespaces are allowed.
@@ -171,6 +396,7 @@ jobs:
           grep -qx 'arch = aarch64' build.ninja
           ninja
       # As on x86_64, so test_syscall's tmpfs mount case runs.
+      # Every test of test_sandbox needs it too.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # As on x86_64, so HEAP-tid-reuse-tls runs rather than skips.
@@ -184,16 +410,33 @@ jobs:
       # tests/run.sh fails only a suite that skips every test, so one case
       # that skips, such as test_syscall's tmpfs mount, would go unseen.
       # Print each SKIP: line with its suite, and fail on any. This also
-      # runs when a suite failed, so one run reports both.
+      # runs when a suite failed, so one run reports both. test_bpf's cases
+      # that need root skip as the runner's user, with "SKIP: needs root:",
+      # and only those are let through: the step after this runs them as
+      # root.
       - name: Check that no case skipped
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |
           awk '/^--- build\/test_[a-z0-9_]* ---$/ { suite = $2; sub(/^build\//, "", suite); next }
+               suite == "test_bpf" && /^[ \t]*SKIP: needs root:/ { root++; next }
                /^[ \t]*SKIP:/ { sub(/^[ \t]*/, ""); print suite ": " $0; skips++ }
                END {
+                   if (root) print "test_bpf: " root " cases that need root skipped; the next step runs them as root."
                    if (skips) { print "Cases skipped: " skips ". On this runner every case must run."; exit 1 }
-                   print "No case skipped."
+                   print (root ? "No other case skipped." : "No case skipped.")
                }' build/test.log
+      # As in the x86_64 cells: test_bpf again under sudo, where no case
+      # may skip.
+      - name: Run test_bpf as root
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja build/test_bpf
+          sudo sh tests/run.sh build/test_bpf 2>&1 | tee build/test-bpf-root.log
+          if grep -E '^[[:space:]]*SKIP:' build/test-bpf-root.log; then
+            echo "A case of test_bpf skipped as root."
+            exit 1
+          fi
       # As in the aarch64-qemu job: no gating regress program may skip.
       - name: Run regress programs
         if: ${{ !cancelled() }}
@@ -204,6 +447,23 @@ jobs:
             echo "A gating regress program skipped a test."
             exit 1
           fi
+      # As in the x86_64 cells: the hangs that the fork stress test looks
+      # for are the native arm64 runner's to show. No test may skip here.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
+          if grep -E '^[[:space:]]*SKIP:' build/stress.log; then
+            echo "The fork stress test skipped a test."
+            exit 1
+          fi
+      # As in the pkg-config consumer job, which runs on x86_64 with a
+      # release install: here with this cell's mode, so a debug install is
+      # checked too, as is the ABI guard of <lightc/version.h> on aarch64.
+      - name: Install and build consumers with pkg-config
+        if: ${{ !cancelled() }}
+        run: sh ci/consumer.sh
       # The examples that check their own results, and lightio_test. An
       # example prints a skipped check as "NAME SKIP: REASON", and this
       # fails on any such line but one: release keeps no heap statistics
@@ -228,6 +488,13 @@ jobs:
                   if (skips) { print "Checks skipped: " skips ". On this runner every check must run."; exit 1 }
                   print (allowed ? "No other check skipped." : "No check skipped.")
               }' build/smoke.log
+      # As in the x86_64 cells, on arm64: SHA-256 and CRC-32 against
+      # sha256sum and gzip, and each linked without the other.
+      - name: Check SHA-256 and CRC-32 against sha256sum and gzip
+        if: ${{ !cancelled() }}
+        run: |
+          ninja digest-check
+          sh ci/digest-check.sh
       # As on x86_64, but an executable's R E and RW PT_LOAD must not share
       # a 64 KiB page. On a 4 KiB page kernel, such as Ubuntu's arm64
       # kernel, a binary that breaks this still runs and passes its tests.
@@ -242,6 +509,13 @@ jobs:
       - name: Show where crashed programs stopped
         if: ${{ failure() }}
         run: sudo dmesg | sh ci/crash-report.sh
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="${{ matrix.mode }}, aarch64 native" sh ci/failures.sh build/*.log build/*.diff
 
   # The pending ids in tests/regress/manifest are defects not fixed yet, so
   # their programs are expected to fail. This job prints each id with PASS or
@@ -256,7 +530,7 @@ jobs:
     timeout-minutes: 15
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc
       - name: Configure (debug)
@@ -298,7 +572,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # lld for relr.so, as in the aarch64-native job.
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-aarch64-linux-gnu lld qemu-user-static binfmt-support
@@ -333,10 +607,12 @@ jobs:
       # minutes running out. qemu-user has no io_uring, so test_async and
       # test_lightio skip every test, which only this job allows: in the
       # x86_64 jobs that fails the run.
+      # qemu-user's clone refuses the namespace flags, so test_sandbox skips
+      # every test too.
       - name: Run tests
         run: |
           set -o pipefail
-          LIGHTC_TEST_ALLOW_SKIP="test_async test_lightio" ninja test 2>&1 | tee build/test.log
+          LIGHTC_TEST_ALLOW_SKIP="test_async test_lightio test_sandbox" ninja test 2>&1 | tee build/test.log
       # Cases qemu-user cannot run print SKIP: instead. Count the SKIP: lines
       # of each suite and fail unless the counts equal ci/qemu-skips.txt, so a
       # skip that appears or goes away fails the job. This also runs when a
@@ -351,24 +627,51 @@ jobs:
           awk '/^--- build\/test_[a-z0-9_]* ---$/ { suite = $2; sub(/^build\//, "", suite); next }
                /^[ \t]*SKIP:/ { skips[suite]++ }
                END { for (s in skips) print s, skips[s] }' build/test.log | sort > build/skips.actual
-          sed 's/#.*//' ci/qemu-skips.txt | awk 'NF && $2 != 0 { print $1, $2 }' | sort > build/skips.expected
+          sed 's/#.*//' ci/qemu-skips.txt | awk 'NF && $2 != 0 && $1 !~ /^regress\// { print $1, $2 }' | sort > build/skips.expected
           echo "SKIP: lines per suite in this run:"
           cat build/skips.actual
-          if ! diff -u build/skips.expected build/skips.actual; then
+          if ! diff -u build/skips.expected build/skips.actual > build/skips.diff; then
+            cat build/skips.diff
             echo "The SKIP: counts differ from ci/qemu-skips.txt (-: the list, +: this run)."
             exit 1
           fi
-      # The gating regress programs need nothing qemu-user lacks, so unlike
-      # the suites none may skip: the step fails on any SKIP: line. Their
-      # output stays out of build/test.log, whose SKIP: lines the step above
-      # counts.
+      # The gating regress programs run as the suites do: those of the async
+      # ring's and lightio's defects need io_uring, and LOG-ts-uninit
+      # seccomp, so each of their tests skips, and so do HEAP-fork-locks's,
+      # whose forks qemu-user 8.2 hangs (ci/qemu-skips.txt says how). Each
+      # such program is in LIGHTC_TEST_ALLOW_SKIP, which lets it skip every
+      # test, and ci/qemu-skips.txt lists them as regress/<id>. The
+      # SKIP: lines of each program must equal the count there, so any other
+      # program that skips fails the step. Their output stays out of
+      # build/test.log, whose SKIP: lines the step above counts.
       - name: Run regress programs
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          ninja regress 2>&1 | tee build/regress.log
-          if grep -E '^[[:space:]]*SKIP:' build/regress.log; then
-            echo "A gating regress program skipped a test under qemu-user."
+          LIGHTC_TEST_ALLOW_SKIP="async-1 async-2 xm-wait-swallows-errors LIO-coro-stack-align lio-3 LOG-ts-uninit NET-uring-sigpipe lio-4 v-lio-noserver-spin HEAP-fork-locks lio-1 lio-5 lio-2 xm-destroy-inflight-unmap LIO-shutdown-leak HEAP-reclaim-thrash HEAP-large-retention" ninja regress 2>&1 | tee build/regress.log
+          awk '/^--- build\/regress\/[A-Za-z0-9-]* ---$/ { prog = $2; sub(/^build\//, "", prog); next }
+               /^[ \t]*SKIP:/ { skips[prog]++ }
+               END { for (p in skips) print p, skips[p] }' build/regress.log | sort > build/regress-skips.actual
+          sed 's/#.*//' ci/qemu-skips.txt | awk 'NF && $2 != 0 && $1 ~ /^regress\// { print $1, $2 }' | sort > build/regress-skips.expected
+          echo "SKIP: lines per regress program in this run:"
+          cat build/regress-skips.actual
+          if ! diff -u build/regress-skips.expected build/regress-skips.actual > build/regress-skips.diff; then
+            cat build/regress-skips.diff
+            echo "The SKIP: counts of the regress programs differ from ci/qemu-skips.txt (-: the list, +: this run)."
+            exit 1
+          fi
+      # The fork stress test: its threads start before its first fork and
+      # no child starts a thread, so qemu-user 8.2's hang of a child forked
+      # while a thread starts one does not apply, and no test of it may
+      # skip here. Its output stays out of the logs whose SKIP: lines the
+      # steps above count.
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
+          if grep -E '^[[:space:]]*SKIP:' build/stress.log; then
+            echo "The fork stress test skipped a test under qemu-user."
             exit 1
           fi
       # The examples that check their own results, and lightio_test.
@@ -396,13 +699,21 @@ jobs:
       - name: Check the program headers of every binary
         if: ${{ !cancelled() }}
         run: sh ci/elfcheck.sh build
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh);
+      # also the skip comparisons' diffs.
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="debug, aarch64 under qemu-user" sh ci/failures.sh build/*.log build/*.diff
 
   aarch64-cross:
     name: aarch64 cross builds (release + tiny)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc gcc-aarch64-linux-gnu
       # Ubuntu's own strip and objcopy handle only x86_64, so these links pass
@@ -455,10 +766,21 @@ jobs:
             echo "::warning title=Tiny hello size::build/ holds no aarch64 tiny build/hello"
           fi
           exit 0
-      # lightbox still configures lightc with ARCH set. ARCH must equal CC's
-      # target arch: lightbox's line builds, and an ARCH that names another
-      # arch stops configure.
-      - name: Configure with ARCH, as lightbox does
+      # The aarch64 tiny build/hello against the ceiling of
+      # ci/size-ceiling.sh, as in the x86_64 tiny jobs, before the step below
+      # cleans it.
+      - name: Check tiny hello against its size ceiling
+        if: ${{ !cancelled() }}
+        run: |
+          if ! grep -q '^# Mode: tiny' build.ninja || ! grep -qx 'arch = aarch64' build.ninja; then
+            echo "::error title=Tiny hello ceiling::build/ holds no aarch64 tiny build"
+            exit 1
+          fi
+          sh ci/size-ceiling.sh build/hello
+      # configure still takes ARCH, which a build may set beside CC and AR.
+      # ARCH must equal CC's target arch: such a line for aarch64 builds,
+      # and an ARCH that names another arch stops configure.
+      - name: Configure with ARCH equal to CC's arch, and refuse another
         run: |
           ./configure clean
           ARCH=aarch64 CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar ./configure release
@@ -482,7 +804,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc linux-libc-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       # abi_check.c checks every syscall number and errno value of
@@ -556,13 +878,20 @@ jobs:
         run: |
           ./configure
           ninja api-check
+      # AGENTS.md tells people and agents how to work on lightc: a path,
+      # ninja target, configure mode, function or macro it names that no
+      # longer exists fails this step, which reads api/decls.txt for the
+      # functions.
+      - name: Check that AGENTS.md names only what exists
+        if: ${{ !cancelled() }}
+        run: sh ci/agents-check.sh
 
   pkg-config-consumer:
     name: pkg-config consumer (install + link)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc pkg-config
       - name: Configure (release)
@@ -570,8 +899,59 @@ jobs:
       # Installs into a temporary DESTDIR, then builds with only the installed
       # lightc.pc's flags: hello must be a static EXEC that passes
       # ci/elfcheck.sh, runs and exits 0, and a thread_local program must
-      # fail to link.
+      # fail to link. It also checks the ABI guard: hello must not link
+      # against a liblightc.a of another minor version, a program with the
+      # other NDEBUG must agree on lc_arena, a -DLC_STATS other than the
+      # install's must stop at its config.h, and a -fPIC plugin built with
+      # the installed headers must load.
       - name: Install and build consumers with pkg-config
+        run: sh ci/consumer.sh
+
+  # The compilers' intrinsics headers on an installed lightc, with GCC 13
+  # (the runner's gcc, which builds lightc), GCC 14 and clang (18), natively
+  # on x86_64 and on arm64: <immintrin.h>, <x86intrin.h> and <cpuid.h>, and
+  # <arm_neon.h>. GCC's <immintrin.h> includes <mm_malloc.h>, which
+  # includes the C library's <stdlib.h>, so lightc installs a mm_malloc.h of
+  # its own in a directory that lightc.pc's Cflags pass with -I, which every
+  # compiler searches before its own include directory (see
+  # include/compat/mm_malloc.h). ci/consumer.sh checks it with each compiler
+  # of INTRINSICS_CC, after its other checks, which run with GCC 13: a
+  # program that uses the headers must compile under
+  # -nostdinc -isystem $(cc -print-file-name=include) and the Cflags, in
+  # either order, with -Wpedantic -Werror, then link and run, adding floats
+  # with _mm_add_ps or vaddq_f32, and on x86_64 with an AVX2 and FMA kernel
+  # where the CPU has them; with the Cflags alone it must reach no header
+  # but the compiler's and the install's; and a call of _mm_malloc or
+  # _mm_free must fail to compile with the message of lightc's mm_malloc.h.
+  intrinsics:
+    name: intrinsics headers ${{ matrix.arch }} (gcc 13, gcc 14, clang)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      CC: gcc-13
+      INTRINSICS_CC: gcc-13 gcc-14 clang
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-13 gcc-14 clang pkg-config
+      - name: Build (release)
+        run: |
+          for cc in $INTRINSICS_CC; do
+            "$cc" --version | head -n 1
+            echo "  its include directory: $("$cc" -print-file-name=include)"
+          done
+          ./configure release
+          grep -qx 'arch = ${{ matrix.arch }}' build.ninja
+          ninja build/liblightc.a
+      - name: Check the intrinsics headers against the install
         run: sh ci/consumer.sh
 
   # Each public header compiled alone, as C23 with -Wpedantic -Werror and
@@ -588,7 +968,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y gcc gcc-14 gcc-aarch64-linux-gnu
       - name: Compile each public header alone
@@ -611,7 +991,7 @@ jobs:
     env:
       CC: clang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang
       - name: Build
@@ -628,16 +1008,222 @@ jobs:
         run: sudo sysctl -w kernel.pid_max=32768
       - name: Run tests
         if: ${{ !cancelled() }}
-        run: ninja test
+        run: |
+          set -o pipefail
+          ninja test 2>&1 | tee build/test.log
       - name: Run regress programs
         if: ${{ !cancelled() }}
-        run: ninja regress
+        run: |
+          set -o pipefail
+          ninja regress 2>&1 | tee build/regress.log
       - name: Run examples
         if: ${{ !cancelled() }}
-        run: ninja smoke
+        run: |
+          set -o pipefail
+          ninja smoke 2>&1 | tee build/smoke.log
+      - name: Run the fork stress test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ninja stress 2>&1 | tee build/stress.log
       - name: Check the program headers of every binary
         if: ${{ !cancelled() }}
         run: sh ci/elfcheck.sh build
       - name: Compile each public header alone
         if: ${{ !cancelled() && matrix.mode == 'debug' }}
         run: sh ci/headers.sh clang
+      # When a step above failed, each program that failed in build/*.log,
+      # with what its failed tests printed, as an error annotation: the
+      # check run's annotations can be read by anyone, through the web page
+      # and the API, where the job's log needs a sign-in (ci/failures.sh).
+      - name: Annotate the failures
+        if: ${{ failure() }}
+        run: CI_LABEL="${{ matrix.mode }}, clang" sh ci/failures.sh build/*.log build/*.diff
+
+  # The hosted lane: the fuzz targets of tests/fuzz/, built with clang
+  # against glibc under ASan, UBSan and libFuzzer (./configure hosted), each
+  # run over its committed corpus once, as ninja hosted-test does. That
+  # takes seconds, and each input of a corpus reached a path of the code
+  # that no other did when fuzzing found it, so a change that breaks one
+  # fails here, on its push, rather than in the night's fuzzing, which
+  # .github/workflows/fuzz.yml does for an hour a target. ci/fuzz.sh
+  # annotates a target that fails with the failure's first line.
+  hosted:
+    name: x86_64 clang hosted (fuzz corpora under ASan and UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v5
+      # clang, and compiler-rt's runtimes, which hold libFuzzer and the
+      # sanitizers.
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev zlib1g-dev
+      - name: Build
+        run: |
+          clang --version | head -n 1
+          ./configure hosted
+          ninja
+      - name: Run each target over its corpus
+        run: ninja hosted-test
+      - name: Upload the logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: hosted-logs
+          path: build/fuzz/*.check.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # The decoder of <lightc/deflate.h> on real gzip layers. A container
+  # runtime unpacks an image's layers, each a tar compressed with gzip, and
+  # the tar each unpacks to must have the SHA-256 that the image's config
+  # names as its diff_id, which is how the image is checked before it is
+  # used. So this decodes the layers of real images, made by others'
+  # encoders, with build/inflate-speed -c, the decoder over 64 KiB pieces,
+  # and with gzip -dc, and each must give the same bytes, whose SHA-256 is
+  # the layer's diff_id (ci/inflate-check.sh): Alpine's minirootfs
+  # tarball, and the images alpine:3.24.4 and debian:trixie-slim of Docker
+  # Hub's official images, each for the runner's arch. The minirootfs is
+  # also timed against gzip -dc, the best of five runs of each, and lightc
+  # may take at most twice gzip -dc's time.
+  #
+  # Each is pinned by its SHA-256: the minirootfs's own, and each image's
+  # manifest for the arch, which pins its config and so each layer's
+  # diff_id. skopeo copies an image by its manifest's digest into an OCI
+  # layout with --preserve-digests, which keeps the manifest's bytes. Each
+  # is cached by its pin, saved once its pin is checked, so a rerun fetches
+  # nothing; a fetch that fails, or a pin that does not match, fails the
+  # job with an annotation that names it. To move to newer images, change
+  # the pins of both arches, which `skopeo inspect --raw` of the image's
+  # tag lists, and the minirootfs's version in MINIROOTFS and its URL.
+  decode:
+    name: decode ${{ matrix.arch }} (real gzip layers against gzip -dc)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            minirootfs: cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+            alpine: 0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b
+            debian: 7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            minirootfs: 4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+            alpine: 1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29
+            debian: 24a01011d10eba3a023bc8585b9650b8b29021240d4217c05b905e09ef4a5232
+    env:
+      MINIROOTFS: alpine-minirootfs-3.24.4-${{ matrix.arch }}.tar.gz
+      MINIROOTFS_URL: https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/${{ matrix.arch }}
+      MINIROOTFS_SHA256: ${{ matrix.minirootfs }}
+      ALPINE_MANIFEST: ${{ matrix.alpine }}
+      DEBIAN_MANIFEST: ${{ matrix.debian }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc skopeo
+      - name: Build
+        run: |
+          gcc --version | head -n 1
+          gzip --version | head -n 1
+          skopeo --version
+          ./configure release
+          ninja inflate-speed
+
+      - name: Restore the minirootfs
+        id: minirootfs
+        uses: actions/cache/restore@v5
+        with:
+          path: decode/minirootfs
+          key: decode-minirootfs-${{ matrix.minirootfs }}
+      - name: Fetch the minirootfs
+        if: steps.minirootfs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p decode/minirootfs
+          if ! curl -fsSL --retry 3 -o "decode/minirootfs/$MINIROOTFS" "$MINIROOTFS_URL/$MINIROOTFS"; then
+            echo "::error title=Fetch failed::$MINIROOTFS_URL/$MINIROOTFS could not be fetched"
+            exit 1
+          fi
+      - name: Check the minirootfs against its pin
+        run: |
+          got=$(sha256sum < "decode/minirootfs/$MINIROOTFS" | cut -c1-64) || got=
+          if [ "$got" != "$MINIROOTFS_SHA256" ]; then
+            echo "::error title=Pin mismatch::$MINIROOTFS has the SHA-256 ${got:-of no file}, not its pin $MINIROOTFS_SHA256"
+            exit 1
+          fi
+      - name: Cache the minirootfs
+        if: steps.minirootfs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: decode/minirootfs
+          key: decode-minirootfs-${{ matrix.minirootfs }}
+
+      - name: Restore the Alpine image
+        id: alpine
+        uses: actions/cache/restore@v5
+        with:
+          path: decode/alpine
+          key: decode-alpine-${{ matrix.alpine }}
+      - name: Fetch the Alpine image
+        if: steps.alpine.outputs.cache-hit != 'true'
+        run: |
+          rm -rf decode/alpine
+          if ! skopeo --insecure-policy copy --preserve-digests "docker://docker.io/library/alpine@sha256:$ALPINE_MANIFEST" oci:decode/alpine; then
+            echo "::error title=Fetch failed::alpine@sha256:$ALPINE_MANIFEST could not be copied from Docker Hub"
+            exit 1
+          fi
+      # The manifest is the blob its digest names, and index.json names it.
+      - name: Check the Alpine image against its pin
+        run: |
+          got=$(sha256sum < "decode/alpine/blobs/sha256/$ALPINE_MANIFEST" | cut -c1-64) || got=
+          if [ "$got" != "$ALPINE_MANIFEST" ] || ! grep -q "\"sha256:$ALPINE_MANIFEST\"" decode/alpine/index.json; then
+            echo "::error title=Pin mismatch::decode/alpine does not hold the manifest sha256:$ALPINE_MANIFEST (its blob's SHA-256: ${got:-none})"
+            exit 1
+          fi
+      - name: Cache the Alpine image
+        if: steps.alpine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: decode/alpine
+          key: decode-alpine-${{ matrix.alpine }}
+
+      - name: Restore the Debian image
+        id: debian
+        uses: actions/cache/restore@v5
+        with:
+          path: decode/debian
+          key: decode-debian-${{ matrix.debian }}
+      - name: Fetch the Debian image
+        if: steps.debian.outputs.cache-hit != 'true'
+        run: |
+          rm -rf decode/debian
+          if ! skopeo --insecure-policy copy --preserve-digests "docker://docker.io/library/debian@sha256:$DEBIAN_MANIFEST" oci:decode/debian; then
+            echo "::error title=Fetch failed::debian@sha256:$DEBIAN_MANIFEST could not be copied from Docker Hub"
+            exit 1
+          fi
+      - name: Check the Debian image against its pin
+        run: |
+          got=$(sha256sum < "decode/debian/blobs/sha256/$DEBIAN_MANIFEST" | cut -c1-64) || got=
+          if [ "$got" != "$DEBIAN_MANIFEST" ] || ! grep -q "\"sha256:$DEBIAN_MANIFEST\"" decode/debian/index.json; then
+            echo "::error title=Pin mismatch::decode/debian does not hold the manifest sha256:$DEBIAN_MANIFEST (its blob's SHA-256: ${got:-none})"
+            exit 1
+          fi
+      - name: Cache the Debian image
+        if: steps.debian.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: decode/debian
+          key: decode-debian-${{ matrix.debian }}
+
+      # ci/inflate-check.sh annotates each check that fails. The images'
+      # step also runs when the minirootfs's failed, so one run shows both.
+      - name: Decode the minirootfs, and time it against gzip -dc
+        id: minirootfs-decode
+        run: sh ci/inflate-check.sh --speed "decode/minirootfs/$MINIROOTFS"
+      - name: Decode each layer of the images, held to its diff_id
+        if: ${{ !cancelled() && steps.minirootfs-decode.outcome != 'skipped' }}
+        run: sh ci/inflate-check.sh --oci decode/alpine decode/debian

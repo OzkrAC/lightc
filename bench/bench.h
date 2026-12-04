@@ -21,8 +21,18 @@
  *
  * The harness auto-calibrates iteration count so each benchmark runs
  * for approximately BENCH_TARGET_MS milliseconds, then reports:
- *   - ns/op   (nanoseconds per operation)
+ *   - ns/op   (nanoseconds per operation, with two decimals)
  *   - ops/sec (operations per second)
+ *
+ * Both come from the run's whole elapsed time and iteration count, not one
+ * from the other: ns/op is elapsed * 1000 / iterations, in picoseconds,
+ * printed to two decimals of a nanosecond, and ops/sec is
+ * iterations * 1e9 / elapsed. So an operation that takes less than a
+ * nanosecond prints, say, 0.27 ns/op and 3,703,703,703 ops/sec, where
+ * whole nanoseconds would print 0 for both, and one of 1.5 ns prints
+ * 666,666,666 ops/sec, not the 1,000,000,000 that 1 ns/op would give.
+ * The products are formed in two 64-bit words (_bench_mul_div), so neither
+ * can overflow, and no libgcc helper is called.
  */
 
 #ifndef LIGHTC_BENCH_H
@@ -52,6 +62,12 @@ typedef struct {
 
 /* Benchmark function signature */
 typedef void (*bench_func)(bench_state *b);
+
+/* What one timed run measured: how many iterations, in how long. */
+typedef struct {
+    int64_t iterations;
+    int64_t elapsed_ns;
+} bench_sample;
 
 /* --- Internal helpers --- */
 
@@ -110,10 +126,40 @@ static inline void _bench_print_thousands(int64_t value) {
 }
 
 /*
- * Run a benchmark function with auto-calibrated iteration count.
- * Returns nanoseconds per operation.
+ * floor(a * b / c) for c > 0, or INT64_MAX when that does not fit. The
+ * product is formed in two 64-bit words from 32-bit halves, and divided a
+ * bit at a time, shifting one word by a constant at each step: an
+ * unsigned __int128 would have GCC call libgcc's __udivti3, and at -Os its
+ * shift helpers too, which lightc does not link.
  */
-static inline int64_t _bench_run_calibrated(bench_func fn) {
+static inline int64_t _bench_mul_div(uint64_t a, uint64_t b, uint64_t c) {
+    uint64_t a_lo = a & 0xFFFFFFFFu, a_hi = a >> 32;
+    uint64_t b_lo = b & 0xFFFFFFFFu, b_hi = b >> 32;
+    uint64_t lo_lo = a_lo * b_lo, lo_hi = a_lo * b_hi;
+    uint64_t hi_lo = a_hi * b_lo, hi_hi = a_hi * b_hi;
+    uint64_t middle = (lo_lo >> 32) + (lo_hi & 0xFFFFFFFFu) + (hi_lo & 0xFFFFFFFFu);
+    uint64_t low = (lo_lo & 0xFFFFFFFFu) | (middle << 32);
+    uint64_t high = hi_hi + (lo_hi >> 32) + (hi_lo >> 32) + (middle >> 32);
+
+    if (high >= c) return INT64_MAX;   /* the quotient needs more than 64 bits */
+    uint64_t remainder = high, quotient = 0;
+    for (int bit = 63; bit >= 0; bit--) {
+        uint64_t carry = remainder >> 63;
+        remainder = (remainder << 1) | ((low >> bit) & 1);
+        quotient <<= 1;
+        if (carry != 0 || remainder >= c) {
+            remainder -= c;
+            quotient |= 1;
+        }
+    }
+    return quotient > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)quotient;
+}
+
+/*
+ * Run a benchmark function with auto-calibrated iteration count.
+ * Returns the last run: its iterations and elapsed nanoseconds.
+ */
+static inline bench_sample _bench_run_calibrated(bench_func fn) {
     bench_state b;
     int64_t target_ns = (int64_t)BENCH_TARGET_MS * 1000000LL;
 
@@ -130,7 +176,7 @@ static inline int64_t _bench_run_calibrated(bench_func fn) {
 
         /* If we ran long enough, report */
         if (elapsed_ns >= target_ns / 2 || b.iterations >= 1000000000LL) {
-            return elapsed_ns / b.iterations;
+            return (bench_sample){ .iterations = b.iterations, .elapsed_ns = elapsed_ns };
         }
 
         /* Scale up: estimate iterations needed for target time */
@@ -144,6 +190,47 @@ static inline int64_t _bench_run_calibrated(bench_func fn) {
 
         b.iterations = next;
     }
+}
+
+/* Run a benchmark function for exactly `iterations` iterations. */
+static inline bench_sample _bench_run_n(bench_func fn, int64_t iterations) {
+    bench_state b;
+    b.iterations = iterations;
+    int64_t start = lc_time_start_timer();
+    fn(&b);
+    int64_t elapsed_ns = lc_time_elapsed_nanoseconds(start);
+    return (bench_sample){ .iterations = iterations, .elapsed_ns = elapsed_ns };
+}
+
+/*
+ * Print one result line: the label, ns/op to two decimals, from
+ * picoseconds per op rounded to the nearest 10, and ops/sec. A run of no
+ * iteration counts as one, and one that took no time as 1 ns, so neither
+ * divides by zero.
+ */
+static inline void _bench_report(const char *label, bench_sample sample) {
+    uint64_t iterations = sample.iterations > 0 ? (uint64_t)sample.iterations : 1;
+    uint64_t elapsed_ns = sample.elapsed_ns > 0 ? (uint64_t)sample.elapsed_ns : 1;
+    int64_t ps_per_op = _bench_mul_div(elapsed_ns, 1000, iterations);
+    int64_t centi_ns = ps_per_op / 10 + (ps_per_op % 10 >= 5);
+    int64_t ops_per_sec = _bench_mul_div(iterations, 1000000000ULL, elapsed_ns);
+
+    /* The label, padded with spaces to 30 chars */
+    _bench_print("  ");
+    _bench_print(label);
+    size_t label_len = lc_string_length(label);
+    for (size_t p = label_len; p < 28; p++)
+        lc_print_char(BENCH_FD, ' ');
+    /* ns/op: whole nanoseconds in 8 places, as before, then two decimals */
+    _bench_print_number_padded(centi_ns / 100, 8);
+    lc_print_char(BENCH_FD, '.');
+    lc_print_char(BENCH_FD, (char)('0' + centi_ns % 100 / 10));
+    lc_print_char(BENCH_FD, (char)('0' + centi_ns % 10));
+    _bench_print(" ns/op");
+    /* ops/sec */
+    _bench_print("    ");
+    _bench_print_thousands(ops_per_sec);
+    _bench_print(" ops/sec\n");
 }
 
 /* --- Public macros --- */
@@ -162,26 +249,10 @@ static inline int64_t _bench_run_calibrated(bench_func fn) {
  * BENCH_RUN("label", function)
  *
  * Output format:
- *   label                    1,234 ns/op       810,372 ops/sec
+ *   label                           1234.56 ns/op    810,005 ops/sec
+ *   tiny op                            0.27 ns/op    3,703,703,703 ops/sec
  */
-#define BENCH_RUN(label, fn)                                            \
-    do {                                                                \
-        int64_t _ns_per_op = _bench_run_calibrated(fn);                 \
-        /* Print label, left-padded to 30 chars */                      \
-        _bench_print("  ");                                             \
-        _bench_print(label);                                            \
-        size_t _label_len = lc_string_length(label);                    \
-        for (size_t _p = _label_len; _p < 28; _p++)                    \
-            lc_print_char(BENCH_FD, ' ');                               \
-        /* ns/op */                                                     \
-        _bench_print_number_padded(_ns_per_op, 8);                      \
-        _bench_print(" ns/op");                                         \
-        /* ops/sec */                                                   \
-        int64_t _ops_sec = _ns_per_op > 0 ? 1000000000LL / _ns_per_op : 0; \
-        _bench_print("    ");                                           \
-        _bench_print_thousands(_ops_sec);                               \
-        _bench_print(" ops/sec\n");                                     \
-    } while (0)
+#define BENCH_RUN(label, fn) _bench_report((label), _bench_run_calibrated(fn))
 
 /*
  * BENCH_RUN_N("label", function, custom_iterations)
@@ -189,25 +260,6 @@ static inline int64_t _bench_run_calibrated(bench_func fn) {
  * Run with a fixed iteration count (skip calibration).
  * Useful when calibration doesn't make sense (e.g., setup-heavy benchmarks).
  */
-#define BENCH_RUN_N(label, fn, n)                                       \
-    do {                                                                \
-        bench_state _b;                                                 \
-        _b.iterations = (n);                                            \
-        int64_t _start = lc_time_start_timer();                         \
-        fn(&_b);                                                        \
-        int64_t _elapsed = lc_time_elapsed_nanoseconds(_start);         \
-        int64_t _ns_per_op = _elapsed / _b.iterations;                  \
-        _bench_print("  ");                                             \
-        _bench_print(label);                                            \
-        size_t _label_len = lc_string_length(label);                    \
-        for (size_t _p = _label_len; _p < 28; _p++)                    \
-            lc_print_char(BENCH_FD, ' ');                               \
-        _bench_print_number_padded(_ns_per_op, 8);                      \
-        _bench_print(" ns/op");                                         \
-        int64_t _ops_sec = _ns_per_op > 0 ? 1000000000LL / _ns_per_op : 0; \
-        _bench_print("    ");                                           \
-        _bench_print_thousands(_ops_sec);                               \
-        _bench_print(" ops/sec\n");                                     \
-    } while (0)
+#define BENCH_RUN_N(label, fn, n) _bench_report((label), _bench_run_n((fn), (n)))
 
 #endif /* LIGHTC_BENCH_H */

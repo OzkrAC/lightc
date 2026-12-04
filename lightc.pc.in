@@ -2,9 +2,44 @@ prefix=@PREFIX@
 includedir=${prefix}/include
 libdir=${prefix}/lib
 ldscript_tiny=${libdir}/lightc/lightc-tiny.ld
+# The linker scripts of a static PIE: libs_pie passes ldscript_pie, and
+# ldscript_tiny_pie is its tiny twin, to swap in as ldscript_tiny is.
+ldscript_pie=${libdir}/lightc/lightc-pie.ld
+ldscript_tiny_pie=${libdir}/lightc/lightc-tiny-pie.ld
+# lightc's stand-ins for headers of the compiler's that would reach the C
+# library: mm_malloc.h, which GCC's <immintrin.h> includes. Cflags pass it
+# with -I, which compilers search before every -isystem directory, so it is
+# found before the compiler's own include directory in either order of the
+# flags, also under -nostdinc -isystem $(cc -print-file-name=include).
+compatdir=${includedir}/lightc/compat
+# The flags of each kind of program. libs_nopie links a static executable
+# at a fixed address. libs_pie links a static PIE (-static-pie), which the
+# kernel loads at a random base and which enters at _start_pie: that
+# relocates the program before anything else runs and goes on as _start.
+# -e names that entry whatever linker script follows the flags, as
+# lightc-pie.ld says. A static PIE's code is PIE code: cflags_pie, -fPIE,
+# makes it where the compiler does not by default. Cflags give neither
+# -fPIE nor -fPIC, so that the one a program gives, as a plugin's -fPIC,
+# holds in either order. Libs give libs_nopie or libs_pie, the default
+# that configure's PIE_DEFAULT chose: libs_nopie in 0.2.1, where a static
+# PIE is opt-in, and libs_pie from the release after. Both link with
+# --gc-sections, which keeps only what the program reaches from its
+# entry: liblightc.a puts each function and each variable in a section of
+# its own, and the linker scripts KEEP what a program needs that nothing
+# refers to, the build ID and the ABI tag's references among them.
+# Cflags give no stack protector flag, so that a program gets its
+# compiler's default, -fstack-protector-strong on most distributions, or
+# what it asks for: liblightc.a, built with -fstack-protector-strong,
+# seeds the canary from AT_RANDOM before main and defines
+# __stack_chk_fail, and on aarch64 __stack_chk_guard, in tcb.o, which any
+# object built with it links, unless the program defines its own: src/tcb.c
+# says why it should not.
+cflags_pie=-fPIE
+libs_nopie=-static -nostdlib -nostartfiles -Wl,--build-id=sha1 -Wl,--gc-sections -L${libdir} -T${libdir}/lightc/lightc.ld -llightc
+libs_pie=-static-pie -Wl,-e,_start_pie -nostdlib -nostartfiles -Wl,--build-id=sha1 -Wl,--gc-sections -L${libdir} -T${ldscript_pie} -llightc
 
 Name: lightc
 Description: Freestanding C runtime for Linux
-Version: 0.1.1
-Cflags: -I${includedir} -ffreestanding -fno-stack-protector @ARCH_CFLAGS@
-Libs: -static -nostdlib -nostartfiles -L${libdir} -T${libdir}/lightc/lightc.ld -llightc
+Version: @VERSION@
+Cflags: -I${compatdir} -I${includedir} -ffreestanding -fno-math-errno @ARCH_CFLAGS@
+Libs: ${libs_@LIBS_KIND@}

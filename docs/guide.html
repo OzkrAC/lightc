@@ -16,7 +16,7 @@ docs.css
 # Core & conventions {#top}
 
 {.brief}
-The error model, startup and exit, and the raw syscall layer shared by every module. `result.h`, `lifecycle.h`, `syscall.h`, `types.h`.
+The error model, startup, exit and crashes, and the raw syscall layer shared by every module. `result.h`, `lifecycle.h`, `assert.h`, `syscall.h`, `syscall_table.h`, `types.h`.
 
 ::toc
 
@@ -78,30 +78,141 @@ Allocating functions are `[[nodiscard]]`: the compiler warns if the result is dr
 The kernel loads the static ELF and enters `_start` (hand-written assembly, `arch/<arch>/start.S`) with `argc`, `argv`, `envp` and the auxiliary vector on the stack. Before `main`, `_start`:
 
 1. clears the frame pointer for a clean backtrace base;
-2. on x86_64, points the thread pointer at a heap TLS sentinel so the first `%fs:0` read in the allocator cannot fault;
-3. calls `lc_runtime_init(stack_top)`, which scans the auxiliary vector for `AT_PAGESZ` and records the kernel's real page size;
+2. if the program reads the thread pointer, as one that allocates, starts a thread or uses a TLS key does, or has code built with the [stack protector](#stack-protector), and so links `tcb.o`, calls `lc_tcb_bootstrap_main`, which seeds the stack protector's canary from `AT_RANDOM` and points the thread pointer at main's [control block](threads.html#detail), a static one, with an `arch_prctl` on x86_64 and none on aarch64;
+3. if the program reads the startup data or the page size, and so links `memory.o`, calls `lc_runtime_init(stack_top)`, which keeps pointers to `argc`, `argv`, `envp` and the auxiliary vector, for [the startup data functions](#startup-data), and records the kernel's real page size from `AT_PAGESZ`;
 4. reads `argc`, `argv`, `envp` and calls `main(argc, argv, envp)`;
-5. passes `main`'s return value to the `exit_group` syscall.
+5. passes `main`'s return value to `lc_exit`, which runs the [exit handlers](#exit) and then the `exit_group` syscall; a program that never calls `lc_atexit` or `lc_exit` goes straight to `exit_group`.
 
-There is no C runtime, so nothing runs the program's own constructors or destructors and there is no static TLS (a library loaded with `lc_library_open` does get its `DT_INIT` and `.init_array` run, and `lc_library_close` runs its `.fini_array` and `DT_FINI`, but one with thread-local storage fails to load). A program that uses `thread_local`, or defines a function with `__attribute__((constructor))` or `__attribute__((destructor))`, fails to link with a `lightc:` message from the linker script (`lightc.ld` or `lightc-tiny.ld`; the pkg-config flags pass `lightc.ld`). Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. `main`'s signature is `int main(int argc, char **argv, char **envp)` because there is no global `environ`.
+`_start` reaches the two calls of steps 2 and 3 through weak references, which take no object out of `liblightc.a`: a program that needs neither, such as one that only writes and has no code built with the stack protector, links neither object and makes no system call before `main`. What each call sets up is read only by functions of its own object, or of an object that refers to it, as each object that reads the thread pointer refers to `tcb.o`, and each with code built with the stack protector calls its `__stack_chk_fail`, so a program that needs it always links it, unless it defines `__stack_chk_fail` itself, which it should not ([below](#stack-protector)).
+
+A static PIE (`./configure MODE --pie`, or `lightc.pc`'s `libs_pie`) enters at `_start_pie` (`arch/<arch>/start_pie.S`) instead. The kernel loaded it at a random base with nothing relocated, so `_start_pie` first calls `lc_start_relocate` (`src/reloc.c`), which applies the program's relative relocations (`DT_RELA` and `DT_RELR`), the GOT entries of the hooks above among them, from addresses it computes PC relative, with no system call, and then goes on as `_start`, at step 1. Only a static PIE links either: a program that is not a PIE enters at `_start`, which names neither, so its `_start` is the same with or without PIEs.
+
+There is no C runtime, so nothing runs the program's own constructors or destructors and there is no static TLS (a library loaded with `lc_library_open` does get its `DT_INIT` and `.init_array` run, and `lc_library_close` runs its `.fini_array` and `DT_FINI`, but one with thread-local storage fails to load, with `LC_ERR_UNSUPPORTED`, as does one linked with its own `liblightc.a`). A program that uses `thread_local`, or defines a function with `__attribute__((constructor))` or `__attribute__((destructor))`, fails to link with a `lightc:` message from the linker script (`lightc.ld`, `lightc-tiny.ld`, `lightc-pie.ld` or `lightc-tiny-pie.ld`; the pkg-config flags pass `lightc.ld`, and `libs_pie` `lightc-pie.ld`). Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. `main`'s signature is `int main(int argc, char **argv, char **envp)` because there is no global `environ`.
+
+### Startup data {#startup-data}
+
+`memory.h` gives the arguments, the environment and the auxiliary vector that the kernel put on the stack at exec to the whole program, not only to `main`. `lc_runtime_init` keeps a pointer to each, and the functions below read them in place: nothing is copied or allocated, and there is no `setenv`. What they point at stays valid, in every thread, until the process exits or execs. They make no system call, take no lock and write nothing, so a signal handler and the child of a raw clone can call them: `api/index.md` marks them clone-safe. Before `lc_runtime_init` runs, and in a copy of lightc that lightc's `_start` did not start, `lc_runtime_argc` gives 0, the two lists are empty, a single `NULL`, and the lookups find nothing. A plugin cannot call them, as it must not link `liblightc.a` and imports nothing from the program: a program that wants a plugin to see them passes the lists to a function of the plugin.
+
+:::member{#lc_runtime_argv}
+```c
+int    lc_runtime_argc(void);
+char **lc_runtime_argv(void);
+char **lc_runtime_envp(void);
+```
+`main`'s three arguments: the number of arguments, the arguments followed by a `NULL`, and the environment's strings followed by a `NULL`.
+:::
+
+:::member{#lc_env_get}
+```c
+[[nodiscard]] lc_result_ptr lc_env_get(const char *name, size_t length);
+```
+Find the environment variable named by the `length` bytes at `name`. `.value` points at its value, just past the `=` of its entry `NAME=value` in `envp`, a string that ends with a NUL; a variable set to the empty string has an empty one. A name the environment has twice gives its first entry, as `getenv` does, and an entry with no `=` defines no variable, so it is never found. A name that is `NULL`, empty, or holds an `=` or a NUL gives `LC_ERR_INVAL`, as no variable has such a name: `"A=B"` does not find the entry `A=B=C`. An unset name gives `LC_ERR_NOENT`.
+:::
+
+:::member{#lc_auxv_get}
+```c
+[[nodiscard]] lc_result lc_auxv_get(uint64_t type);
+```
+Find the auxiliary vector's entry of type `type`, an `LC_AT_*` constant of `memory.h` (`LC_AT_PAGESZ`, `LC_AT_HWCAP`, `LC_AT_HWCAP2`, `LC_AT_RANDOM`, `LC_AT_SECURE`, `LC_AT_SYSINFO_EHDR`, `LC_AT_MINSIGSTKSZ`, `LC_AT_EXECFN` and the others Linux gives on x86_64 and aarch64) or any other number. `.value` is an `int64_t` that holds the entry's 64 bits, a number or an address: cast it to `uint64_t`, or to a pointer through `uintptr_t`, to read it, as both conversions give the bits back unchanged. A type the vector has twice gives its first entry. A type it lacks, and `LC_AT_NULL`, which only ends it, give `LC_ERR_NOENT`; which entries a kernel gives depends on its version, as `AT_MINSIGSTKSZ` comes on x86_64 only from Linux 5.14.
+:::
 
 ### Exit {#exit}
 
-Returning from `main` calls `exit_group` directly — no handlers run. To run cleanup, use `lifecycle.h`.
+Returning from `main` is `lc_exit` with `main`'s value: it runs the handlers that `lc_atexit` registered, then calls `exit_group`, which ends every thread of the process. `_start` reaches it through a weak reference, so a program that never calls `lc_atexit` or `lc_exit` links no `lifecycle.o` for it, and goes straight to `exit_group`.
+
+One thread owns an exit: the first to call `lc_exit`, or to return from `main`. It runs the handlers, the last registered first, popping each before it runs it, until none is left, so a handler that a handler registers runs next. An `lc_exit` on another thread meanwhile ends only that thread, with every signal blocked, and the process ends with the owner's code once the handlers are done; an `lc_atexit` on another thread returns `LC_ERR_BUSY`. An `lc_exit` on the owner's thread, as from a handler, goes on with the handlers that are left, so none runs twice, and the process ends with its code.
 
 :::member{#lc_atexit}
 ```c
 [[nodiscard]] lc_result lc_atexit(lc_atexit_func func);
 ```
-Register `func` (a `void (*)(void)`) to run at `lc_exit`. Up to `LC_MAX_ATEXIT_HANDLERS` (32) may be registered. Returns `LC_ERR_FULL` when the table is full.
+Register `func` (a `void (*)(void)`) to run at `lc_exit`, or when `main` returns, before the handlers registered before it. Up to `LC_MAX_ATEXIT_HANDLERS` (32) may be registered at a time. Returns `LC_ERR_FULL` when the table is full, `LC_ERR_INVAL` for `NULL`, and `LC_ERR_BUSY` once an exit has begun on another thread, registering nothing. A handler may register another while the handlers run: it takes the slot that the running handler freed, and runs next. It blocks every signal of the calling thread while it takes the slot and stores `func`, so that a signal handler cannot run `lc_exit` with the slot taken and empty.
 :::
 
 :::member{#lc_exit}
 ```c
 void lc_exit(int code) __attribute__((noreturn));
 ```
-Run the registered handlers in last-in-first-out order, then `exit_group(code)`. The handler chain runs **exactly once**: re-entry — a signal arriving mid-shutdown, or a handler that itself calls `lc_exit` — is guarded and does not re-run it. A plain `return` from `main` does **not** run atexit handlers.
+Run the registered handlers in last-in-first-out order, then `exit_group(code)`. Each handler runs **exactly once**. The calling thread becomes the exit's owner, unless another thread already is: then it blocks every signal and ends itself alone, with `SYS_exit`, and the owner finishes the handlers and ends the process with its own code. Re-entry on the owner's thread, from a handler or a signal handler, goes on with the handlers that are left, and ends the process with the new code: a handler that a signal handler interrupted so does not resume. Once an exit has begun, a [shutdown signal](#shutdown) that comes ends the process at once. A `return` from `main` does the same as `lc_exit` with its value.
 :::
+
+:::member{#lc_atfork}
+```c
+[[nodiscard]] lc_result lc_atfork(lc_atfork_func prepare, lc_atfork_func parent,
+                                  lc_atfork_func child);
+```
+Register three hooks, each a `void (*)(void)`, to run around each fork of `lc_kernel_fork`, and each clone of `lc_kernel_clone` without `CLONE_VM`, as `pthread_atfork`'s run around `fork`. `prepare` runs on the forking thread before the clone, the last registered first, before the heap's own fork hook takes the heap's locks. `parent` runs in the parent after the clone, whether it made a child or failed, once the heap's hook has released them, and `child` runs in the child, on its one thread, after the heap's child hook: before `lc_kernel_fork` returns 0 there, or on the child's stack before `lc_kernel_clone`'s function. Both run in the order of registration. So each may allocate, log and make system calls. Any of the three may be `NULL`, but not all, which gives `LC_ERR_INVAL`. Up to `LC_MAX_ATFORK_HANDLERS` (16) may be registered, and none removed: past that it returns `LC_ERR_FULL`. A child keeps its parent's. Threads may register at once, and while another thread forks: a fork that begins after the call has returned runs the hooks, and one that began before runs none of them, so a hook that a hook registers runs from the next fork. It blocks every signal of the calling thread while it takes and fills its slot. A hook must not fork, and the prepare hooks of forks on two threads may run at the same time: [Fork](contracts.html#fork) says why.
+:::
+
+### Shutdown signals {#shutdown}
+
+SIGTERM, from a supervisor, and SIGINT, from a Ctrl-C, are how a program is asked to stop. `lc_lifecycle_enable_shutdown_signals` makes them run the [exit handlers](#exit) in normal context, never in a signal handler: it blocks them in the calling thread, from which every later thread inherits the block, and starts a watcher, a thread of `lc_thread_create` that waits for them with `rt_sigtimedwait`. When one is sent to the process, the watcher takes it and calls `lc_exit_by_signal` with it, which runs the handlers on the watcher's stack, while the code the signal came in the middle of goes on: a handler may allocate, log, and take a lock that code holds, as it waits for it as any thread does. The process then ends by that signal, so its parent's wait gives `WIFSIGNALED` with it, and a shell stops a script on a Ctrl-C.
+
+A shutdown signal that comes once an exit has begun, whether a shutdown signal, `lc_exit` or a return from `main` began it, ends the process at once by its default action: a second Ctrl-C ends an exit whose handler waits for ever. Those already pending as the watcher's exit begins come with the first. A program that waits for its signals in an event loop of its own takes them from `lc_lifecycle_shutdown_fd`'s signalfd instead, and calls `lc_exit_by_signal` itself.
+
+The setup refuses, with `LC_ERR_BUSY`, while any other `lc_thread` runs: such a thread kept the mask it had, and a signal could go to it, to its default action or to a handler in the middle of whatever it was doing. So call it from `main` before making threads. A thread made another way, by a raw `clone` or `lc_kernel_clone` with `CLONE_VM`, is not counted, and must block the signals itself. The block does not reach other processes: the child of `lc_kernel_fork`, and of `lc_kernel_clone` without `CLONE_VM`, starts with the signals as they were before it, and so does an image that `lc_kernel_execute` starts; in a program that never sets them up, its forks and execs leave its mask alone and make no system call for it, and one that never uses the lifecycle links no `lifecycle.o` for them. [Fork](contracts.html#fork) gives the rest.
+
+:::member{#lc_lifecycle_enable_shutdown_signals}
+```c
+[[nodiscard]] lc_result lc_lifecycle_enable_shutdown_signals(void);
+[[nodiscard]] lc_result lc_lifecycle_enable_shutdown_signals_ex(uint32_t flags);
+```
+Make SIGTERM and SIGINT, and SIGHUP too when `flags` has `LC_SHUTDOWN_HANGUP`, run the exit handlers on the watcher and end the process by the signal. Returns once the watcher runs. `LC_ERR_BUSY` while another `lc_thread` runs, one that has not returned from its function or that ended itself with `SYS_exit` and was not joined, and also when the caller is an `lc_thread`, as the main thread runs beside it. `LC_ERR_ALREADY` for a second call of either, or after `lc_lifecycle_shutdown_fd`: the watcher is an `lc_thread` itself. `LC_ERR_INVAL` for another flag. When the watcher cannot be made, its error, with the mask as it was. Each changes nothing when it fails. A handler the program installs for one of the signals no longer runs, and each is reset to `SIG_DFL` once the watcher's exit begins, but one the program ignores, as a shell has a background job ignore SIGINT, which never comes. A signal sent to one thread alone, with `tgkill`, stays pending there and is not taken.
+:::
+
+:::member{#lc_lifecycle_shutdown_fd}
+```c
+[[nodiscard]] lc_result lc_lifecycle_shutdown_fd(uint32_t flags);
+```
+Block the shutdown signals as `lc_lifecycle_enable_shutdown_signals` does, refusing as it does, but start no watcher: `.value` is a signalfd that reads them, for an event loop that reads it with `lc_signal_fd_read` beside its other fds, or a supervisor that drops privileges and passes the signal on to its children before it ends. `flags` takes `LC_SHUTDOWN_HANGUP`, and `LC_SIGNAL_FD_NONBLOCK` and `LC_SIGNAL_FD_INHERIT` as `lc_signal_fd_create` does; the fd is close-on-exec unless it has the last. It is the program's: lightc never reads or closes it, and a child of fork keeps it.
+:::
+
+:::member{#lc_exit_by_signal}
+```c
+void lc_exit_by_signal(int signo) __attribute__((noreturn));
+```
+Run the exit handlers, then end the process by `signo`, as its default action does. As `lc_exit`, the calling thread becomes the exit's owner, or goes on with the handlers when it owns the exit already. When the shutdown signals are set up, it first takes those that are pending, and unblocks those the setup blocked in its own thread, reset to `SIG_DFL` but for an ignored one, so that one that comes while the handlers run ends the process at once. Then it resets `signo` to `SIG_DFL`, unblocks it and sends it to its own thread with `tgkill`: the process ends by it, with a core for a signal whose default action dumps one. For SIGCHLD, SIGCONT, SIGURG, SIGWINCH, SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, whose default action ends no process, for a number outside 1 to `LC_SIGNAL_MAX`, and when the process lives on, as the init of a pid namespace does, which the kernel spares a signal it sends itself under `SIG_DFL`, it ends it with `exit_group(128 + signo)`, the status a shell gives a process that `signo` ended. On a thread that does not own an exit another thread has begun, it runs no handler and ends the process at once.
+:::
+
+### Crashes {#crashes}
+
+A crash is a signal whose default action ends the process with a core: SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP and SIGSYS. `lc_on_crash` of `signal.h` installs a handler for all seven, which runs once, on the thread that crashed, and the process then ends by the signal as if no handler had been installed: its parent's wait gives `WIFSIGNALED` with it, a shell gives `128 + signo`, and a core is dumped where cores are on. The handler logs, flushes what it can, or writes a report; it cannot make the process go on.
+
+The handler runs on the thread's alternate signal stack, so a stack overflow, which leaves no room on the stack that overflowed, runs it too. Each thread of `lc_thread_create` has one in its stack's mapping, below the stack's guard page with a guard page of its own, and `lc_on_crash` maps one for the calling thread when it has none, as main has none until then: call it from `main`. Each is `max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB`, rounded up to a page: the frame the kernel pushes, as large as this machine's register state makes one, and room for the handler. A coroutine runs on the alternate stack of the thread that runs it, so its overflow into the guard below its stack runs the handler there. A thread made by `lc_kernel_clone` with `CLONE_VM`, or by a raw `clone`, starts with none: there the handler runs on the crashing stack, and not on its overflow, unless the thread calls `lc_on_crash` itself or sets one with `lc_kernel_set_signal_stack`.
+
+`lc_assert` and `lc_panic` of `assert.h` print where they are and end the process by SIGABRT through the same handler, so a failed assertion ends as any crash does, with status 134 and a core.
+
+:::member{#lc_on_crash}
+```c
+typedef void (*lc_crash_handler)(int signo);
+[[nodiscard]] lc_result lc_on_crash(lc_crash_handler handler);
+[[nodiscard]] lc_result lc_on_crash_info(lc_signal_action_handler handler);
+```
+Install `handler` for the seven crash signals. lightc installs a trampoline of its own for each, with `SA_SIGINFO`, `SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND` and every signal in its mask, which calls `handler` with the signal's number, or with `lc_on_crash_info` also with an `lc_signal_info` filled as a signalfd read fills it and the kernel's `ucontext_t` of the code that crashed: for a fault, `info->code` is its kind, such as `SEGV_MAPERR`, and `info->addr` the address that faulted; for a signal sent by a process, as `lc_panic` sends SIGABRT, `info->pid` is the sender; for a seccomp filter's SIGSYS, `info->syscall`, `info->arch` and `info->call_addr`. When `handler` returns, the trampoline gives the signal its default action, unblocks it and sends it to its own thread with `tgkill`, and the process ends by it; where the kernel spares the process, as it spares the init of a pid namespace a signal it sends itself, it ends it with `exit_group(128 + signo)`. `handler` may end the process itself instead.
+
+The handler runs at most once in the process, with every signal blocked. A fault inside it ends the process at once by that fault's signal, as the kernel gives a fault it finds blocked its default action; `lc_panic` and a failed `lc_assert` inside it end the process by SIGABRT without running it again; a crash on another thread while it runs ends the process at once by that thread's signal. It must do only what a signal handler may, as [Contracts](contracts.html#handlers) says. A child of fork keeps the handler; the child of `lc_process_spawn` gives every handled signal its default action before it unblocks any, so it never runs there, and an exec drops it. The last call for a signal decides: `lc_signal_handle`, `lc_signal_action`, `lc_signal_ignore` and `lc_signal_reset` replace the trampoline for theirs. A `NULL` handler gives the seven signals their default action back. Returns `LC_ERR_NOMEM` when the alternate stack cannot be mapped, and the error of `sigaltstack` or `rt_sigaction` when one fails; the signals then keep the handling they had.
+:::
+
+:::member{#lc_assert}
+```c
+#define lc_assert(condition)
+#define lc_panic(message)
+void lc_panic_at(const char *file, int line, const char *message) __attribute__((noreturn, cold));
+```
+`lc_assert` checks a condition the program relies on. When it does not hold, it prints `FILE:LINE: assertion failed: CONDITION`, the condition as written, to fd 2, and ends the process by SIGABRT. `lc_panic(message)` prints `FILE:LINE: MESSAGE` and does the same, and both call `lc_panic_at`, which a program may call with a place of its own. The line goes out in one write when it fits in 512 bytes. Unless a crash handler already runs, it unblocks SIGABRT and sends it to its own thread, so the crash handler of `lc_on_crash` runs, once, or a handler of the program's own; when that returns, or SIGABRT is ignored, it gives SIGABRT its default action and sends it again, so the process ends by SIGABRT, with a core where cores are on, and with `exit_group(134)` where even that is spared.
+
+`lc_assert` is checked in every build: lightc has no `NDEBUG`, and its build modes are the library's, not the program's. When the condition holds it costs its test and a branch laid out as taken, and the condition is evaluated once; the call is out of line and marked cold. A program that wants a check only in its own debug builds wraps `lc_assert` in a macro of its own. `lc_panic_at` makes system calls only and takes no lock, so a signal handler and the child of a raw clone may call it.
+:::
+
+### The stack protector {#stack-protector}
+
+lightc is built with `-fstack-protector-strong` in every mode, and `lightc.pc`'s Cflags name no stack protector flag, so a program gets its compiler's default, `-fstack-protector-strong` with most distributions' GCC, or the flag it gives. A function so built that has an array, or a local whose address it takes, puts a copy of a canary in its frame, between those and its return address, as it starts, and compares it with the canary as it returns: an overrun of the array that reached the return address changed the copy, and the function calls `__stack_chk_fail` instead of returning. GCC and clang read the canary at `%fs:0x28` on x86_64, a word of the thread's [control block](threads.html#detail), and from the global `__stack_chk_guard` on aarch64.
+
+`tcb.o` defines `__stack_chk_fail`, and on aarch64 `__stack_chk_guard`, so a program with code built with the stack protector, its own or the library's, links it (unless it defines `__stack_chk_fail` itself: below) and the hook of `_start`'s step 2, which seeds the canary before anything so built runs: the first 8 of the 16 random bytes that `AT_RANDOM` names, which the kernel draws for each exec, with the lowest byte, the first in memory, made 0, so that a string read past the end of an array stops there and a string copy cannot write the canary and go on. Every thread of the process has that canary: a thread of `lc_thread_create`, and a child of `lc_kernel_clone` with a control block of its own, get the creator's in their block, and a fork's child keeps its copy. The object counts, not the function: a program links `tcb.o` when it links an object of the library with a function built with the stack protector, as `process.o`'s `lc_kernel_clone` is, though it calls only another of that object's. One that links no such object, and has no such code of its own, links no `tcb.o` for it.
+
+`__stack_chk_fail` writes one line, `lightc: __stack_chk_fail: the stack protector found a smashed stack`, to fd 2, and ends the process by SIGABRT as `abort` does: it gives SIGABRT its default action, unblocks it and sends it to its own thread, so the parent's wait gives `WIFSIGNALED` with SIGABRT, a shell 134, and a core is dumped where cores are on; where even that is spared, as by the init of a pid namespace, it ends the process with `exit_group(134)`. It runs no handler, neither one of SIGABRT nor the [crash handler](#crashes): the frame that changed may hold an attacker's bytes, and a handler is the program's code, which would then run in a process whose state an attacker may steer. It needs no heap, no lock and no thread pointer, so it works in any thread, in a signal handler and in the child of a raw clone. It is weak, and so is `__stack_chk_guard`, so a program that defines its own, as one built with the stack protector had to before 0.2.1, links, and calls its own. It should delete it instead. One it keeps satisfies every reference to `__stack_chk_fail`, the program's and the library's, so the program links `tcb.o` only for another of its symbols, as one that allocates, starts a thread or uses a TLS key does; where it links none, `_start` runs no hook, and on x86_64 the thread pointer stays 0, so the first function built with the stack protector, the program's or the library's, faults as it reads `%fs:0x28`, with SIGSEGV; on aarch64 a `__stack_chk_guard` of the program's own is then never seeded. To keep one, link with `-Wl,-u,lc_tcb_bootstrap_main`, which links `tcb.o` and its hook.
+
+A plugin built with the stack protector imports `__stack_chk_fail`, and on aarch64 `__stack_chk_guard`, and `lc_library_open` gives it the program's own, so its functions check their frames with the program's canary and end the process as the program's do ([Contracts](contracts.html#plugins)).
 
 ## The syscall layer {#syscalls}
 
@@ -136,10 +247,96 @@ lc_sysret lc_kernel_fchmodat(int32_t dirfd, const char *path, int32_t mode, int3
 ```
 Change the mode of `path`, relative to `dirfd` (`AT_FDCWD` for the working directory). With `flags` 0 this is `fchmodat`, which follows a symlink to its target. The kernel's `fchmodat` takes no flags, so non-zero `flags` such as `AT_SYMLINK_NOFOLLOW` go to `fchmodat2`, which needs **Linux 6.6**. Older kernels report `-ENOSYS` for it, returned as `-EOPNOTSUPP` (`-LC_ERR_OPNOTSUPP`). The call never falls back to `fchmodat`, which would drop the flags and change the mode of the link's target. Linux has no symlink modes, so `AT_SYMLINK_NOFOLLOW` on a symlink returns `-EOPNOTSUPP` on every kernel.
 
-To refuse symlinks on kernels before 6.6, use glibc's `O_PATH` fallback: open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, `fstat` the descriptor and stop with `-EOPNOTSUPP` if it is a symlink, otherwise call `lc_kernel_fchmodat(AT_FDCWD, "/proc/self/fd/<fd>", mode, 0)` and close it. This needs `/proc` mounted. `syscall.h` defines neither `O_PATH` (`010000000`) nor an `fstat` wrapper.
+To refuse symlinks on kernels before 6.6, use glibc's `O_PATH` fallback: open `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, `fstat` the descriptor and stop with `-EOPNOTSUPP` if it is a symlink, otherwise call `lc_kernel_fchmodat(AT_FDCWD, "/proc/self/fd/<fd>", mode, 0)` and close it. This needs `/proc` mounted. `syscall.h` defines `O_PATH` (`010000000` on both arches), and `lc_file_stat_fd` (`io.h`) gives the type of the file a descriptor holds.
 :::
 
+**Files, paths and descriptors.** `lc_kernel_fchmod`, `lc_kernel_fchdir`, `lc_kernel_chroot`, `lc_kernel_linkat`, `lc_kernel_utimensat`, `lc_kernel_umask`, `lc_kernel_flock`, `lc_kernel_statfs`, `lc_kernel_fstatfs`, `lc_kernel_memfd_create` and `lc_kernel_execveat` wrap the system calls of their names, each with every argument the kernel takes; all but `lc_kernel_umask`, which cannot fail, and `lc_kernel_execveat`, which returns only on an error, are `[[nodiscard]]`. `lc_kernel_utimensat` takes its two times as `lc_timespec`, the kernel's `struct __kernel_timespec`, with `UTIME_NOW` and `UTIME_OMIT`; the statfs pair fill an `lc_statfs`, whose `flags` hold the `ST_*` bits and whose `type` is the filesystem's magic number, such as `CGROUP2_SUPER_MAGIC`. The comment above each in `syscall.h` says what it does, and `test_syscall` runs each.
+
+:::member{#lc_kernel_fcntl}
+```c
+lc_sysret lc_kernel_fcntl(int32_t fd, int32_t command, uint64_t argument);
+lc_sysret lc_kernel_fcntl_pointer(int32_t fd, int32_t command, void *argument);
+```
+`fcntl`, one system call in two forms, as its third argument is an integer for some commands and a pointer for others. The first takes the commands that read an integer, or nothing: `F_DUPFD` and `F_DUPFD_CLOEXEC`, `F_GETFD` and `F_SETFD` with `FD_CLOEXEC`, `F_GETFL` and `F_SETFL`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ`, and a memfd's `F_ADD_SEALS` and `F_GET_SEALS` with the `F_SEAL_*` bits. The second takes the record locks, `F_GETLK`, `F_SETLK` and `F_SETLKW` and their `F_OFD_` forms, each with an `lc_flock`, the kernel's `struct flock`. The `F_OFD_` locks belong to the open file, as `flock`'s do, so two opens of one file conflict in one process too; the others belong to the process.
+:::
+
+:::member{#lc_kernel_execveat}
+```c
+lc_sysret lc_kernel_execveat(int32_t dirfd, const char *path, char *const argv[],
+                             char *const envp[], int32_t flags);
+```
+Run the program at `path`, relative to `dirfd`, or with `AT_EMPTY_PATH` and `path` `""` the file `dirfd` is open on, such as a copy of a program in a memfd of `lc_kernel_memfd_create` sealed with `F_SEAL_WRITE`. A program that the kernel hands to an interpreter, a script, or through `binfmt_misc` a binary of another arch for qemu-user, gives `-ENOENT` when it is named by a descriptor with `FD_CLOEXEC`: the interpreter could not open it after the exec. Such a descriptor must stay open across the exec.
+:::
+
+:::member{#lc_kernel_fgetxattr}
+```c
+lc_sysret lc_kernel_fsetxattr(int32_t fd, const char *name, const void *value, size_t size,
+                              int32_t flags);
+lc_sysret lc_kernel_fgetxattr(int32_t fd, const char *name, void *value, size_t size);
+lc_sysret lc_kernel_flistxattr(int32_t fd, char *list, size_t size);
+lc_sysret lc_kernel_fremovexattr(int32_t fd, const char *name);
+```
+The extended attributes of the file `fd` is open on, by the fd forms of the calls, each with every argument the kernel takes, and `[[nodiscard]]`; the path forms are not wrapped. A name starts with its namespace, such as `user.`, which any process may set on a regular file or directory it may write. `lc_kernel_fsetxattr` takes `XATTR_CREATE`, which gives `-EEXIST` where the attribute exists, or `XATTR_REPLACE`, which gives `-ENODATA` where it does not, or 0 for either. With a `size` of 0, `lc_kernel_fgetxattr` and `lc_kernel_flistxattr` write nothing and return the size the value or the list needs; a buffer smaller than that gives `-ERANGE`, so a caller that sizes its buffer so tries again then, or reads with a buffer of `XATTR_SIZE_MAX` or `XATTR_LIST_MAX`, the kernel's limits, which hold any value and any list; a name is at most `XATTR_NAME_MAX` bytes, its namespace's included. The list is the names one after another, each ending in a NUL. A descriptor opened with `O_PATH` gives `-EBADF`, and a filesystem that keeps no attributes of the name's namespace `-EOPNOTSUPP`. `test_syscall` sets, lists, reads and removes a `user.` attribute of a file under `build/`.
+:::
+
+**The mount API and two more namespaces.** `lc_kernel_open_tree`, `lc_kernel_move_mount` and `lc_kernel_mount_setattr` wrap `open_tree`, `move_mount` and `mount_setattr`, each with every argument the kernel takes, `mount_setattr`'s size too, and are `[[nodiscard]]`. `open_tree` with `OPEN_TREE_CLONE` copies a mount into a tree attached nowhere, `mount_setattr` changes the attributes of that tree, or of a mount, such as `MOUNT_ATTR_RDONLY`, or with `MOUNT_ATTR_IDMAP` and the fd of a user namespace makes the tree idmapped, so that its files show that namespace's ids, and `move_mount` with `MOVE_MOUNT_F_EMPTY_PATH` attaches it. `lc_mount_attr` is the kernel's `struct mount_attr`, versioned by its size: a caller passes `sizeof(lc_mount_attr)`, which every kernel from 5.12 takes. The calls came in Linux 5.2 and 5.12, so a program asks `lc_probe_kernel` with `LC_KFEAT_MOUNT_API` and `LC_KFEAT_MOUNT_SETATTR` first, and falls back to `lc_kernel_mount` where they are absent; each call returns the kernel's `-ENOSYS` as it is. `CLONE_NEWCGROUP` and `CLONE_NEWTIME` name the cgroup and time namespaces. `CLONE_NEWTIME`'s bit is in clone's exit signal, so `lc_kernel_unshare` and `lc_kernel_setns` take it and `lc_kernel_clone` must not. The comment above each in `syscall.h` says the rest, and `test_mount` runs each.
+
+**Terminals.** A terminal takes its requests through `lc_kernel_device_control`, which `syscall.h` names as the kernel does: `TCGETS` and `TCSETS` read and set its modes, an `lc_termios`, and `TIOCGWINSZ` and `TIOCSWINSZ` its window size, an `lc_winsize`; `TIOCSCTTY` makes it the controlling terminal of a session leader that has none. `lc_termios` is the kernel's `struct termios`, 36 bytes, not the C library's, which adds two speeds the kernel does not read; its fields are `input_flags`, `output_flags`, `control_flags`, `local_flags`, `line_discipline` and `control_characters`. The bits of a raw mode are named, as `cfmakeraw` clears them: `IGNBRK`, `BRKINT`, `PARMRK`, `ISTRIP`, `INLCR`, `IGNCR`, `ICRNL`, `IXON`, `OPOST`, `CSIZE`, `PARENB`, `ISIG`, `ICANON`, `ECHO`, `ECHONL` and `IEXTEN`, with `CS8`, and `VMIN` and `VTIME` index `control_characters`. A pseudo-terminal's master comes from an open of `/dev/ptmx`; `TIOCSPTLCK` unlocks its peer, and `TIOCGPTPEER` opens the peer from the master's fd, by no path, with the open's flags as its argument. Each value and layout is the same on x86_64 and aarch64, and `tests/abi_check.c` checks them all; `test_syscall` runs each request on a pty.
+
+**Cgroup device programs.** A container runtime decides which devices a container may open or make with an eBPF program that it loads with `bpf` and attaches to the container's cgroup; the kernel runs it on each open of a block or character device, and each `mknod` of one, by a process of that cgroup or of one below it, and a program that returns 0 refuses the access, with `EPERM`. `lc_kernel_bpf(cmd, attr, size)` makes the call, `[[nodiscard]]`, with every argument it takes. `lc_bpf_prog_load` is the part of the kernel's `union bpf_attr` that `BPF_PROG_LOAD` reads, the fields of Linux 4.15 to the program's name, and `lc_bpf_prog_attach` the part that `BPF_PROG_ATTACH` reads, those of 4.10; the size passed is the struct's, and the kernel reads the fields it has past it as 0, so each kernel from 5.10 takes both. `lc_bpf_insn` is an instruction, the kernel's `struct bpf_insn`, with its two registers in one byte that `LC_BPF_REGISTERS(dst, src)` makes, and `lc_bpf_cgroup_dev_ctx` is what the program reads at `r1`: the access and the kind of device, as `BPF_DEVCG_ACC_*` and `BPF_DEVCG_DEV_*`, and the device's major and minor. The commands, the program's type `BPF_PROG_TYPE_CGROUP_DEVICE`, its attach type `BPF_CGROUP_DEVICE`, the attach flags `BPF_F_ALLOW_OVERRIDE` and `BPF_F_ALLOW_MULTI`, and the classes, sizes, modes, operations and sources of an opcode, `BPF_ALU64`, `BPF_MOV`, `BPF_K`, `BPF_JMP`, `BPF_EXIT` and the rest, are named as `<linux/bpf.h>` and `<linux/bpf_common.h>` name them; a program that includes `<linux/bpf.h>`, whose enumerators these macros would replace, includes it first. Loading one needs `CAP_BPF` or `CAP_SYS_ADMIN` in the initial user namespace, so `EPERM` without them, and a kernel without `bpf`, as qemu-user, gives `ENOSYS`. Which devices a program allows is the runtime's policy; lightc gives the encoding. A program that allows everything, attached to a cgroup whose directory is open at `cgroup_fd`:
+
+```c
+static const lc_bpf_insn allow_all[] = {
+    { .code = BPF_ALU64 | BPF_MOV | BPF_K, .registers = LC_BPF_REGISTERS(0, 0), .immediate = 1 },
+    { .code = BPF_JMP | BPF_EXIT },                                     /* return r0 */
+};
+char log[4096];
+lc_bpf_prog_load load = {
+    .program_type = BPF_PROG_TYPE_CGROUP_DEVICE,
+    .instruction_count = 2, .instructions = allow_all, .license = "GPL",
+    .log_level = 1, .log_size = sizeof log, .log_buffer = log,         /* why the verifier refused */
+};
+lc_sysret program = lc_kernel_bpf(BPF_PROG_LOAD, &load, sizeof load);   /* an fd, close-on-exec */
+if (program < 0) return program;
+lc_bpf_prog_attach attach = {
+    .target_fd = cgroup_fd, .program_fd = (int32_t)program, .attach_type = BPF_CGROUP_DEVICE,
+};
+lc_sysret attached = lc_kernel_bpf(BPF_PROG_ATTACH, &attach, sizeof attach);
+lc_kernel_close_file((int32_t)program);   /* the cgroup holds the program until it is removed */
+return attached;
+```
+
+`tests/abi_check.c` checks each struct's size and each field's offset, and each value, against the UAPI headers on both arches; `test_bpf` checks the encoding byte by byte, and as root loads and attaches programs to a scratch cgroup and opens devices in it.
+
 **Constants.** `syscall.h` also defines the flags and file descriptors the wrappers take: `STDIN` (0), `STDOUT` (1), `STDERR` (2); open flags `O_RDONLY`, `O_WRONLY`, `O_CREAT`, `O_TRUNC`; protection `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`; mapping `MAP_PRIVATE`, `MAP_SHARED`, `MAP_ANONYMOUS`, `MAP_FIXED`.
+
+The constants of the file calls keep the kernel's names, with no `LC_` prefix: the whole `O_*` set, among them `O_PATH` and `O_TMPFILE`, the `S_IF*` file types and `S_I*` permission bits, the `AT_*` flags, the `F_*` commands of `fcntl`, `FD_CLOEXEC`, `F_RDLCK`, `F_WRLCK`, `F_UNLCK` and the `F_SEAL_*` seals, `LOCK_*`, `MFD_*`, `UTIME_NOW` and `UTIME_OMIT`, `ST_*`, and `MS_NOATIME`, `MS_NODIRATIME`, `MS_RELATIME` and `MS_STRICTATIME` beside the other `MS_*`. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE`, and so `O_TMPFILE`, have other values on aarch64 than on x86_64, and the header gives each arch's. `tests/abi_check.c` checks each against the kernel's headers for both arches, or says why none can.
+
+**Both arches' numbers, for seccomp filters.** `<lightc/syscall_table.h>` gives the number of each syscall of `syscalls.def` on both arches, whichever arch it is built for: `LC_SYS_X86_64_<name>` and `LC_SYS_AARCH64_<name>`, `(-1)` where that arch has no such call. Those are the calls lightc makes, whose `SYS_` names are the numbers of the arch it is built for, and the calls of its `number` lines, which lightc does not make and which have no `SYS_` name. A filter for the other arch, or a test that checks the program of each arch, takes its numbers there, where the kernel's headers give only the host's. `<name>` is the kernel's, as in `__NR_<name>`: `fstatat` is `newfstatat` on both arches, and the calls that aarch64 has only in a newer form, such as `open`, `stat`, `poll` and `fork`, are -1 on aarch64; `syscalls.def` names the call that does the work of each there. No call of the 32-bit ABIs, such as `clock_gettime64`, is on either arch. `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64` are the arch a filter reads in `seccomp_data.arch`, spelled as `<linux/audit.h>` spells them, as are the `EM_` and `__AUDIT_ARCH_` macros they are made of, so that header and this one may be included in either order. The header includes nothing and refers to nothing in the library, so a filter generator built with a C library can include it alone; so it is the one lightc header that does not define the `LC_HAS_` macros. `tests/abi_check.c` checks each number against that arch's UAPI headers, and each -1 against the absence of the call there. A table of rows picks the numbers of the arch it is built for, after the filter has checked `seccomp_data.arch` against `TARGET_ARCH`:
+
+```c
+#include <stdint.h>
+#include <lightc/result.h>          /* LC_ERR_* */
+#include <lightc/syscall_table.h>
+
+#if defined(TARGET_AARCH64)
+#define TARGET_ARCH AUDIT_ARCH_AARCH64
+#define NR(name) LC_SYS_AARCH64_##name
+#else
+#define TARGET_ARCH AUDIT_ARCH_X86_64
+#define NR(name) LC_SYS_X86_64_##name
+#endif
+
+#define DENY(X) X(ptrace, LC_ERR_PERM) X(bpf, LC_ERR_PERM) X(clone3, LC_ERR_NOSYS)
+#define ROW(name, err) { NR(name), err },
+static const struct { int32_t nr; uint16_t err; } deny[] = { DENY(ROW) };
+
+/* A row of a call the target lacks would hold -1, which matches no call. */
+#define ON_TARGET(name, err) _Static_assert(NR(name) >= 0, #name " is not a call of the target");
+DENY(ON_TARGET)
+```
+
+The calls that each function of lightc makes, which a filter must allow for it, are in `api/syscalls.tsv`.
 
 :::member{#lc_runtime_page_size}
 ```c
@@ -150,7 +347,7 @@ The kernel's real page size, captured from `AT_PAGESZ` at startup (`memory.h`). 
 
 ## Types and strings {#types}
 
-`types.h` takes the fixed-width integer types (`uint8_t`, `int32_t`, `uint64_t`, …), `size_t` and `NULL` from `<stdint.h>` and `<stddef.h>`, which with `-ffreestanding` are the compiler's own headers, not libc's. `bool`, `true` and `false` are C23 keywords, and `result.h`, which `types.h` includes, also includes `<stdbool.h>`. `lc_sysret` is an `int64_t`.
+`types.h` takes the fixed-width integer types (`uint8_t`, `int32_t`, `uint64_t`, …), `size_t` and `NULL` from `<stdint.h>` and `<stddef.h>`, which with `-ffreestanding` are the compiler's own headers, not libc's. It includes `version.h`, which gives the version (`LC_VERSION_*` and `lc_version()`) and the ABI tag: each object compiled with these headers refers to `lc_abi_MAJOR_MINOR`, so a program fails to link against a `liblightc.a` of another minor version. It also gives the feature macros: `LC_HAS_SOCKET_OPEN` is defined when the headers have `lc_socket_open`, `LC_HAS_PIDFD` when they have the pidfd calls of both layers, one macro for each function or family added since 0.1.1, so a program that must build against an older lightc keeps its own copy of a call under `#ifndef LC_HAS_PIDFD`, not under a test of the version. Each is the number of the release that added it, the version as `lc_version()` gives it times 100 plus the release candidate, or 99 for the release itself: `LC_HAS_SOCKET_OPEN` is 20001, for 0.2.0-rc1, and keeps that value and what it covers in every later lightc. `api/features.txt` lists them, and `api/ADDED.md` gives what each release added, by macro. `bool`, `true` and `false` are C23 keywords, and `result.h`, which `types.h` includes, also includes `<stdbool.h>`. `lc_sysret` is an `int64_t`.
 
 `string.h` provides string and byte operations that lower to the compiler's `__builtin_*` routines; lengths are explicit, so no API assumes NUL termination.
 
@@ -161,6 +358,475 @@ The kernel's real page size, captured from `AT_PAGESZ` at startup (`memory.h`). 
 | `lc_bytes_copy(dst, src, n)` | copy `n` bytes |
 | `lc_bytes_fill(dst, byte, n)` | fill `n` bytes |
 | `lc_bytes_compare(a, b, n)` | compare `n` bytes |
+| `lc_string_copy(dst, size, src, len)` | copy `len` bytes and a NUL, cut to fit: [Building text](#format) |
 
 {.source}
-Headers: `include/lightc/result.h`, `lifecycle.h`, `syscall.h`, `types.h`, `string.h`. Source: `src/lifecycle.c`, `src/memory.c`, `arch/<arch>/start.S`, `arch/<arch>/syscall.S`.
+Headers: `include/lightc/result.h`, `lifecycle.h`, `syscall.h`, `types.h`, `version.h`, `string.h`. Source: `src/lifecycle.c`, `src/memory.c`, `arch/<arch>/start.S`, `arch/<arch>/syscall.S`.
+
+## Paths {#paths}
+
+`path.h` works on paths as text. Its functions make no system call, keep no state and allocate nothing, so a signal handler and the child of a raw clone can call them. They read a path as components between slashes: a run of slashes is one, slashes at the end name nothing, and `.` adds nothing. `..` leads where the filesystem says, past any symlink before it, so each function refuses one it would have to see through, with `LC_ERR_INVAL`, as it does an empty path.
+
+| Function | Result |
+|---|---|
+| `lc_path_join(buf, size, a, b)` | `a`, one slash and `b`, with `b` read as a path inside `a`: an absolute `b` goes under `a`, as `openat2`'s `RESOLVE_IN_ROOT` takes it, and a `..` in `b` is refused, so the result never leaves `a` as text |
+| `lc_path_normalize(buf, size, path)` | the one spelling of `path`: `//a/./b/` is `/a/b`, `./` is `.`; a `..` anywhere is refused |
+| `lc_path_parent(buf, size, path)` | the directory that holds the last component: `/a/b/` gives `/a`, `a` gives `.`, `/` gives `/`; a last component of `.` or `..` is refused |
+| `lc_path_is_under(path, root)` | `LC_PATH_IS_ROOT`, `LC_PATH_BELOW_ROOT` or `LC_PATH_NOT_UNDER` in `value`, by whole components, so `/a/bc` is not under `/a/b`; a `..` in either is refused |
+
+The three that write take the buffer and its size, and never cut: a path that does not fit gives `LC_ERR_NAMETOOLONG`, with the length it needs in `value`, and the empty string in the buffer. Each may write in place over the path it reads: `a`, for a join.
+
+```c
+char host[4096];
+lc_result r = lc_path_join(host, sizeof host, rootfs, "/etc/resolv.conf");
+if (r.error) return r;   /* LC_ERR_NAMETOOLONG, or LC_ERR_INVAL for a ".." */
+```
+
+A symlink in the joined path can still lead out of `rootfs` when it is opened: the text cannot see it. `lc_openat_in` of `io.h` opens a path confined to a directory, and [Contracts](contracts.html#paths) gives the rules each function is held to.
+
+{.source}
+Header: `include/lightc/path.h`. Source: `src/path.c`.
+
+## Parsing numbers {#parse}
+
+`parse.h` reads numbers from text: whole numbers in decimal, durations, and decimal numbers with a fraction or an exponent, rounded to a double or a float. Each function takes the text and its length, and reads no byte past it, so a field cut out of a line or a buffer read from a file is parsed in place, with no NUL after it. None makes a system call, keeps state or allocates. The whole text is the number, so a caller that reads a line drops its newline first, and a whole number, or the part of a number before its point, has no zero in front but in `0` itself, so no text means one number here and another to a reader that takes `010` for octal.
+
+| Function | Takes |
+|---|---|
+| `lc_parse_int64(text, length, min, max)` | `-9223372036854775808` to `9223372036854775807`, with `-` in front of a negative number and no `+`; `-0` is refused |
+| `lc_parse_uint64(text, length, min, max)` | `0` to `18446744073709551615`, with no sign; `.value` holds the 64 bits, so read it as `(uint64_t)r.value` |
+| `lc_parse_duration_ms(text, length, min_ms, max_ms)` | a number and a unit, `ms`, `s`, `m`, `h` or `d`, or none for seconds, with up to three digits after a point in any unit but `ms`: `500ms`, `2s`, `1.5m` and `90` are 500, 2000, 90000 and 90000 ms; one part only, so `1m30s` is refused, and no sign |
+| `lc_parse_f64(text, length, &value)` | a decimal number of JSON's form, rounded once to the nearest double: `0`, `-0`, `42`, `0.5`, `3.14159`, `-1.5e-7`, `6.02214076e23`, `1E+10`, `1e007`; the double goes to `*value` |
+| `lc_parse_f32(text, length, &value)` | the same form, rounded once to the nearest float, not to a double first; the float goes to `*value` |
+
+Each gives `LC_ERR_INVAL` for text of another form, or bounds the wrong way round, and `LC_ERR_RANGE` for a value outside `[min, max]` or past what the result holds, in any unit; a value is never wrapped or clamped.
+
+```c
+lc_result r = lc_parse_uint64(field, field_length, 1, 65535);
+if (r.error) return r;   /* LC_ERR_INVAL: not a number; LC_ERR_RANGE: not a port */
+uint16_t port = (uint16_t)r.value;
+```
+
+`lc_parse_f64` and `lc_parse_f32` take JSON's number (RFC 8259) and nothing else: a `-` in front if it is negative; the whole part, `0` or digits with no zero in front; then a point and one or more digits, or none; then `e` or `E`, a `+` or a `-` or neither, and one or more digits, or none. The exponent may have zeros in front, as printf's `%e` writes `1e+07`. They refuse with `LC_ERR_INVAL` a `+` in front, a point with no digit before or after it (`.5`, `5.`), a zero in front of the whole part (`01`, `00.5`), an `e` with no digit after it, a space anywhere, `inf`, `infinity` and `nan` in any case, hexadecimal (`0x1p3`), separators (`1_000`, `1,5`) and suffixes (`1.5f`), as well as a `NULL` pointer for the value. So a value read is never an infinity or a NaN.
+
+The number is rounded once, from the exact value of all its digits, however many, to nearest with ties to even, as `strtod` and `strtof` round in the default mode: `0.1` is `0x3fb999999999999a`, and `9007199254740993`, halfway between 2^53 and the double above it, is 2^53, the even one. The work is done in integers, Eisel and Lemire's product of the first 19 digits with a 128-bit power of ten for nearly every number, and an exact comparison with the halfway point for the few that it leaves undecided, so the rounding mode of the floating-point environment does not change the result, and both arches give the same bits. A number that rounds to infinity gives `LC_ERR_RANGE`, as `strtod` gives `ERANGE`: from about 1.7976931348623158e308 for a double, such as `1e309`, and about 3.4028235677973366e38 for a float, such as `1e39`. A number too small for the format is no error: it rounds to the nearest subnormal, or, below half the smallest one, to a zero of its sign, so `1e-400` gives 0 and `-1e-400` gives -0, as `-0` does. On an error the value is 0, and `.value` is always 0.
+
+```c
+double weight;
+lc_result r = lc_parse_f64(field, field_length, &weight);
+if (r.error) return r;   /* LC_ERR_INVAL: not a number; LC_ERR_RANGE: rounds to infinity */
+```
+
+`tests/data/parse_float_cases.h` holds the hard cases, each with its bits: halfway points, the ends of the subnormals, the largest values and those that round to infinity, numbers decided by a digit far past the 19th, and exponents far out of range. `tests/test_parse.c` checks both functions on them in every rounding mode, and `build/math-sweep` checks them against the host's `strtod` and `strtof`, on those and on random texts.
+
+`string.h`'s `lc_string_has_control(text, length)` tells whether text holds a control byte: one below 0x20, tab, newline and NUL among them, or 0x7f. Text that passes is one line, with no escape for a terminal, fit for a name or a value kept in a file of lines; UTF-8 passes. [Contracts](contracts.html#parse) gives the rules each function is held to.
+
+{.source}
+Headers: `include/lightc/parse.h`, `string.h`. Source: `src/parse.c`, `src/string.c`.
+
+## Sorting {#sort}
+
+`sort.h`'s `lc_sort(base, count, size, compare, context)` sorts an array in place: the `count` elements of `size` bytes at `base`, into the order `compare` gives. `compare(a, b, context)` returns a negative number when `a` goes before `b`, a positive one when it goes after, and 0 when either order will do, as `lc_string_compare` and `lc_bytes_compare` do; `context` is passed to it untouched, for what the comparison needs, such as the text that elements holding offsets point into.
+
+It is a heapsort: at most 2 n log2 n + 2 n comparisons for n elements, whatever their order, about n log2 n for most arrays, and about 3 n when all the elements are equal. It swaps elements where they lie, eight bytes at a time and then the bytes left, so an element may be of any size and at any alignment; it allocates nothing, uses no recursion and makes no system call, so a signal handler and the child of a raw clone can call it. With `count` 0 or 1, or `size` 0, there is nothing to order: it reads and writes nothing, never calls `compare`, and `base` may be `NULL`.
+
+It is not stable: elements that compare equal may come out in another order than they went in. For a stable order, give each element its index, and compare the indexes when the keys are equal:
+
+```c
+typedef struct { uint32_t offset, index; } entry;   /* a name in text, and its place before the sort */
+
+static int32_t by_name(const void *a, const void *b, void *context) {
+    const char *text = context;
+    const entry *x = a, *y = b;
+    const char *p = text + x->offset, *q = text + y->offset;
+    int32_t order = lc_string_compare(p, lc_string_length(p), q, lc_string_length(q));
+    return order != 0 ? order : (x->index > y->index) - (x->index < y->index);
+}
+
+lc_sort(entries, count, sizeof entries[0], by_name, (void *)text);   /* text is const: by_name only reads it */
+```
+
+`count * size` is the array's size in bytes, which must fit in a `size_t`, as it does for any array in memory. A call whose product does not fit is the caller's error, and `lc_sort` then returns at once, touching nothing; it computes no product that could overflow. [Contracts](contracts.html#sort) gives the rules it is held to.
+
+{.source}
+Header: `include/lightc/sort.h`. Source: `src/sort.c`.
+
+## Digests {#digest}
+
+`digest.h` has two digests of bytes. SHA-256, as FIPS 180-4 gives it, names content: the digest of a file, a blob or a layer, which a content-addressed store keeps it under and a reader checks it against. CRC-32, as gzip computes it, catches a corrupt or cut-short copy, as gzip, zip and PNG use it; it is no defence against bytes changed on purpose, which SHA-256 is. None of the calls makes a system call, allocates, keeps state of its own or fails, so they return plain values, not `lc_result`, and a signal handler, the child of a raw clone and threads at once, each with a context of its own, can call them.
+
+| Function | Does |
+|---|---|
+| `lc_sha256_start(&context)` | begins a hash in an `lc_sha256_context`, a plain struct of 104 bytes with nothing to free |
+| `lc_sha256_add(&context, data, length)` | adds bytes, in pieces of any length at any address: the digest is the same however the message was cut |
+| `lc_sha256_finish(&context, digest)` | writes the `LC_SHA256_BYTES` (32) bytes of the digest, and begins a new hash in the context, which then holds no byte of the message |
+| `lc_sha256(data, length, digest)` | the digest of one buffer |
+| `lc_sha256_hex(digest, hex)` | the digest as `LC_SHA256_HEX` (64) lowercase hex digits and a NUL, as `sha256sum` prints it |
+| `lc_sha256_hex_valid(text, length)` | whether the text is exactly 64 digits `0` to `9` and `a` to `f`, the hex of a content address: not uppercase, not with a `sha256:` prefix, not 63 or 65 |
+| `lc_crc32_add(crc, data, length)` | the CRC-32 of the bytes added so far: start with 0, and pass each result back with the next piece, as zlib's `crc32()` chains |
+
+```c
+lc_sha256_context context;
+lc_sha256_start(&context);
+uint32_t crc = 0;
+for (;;) {
+    lc_sysret n = lc_kernel_read_retry(fd, buf, sizeof buf);   /* retries EINTR */
+    if (n < 0) return lc_err((int32_t)-n);
+    if (n == 0) break;   /* the end of the file */
+    lc_sha256_add(&context, buf, (size_t)n);
+    crc = lc_crc32_add(crc, buf, (size_t)n);
+}
+uint8_t digest[LC_SHA256_BYTES];
+char hex[LC_SHA256_HEX + 1];
+lc_sha256_finish(&context, digest);
+lc_sha256_hex(digest, hex);   /* what sha256sum prints for the file */
+```
+
+Each reads the bytes it is given and none before or after them, a byte at a time into its words, so no address needs an alignment on either arch. SHA-256 hashes each whole block where it lies, and copies only what is left of a block into the context. The CRC takes eight bytes at a time through eight read-only tables of 256 words, several times faster than a loop of one byte at a time. SHA-256 and CRC-32 are separate objects of `liblightc.a`, so a program that calls one links none of the other's code or tables. Both are portable C: SHA-NI and the Armv8 SHA-2 and CRC32 instructions are not used.
+
+`test_digest` checks SHA-256 against NIST's examples, `abc`, the 448-bit message of two blocks and a million `a`, against the first of NIST's byte-oriented short messages and against `sha256sum` on every length from 0 to 64 bytes, at every offset and cut at every byte; and CRC-32 against its check value, `0xcbf43926` for `123456789`, and every entry of its tables against a CRC of one bit at a time. `sh ci/digest-check.sh`, after `ninja digest-check`, compares both with `sha256sum` and with the CRC-32 of `gzip`'s trailer, on every length from 0 to 130 bytes and four around 1 MiB, each fed in one piece and in pieces of odd lengths.
+
+{.source}
+Header: `include/lightc/digest.h`. Source: `src/sha256.c`, `src/crc32.c`.
+
+## Decompression {#inflate}
+
+`deflate.h` decodes DEFLATE, as RFC 1951 gives it, and gzip, as RFC 1952 wraps it: the compression of `.gz` files, of an image's gzip layers, of zip and PNG. It is a stream decoder in a state the caller owns, an `lc_inflate_state` of 39,792 bytes with nothing to free, the 32 KiB window of past output and the block's Huffman tables in it. It makes no system call, allocates nothing and keeps no state of its own, so a process whose seccomp filter allows little more than `read` and `write` can unpack with it, and so can a signal handler, the child of a raw clone and threads at once, each with a state of its own.
+
+| Function | Does |
+|---|---|
+| `lc_inflate_start(&state, format)` | begins a decoding of `LC_INFLATE_RAW`, raw DEFLATE, or `LC_INFLATE_GZIP`, gzip; it sets only where decoding stands, not the tables or the window |
+| `lc_inflate_step(&state, in, in_size, last, out, out_size, &consumed, &produced)` | decodes what it can of the input into the room, says how many bytes it consumed and produced, and returns `LC_INFLATE_NEEDS_INPUT`, `LC_INFLATE_NEEDS_ROOM` or `LC_INFLATE_DONE` in `.value`, or `LC_ERR_BADMSG` |
+
+```c
+static lc_inflate_state state;   /* or allocated, or on a stack with 40 KiB to spare */
+lc_inflate_start(&state, LC_INFLATE_GZIP);
+uint8_t in[65536], out[65536];
+size_t have = 0, at = 0;
+bool last = false;
+for (;;) {
+    if (at == have && !last) {
+        lc_sysret n = lc_kernel_read_retry(fd, in, sizeof in);
+        if (n < 0) return lc_err((int32_t)-n);
+        have = (size_t)n, at = 0, last = n == 0;
+    }
+    size_t consumed, produced;
+    lc_result r = lc_inflate_step(&state, in + at, have - at, last, out, sizeof out, &consumed, &produced);
+    at += consumed;
+    /* write the produced bytes at out */
+    if (r.error) return r;   /* LC_ERR_BADMSG: state.error_offset says where */
+    if (r.value == LC_INFLATE_DONE) break;
+}
+```
+
+Input and room may be any size, 0 too: a stream fed a byte at a time into a byte of room decodes to the same bytes as in one piece, as the bits of a field cut between steps wait in the state, and the room may be the same buffer every step, as matches reach back into the window. `LC_INFLATE_NEEDS_INPUT` means the step consumed all its input, and `LC_INFLATE_NEEDS_ROOM` that it filled all its room. `last` says that the input given ends the stream, and the state keeps where: from then on a stream that needs input past that end is corrupt, while a step that stops before it for want of room leaves the rest to the steps after, in pieces of any size, marked or not. Until the mark, a stream that needs more input is not corrupt. After `LC_INFLATE_DONE` or an error, every further step returns the same and reads and writes no buffer.
+
+Raw DEFLATE ends with its last block, and the input consumed then ends with the byte of the block's last bit, so what follows it in a file, as in a zip, is left to the caller. gzip goes on to the end of the input: each member's header, with its optional extra field, name, comment and header CRC, then its blocks, then its trailer, whose CRC-32 and size, modulo 2^32, must be the member's. Members one after another decode as one stream, and zeros after the last are skipped, as `gzip -dc` does; any other byte after a member is an error, where `gzip -dc` warns of trailing garbage, or fails, and exits with status 2 or 1. zlib's framing, RFC 1950, is not read: it is two bytes of header, raw DEFLATE and an Adler-32.
+
+A corrupt stream gives `LC_ERR_BADMSG`, never a read or write outside the buffers, and `state.error_offset` says where: the offset in the input of the byte that holds the last bit the decoder read when it found the error. It reads each field whole before it judges it, so that is the byte where the wrong field ends, the same however the input was cut: the second bit of a block type of 3, the last extra bit of a distance that reaches before the start of the output, the fourth byte of a CRC-32 that does not match. Input that ends before the stream does, marked as the last, fails at its length. `deflate.h` lists every case: over-subscribed and incomplete codes but for the two that RFC 1951 allows, a code of one symbol of one bit and a distance code of none; counts and repeats past their limits; codes 286 and 287 and distances 30 and 31; a stored block's length and its complement; and each field of gzip's framing.
+
+Each block's codes are made into tables in the state, a lookup of 10 bits for a literal or length and of 8 for a distance, and a longer code walks the canonical code from there, one bit at a time, as RFC 1951 numbers codes, so the tables take the same room whatever the code. While 8 bytes of input and 259 of room are left, an inner loop decodes a symbol at a time with no check of input: it fills its 64-bit word of bits from one 8-byte load, takes up to two literals from it, or a length, a distance and their extra bits, checks the distance and copies the match, eight bytes at a time when it reaches 8 or more back. Near the ends of the buffers, and for headers, the decoder reads a byte at a time. A step's work grows with the bytes it consumes and produces and with the block headers among them, for each of which it builds tables of a fixed size, and a step that can make no progress returns at once.
+
+`test_inflate` checks it on streams it writes bit by bit, with what they must decode to: stored, fixed and dynamic blocks, every length and both ends of every distance code up to 32768, codes of up to 15 bits, the two incomplete codes, and each corrupt stream with the offset of its error, each fed in one piece and a byte at a time, into all the room and a byte of room at a time; and on the fixtures of `tests/fixtures/deflate/`, which `tools/deflate-fixtures.py` makes with `gzip` -1 to -9 and zlib's filtered, Huffman-only, RLE, fixed and stored modes, the same four ways and between guard pages. `ninja inflate-speed` builds `build/inflate-speed`, which times it on a gzip file, and with `-c` decodes standard input to standard output, as `gzip -dc` does.
+
+`fuzz_inflate`, a target of the hosted lane, holds the decoder to zlib's `inflate` on every stream libFuzzer makes, in pieces of input and room of random sizes and in one piece, with the contract above checked at each step, and `ci/inflate-check.sh`, in CI's `decode` job on x86_64 and arm64, decodes Alpine's minirootfs and the gzip layers of the images `alpine:3.24.4` and `debian:trixie-slim` to the bytes `gzip -dc` gives, each layer's with the SHA-256 its image names as its diff_id, and the minirootfs in at most twice the time `gzip -dc` takes.
+
+{.source}
+Header: `include/lightc/deflate.h`. Source: `src/inflate.c`.
+
+## Building text {#format}
+
+`format.h` builds text from text and values in one call, with no format string. `LC_FORMAT(buf, size, ...)` formats its arguments into a buffer, `LC_PRINT_LINE(fd, ...)` writes them to an fd as one line, and `LC_FORMAT_ADD(&fmt, ...)` adds them to an `lc_format` in progress, as for a list built in a loop. `_Generic` finds each argument's type, and the type how it is formatted, so no format can disagree with its arguments, and a type the table does not name does not compile.
+
+| Argument | Formatted as |
+|---|---|
+| `char *`, `const char *`: a string literal and a `char` array too | its text; `NULL` is `(null)` |
+| `bool` | `true` or `false` |
+| `char` | the character itself |
+| signed and unsigned integers of every width, and enums | decimal |
+| `float`, `double` | as printf's `%f`: six digits after the point, rounded from the double's exact value as glibc rounds, so `0.0078125` is `0.007812` |
+| any other pointer | `0x` and its address in hex |
+
+```c
+char text[64];
+LC_FORMAT(text, sizeof text, "pid ", pid, " exited with ", code);   /* "pid 1234 exited with 0" */
+LC_PRINT_LINE(STDERR, "Error: cannot remove the cgroup ", path, " (errno ", -rc, ")");
+```
+
+A character constant such as `'x'` is an `int` in C, so it formats as `120`: write `"x"` or `(char)'x'`. A comparison is an `int` too, `1` or `0`, and `(bool)(a == b)` gives `true` or `false`. A `uint8_t *` is a pointer, not text. The macros take 1 to 32 arguments, each evaluated once; 33 stop the compile with a static assertion that says so, and a struct or a `long double` stops it at `lc_format_arg_pointer`, with the type in the message.
+
+`LC_FORMAT` gives an `lc_result`: `.value` is the length of the text the buffer holds, without its NUL, which is the length to write, and `.error` is `LC_ERR_NAMETOOLONG` when the text and its NUL did not fit. The text is then cut after `size - 1` bytes, with a NUL still after it, so the buffer always holds a string, and a message need not check. `LC_PRINT_LINE` formats the line in a buffer of `LC_PRINT_LINE_MAX`, 1024 bytes, on the stack, and writes it with one `write`, which a pipe takes whole, so lines from several processes do not mix; a longer line is cut to 1020 bytes and ends in `...` and its newline, with `LC_ERR_NAMETOOLONG`, and a write that fails gives its errno.
+
+`string.h`'s `lc_string_copy(dst, size, src, length)` copies `length` bytes and reads none past them, so `src` needs no NUL, and always ends `dst` with one when `size` is above 0. A text that does not fit is cut to `size - 1` bytes with `LC_ERR_NAMETOOLONG`, and `.value` is always the length `dst` holds, never more. `dst` and `src` may overlap.
+
+```c
+char name[16];
+lc_result r = lc_string_copy(name, sizeof name, field, field_length);
+if (r.error) return r;   /* LC_ERR_NAMETOOLONG: name holds the first 15 bytes */
+```
+
+{.source}
+Headers: `include/lightc/format.h`, `string.h`. Source: `src/format.c`, `src/string.c`.
+
+## Logging {#log}
+
+`log.h` writes leveled lines, `[INFO  tid:1234] message` in text mode or `{"ts":…,"level":"INFO","msg":"message","tid":1234}` in JSON, to fd 2 or to the fd that `lc_log_set_output` gives. Each line goes out in one system call with no lock, so lines of several threads and processes never mix in an `O_APPEND` file, a child can log after fork, and a signal handler can log at any time.
+
+A message is always one line. In text mode each control byte of it, below 0x20 or 0x7f, goes out as `\xNN`, with two lowercase hex digits, and a backslash as `\\`:
+
+| Message, as a C string | Text line |
+|---|---|
+| `"user bob\n[ERROR tid:1] forged"` | `[INFO  tid:1234] user bob\x0a[ERROR tid:1] forged` |
+| `"\x1b[2J"`, which clears a terminal | `[INFO  tid:1234] \x1b[2J` |
+| `"C:\\temp"` | `[INFO  tid:1234] C:\\temp` |
+
+So a newline in a message cannot start a forged line, nor an ESC a terminal's escape sequence, and as `\\` and `\xNN` are the only escapes, the text reads back to the message's bytes. Bytes from 0x80 up, UTF-8's, go out as they are; the C1 controls, U+0080 to U+009F, are not looked for, as `lc_string_has_control` does not look for them. A message with no byte to escape is written from where it is, whatever its length. A line with one is built in a buffer of 1024 bytes on the stack, its prefix and newline among them, and one that does not fit is cut after a whole escape and a whole UTF-8 sequence and ends in `...`, as `LC_PRINT_LINE`'s does. A JSON line escapes as JSON does, `\n`, `\\` and `\u001b`, and is cut to 1024 bytes too, still valid JSON.
+
+`lc_log_reopen(path)` reopens the log once a rotation has renamed it, as logrotate's `postrotate` asks a daemon to with a SIGHUP:
+
+```c
+static void reopen_log(int signo) {
+    (void)signo;
+    (void)lc_log_reopen("/var/log/app.log");   /* on failure the log goes on in the old file */
+}
+
+int32_t fd = (int32_t)lc_kernel_open_file("/var/log/app.log",
+                                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+if (fd < 0) return 1;
+lc_log_set_output(fd);                         /* stderr stays where it was */
+if (lc_signal_handle(LC_SIGHUP, reopen_log).error) return 1;
+```
+
+It opens path with `O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY`, and a file it makes gets mode 0600 less the umask, since a log can hold what not every user of the machine may read; a file that is there, as the one logrotate's `create` makes, keeps its mode. It then dup3s the new fd over the log fd and closes the new one. The log fd keeps its number and its close-on-exec flag and is never closed, so a thread that logs meanwhile never writes to a closed fd, or to one that another open took, and each line goes whole to one file: a `writev` that began before the swap holds the old file until it returns. Only the tail that follows a short write, which a regular file gives only on an error or a signal, can go to the new file. With the default output, fd 2, stderr itself becomes the file, for every write to fd 2 and for the children the program starts. Two threads that reopen at once both succeed, and the log goes on in the file of the swap that ran last.
+
+It returns 0 in `.value`, or in `.error` the errno of the open, such as `LC_ERR_NOENT` or `LC_ERR_ACCES`, `LC_ERR_INTR` when a signal cuts short an open that waits, as one of a FIFO that no reader has opened does, or `LC_ERR_BADF` when the log fd is not open; the log then goes on as it was, and no fd is left open. It takes no lock, allocates nothing and writes no state of the library, so a signal handler and the child of a raw clone can call it.
+
+{.source}
+Header: `include/lightc/log.h`. Source: `src/log.c`. `tests/test_log.c` logs from 4 threads across 100 rotations and finds each line once, whole, in one of the 101 files.
+
+## Math {#math}
+
+`<math.h>` is libc's, so lightc has `math.h`, which declares only `lc_` names. `<float.h>` is the compiler's, and still gives `FLT_MAX`, `FLT_EPSILON` and the rest. lightc has no libm, and nothing in `math.h` needs one.
+
+`lc_isnan(x)`, `lc_isinf(x)`, `lc_isfinite(x)` and `lc_signbit(x)` classify a float or a double as `<math.h>`'s macros of those names do, and give a `bool`. Each is a type-generic macro that calls the function for the type of `x`, such as `lc_float_isnan` or `lc_double_isnan`, so `x` is evaluated once and not converted; any other type does not compile. They test the bits of `x`, which `lc_float_to_bits` and `lc_double_to_bits` give, so the compiler's flags do not change their answers: under `-ffast-math`, GCC folds `__builtin_isnan(x)` to false, and `__builtin_signbit(x)` to `x < 0`, which is false for `-0`, while these still give the class of `x`. clang under `-ffast-math` or `-ffinite-math-only` also takes every float to be finite through a copy of its bits, so there, by `__FINITE_MATH_ONLY__`, the bits pass through an empty `asm` statement first, which stops clang from folding or vectorizing the test. That is checked with GCC and with clang. clang's `-fno-honor-infinities` and `-fno-honor-nans`, given alone, define no macro, and under them clang may still fold `lc_isinf` or `lc_isnan`. What they classify is the value the compiled code made, though, and `-ffast-math` lets the compiler rewrite arithmetic, so an expression that gives a NaN, an infinity or `-0` under IEEE 754 can give another value there.
+
+| Constant | Value |
+|---|---|
+| `LC_INFINITY`, `LC_NAN` | positive infinity and a quiet NaN, as floats, which convert to doubles exactly |
+| `LC_PI`, `LC_PI_F` | π, as a double and as a float |
+| `LC_E`, `LC_E_F` | e |
+| `LC_LN2`, `LC_LN2_F` | ln 2 |
+
+Each constant is correctly rounded to its type: the float forms are literals of their own, not the doubles rounded again.
+
+### Exact functions {#math-exact}
+
+`lc_sqrtf`, `lc_floorf` and the other functions of the table are `<math.h>`'s functions of those names without `lc_`. Each is exact: it gives the correctly rounded result, bit for bit, with C23 Annex F's special values, and the same bits on x86_64 and aarch64. No `errno` is set and no FP flag is read, and the rounding mode is always to nearest, ties to even, as lightc never changes it. A NaN in gives a quiet NaN out, of no particular sign or payload, but `lc_fabsf` and `lc_copysignf` change only the sign bit, of a NaN too.
+
+| Function | Result |
+|---|---|
+| `lc_sqrtf(x)`, `lc_sqrt(x)` | the square root |
+| `lc_floorf(x)`, `lc_ceilf(x)`, `lc_truncf(x)`, and `lc_floor`, `lc_ceil`, `lc_trunc` | `x` rounded down, up, or toward zero, to an integer |
+| `lc_roundf(x)`, `lc_round(x)` | the nearest integer, ties away from zero |
+| `lc_rintf(x)`, `lc_nearbyintf(x)`, `lc_rint(x)`, `lc_nearbyint(x)` | the nearest integer, ties to even |
+| `lc_lrintf(x)` | the nearest `long`, ties to even, saturated |
+| `lc_fmaf(x, y, z)`, `lc_fma(x, y, z)` | `x * y + z`, rounded once |
+| `lc_fminf(x, y)`, `lc_fmaxf(x, y)`, `lc_fmin`, `lc_fmax` | the smaller or the larger; a NaN and a number give the number |
+| `lc_fabsf(x)`, `lc_copysignf(x, y)` | `x` with its sign bit clear, or with the sign bit of `y` |
+| `lc_frexpf(x, &e)` | a fraction of magnitude in [0.5, 1), and in `e` the power of 2 that makes `x` |
+| `lc_ldexpf(x, n)`, `lc_scalbnf(x, n)` | `x` times 2 to the power `n`, rounded once |
+
+Where C leaves the result open, lightc gives the same on both arches: `lc_rintf` and `lc_nearbyintf` are one function; `lc_fminf` of `-0` and `+0`, in either order, is `-0`, and `lc_fmaxf` of them `+0`, and a signalling NaN gives a quiet NaN, as aarch64's `fminnm` and `fmaxnm` do; `lc_lrintf` gives 0 for a NaN, `LONG_MAX` from 2^63 up and `LONG_MIN` below -2^63; `lc_frexpf` stores 0 for ±0, an infinity and a NaN.
+
+Each is `static inline` over the GCC builtin of its name, such as `__builtin_floorf`, so it is one instruction where the target has one, also in a function with a `target("...")` attribute: `sqrtss`, `roundss` with SSE4.1 and `vfmadd` with FMA on x86_64; `fsqrt`, the `frint` instructions, `fmadd`, `fminnm` and `fmaxnm` on aarch64. Elsewhere GCC calls the function of the standard name, such as `floorf`, which `liblightc.a` defines, as it defines `memcpy`, and which no lightc header declares: a program calls the `lc_` names. Baseline x86_64 has no rounding instruction, so there the rounding functions work on the bits, and `fma` multiplies in integers. `lightc.pc`'s Cflags give `-fno-math-errno`, without which GCC adds a call to `sqrtf` for a negative argument of `lc_sqrtf`. clang takes the same builtins, but its fmin and fmax may give either zero of `-0` and `+0`, and the number for a signalling NaN, its frexp, ldexp and scalbn may leave a NaN as it is, and its lrint of a float out of range is no particular value: so under clang `lc_fminf`, `lc_fmaxf`, `lc_fmin`, `lc_fmax`, `lc_frexpf`, `lc_ldexpf` and `lc_scalbnf` call the library's functions of the standard names, and `lc_lrintf` tests the range on aarch64 too. A program built with clang must be built with `-ffreestanding`, as `lightc.pc` gives, or clang may take such a call for one to libm's. Under `-ffast-math`, GCC may rewrite these functions as it rewrites the program's own arithmetic; and when either compiler folds a call on constants, it may take a signalling NaN for a quiet one, or let it through unquieted.
+
+Every source of lightc is built with `-fno-math-errno`, and with `-ffp-contract=off`, so that GCC fuses no multiply and add on aarch64 that it keeps apart on x86_64. `tools/math-sweep.c` compares each function with the host's libm: a float function of one argument over all 2^32 floats, and the others on every float with lists of second arguments, or on random samples. `ninja math-sweep` builds it as `build/math-sweep`; it links libc and libm, so neither `ninja` nor `ninja test` builds it. `tests/test_math_exact.c` checks both forms of each function, the `lc_` one and the standard name, on the hard cases in `tests/data/math_exact_cases.h`, which the tool writes.
+
+### Exponentials and logarithms {#math-exp}
+
+`lc_expf(x)`, `lc_exp2f(x)`, `lc_logf(x)` and `lc_log2f(x)` are `<math.h>`'s `expf`, `exp2f`, `logf` and `log2f`: e and 2 to the power `x`, and the natural and base-2 logarithms of `x`. Each is correctly rounded for every float: it gives the float nearest the exact value, ties to even, so it is within half an ulp, where lightc promises 1 ulp. The special values are C23 Annex F's, and the bits are the same on x86_64 and aarch64. No `errno` is set and no FP flag is read, and the default FP environment is assumed: rounding to nearest, with subnormals kept.
+
+| Function | Special values |
+|---|---|
+| `lc_expf(x)` | 1 for ±0; +infinity from about 88.72; subnormals below about -87.34, and +0 below about -103.97 |
+| `lc_exp2f(x)` | exactly 2^x for an integer `x` from -149 to 127; +infinity from 128, and +0 from -150 down |
+| `lc_logf(x)`, `lc_log2f(x)` | -infinity for ±0, a NaN below 0, +0 for 1 and +infinity for +infinity; `lc_log2f(x)` is exactly `e` for `x` = 2^e |
+
+They are functions of `liblightc.a`, not `static inline`: no target has an instruction for them. So they give the same result whatever the compiler and its flags, `-ffast-math` too, and on constants, which the compiler cannot fold. `liblightc.a` also defines `expf`, `exp2f`, `logf` and `log2f`, the same functions under the standard names, which GCC and clang call for `__builtin_expf` and the like, and which no lightc header declares. Each reduces `x` with a table of 64 entries, evaluates a short polynomial in double, within about 2^-58 of the exact value, and rounds that once to a float.
+
+`tools/math-sweep.c` checks each over all 2^32 floats against the host's float functions, within 1 ulp, as glibc's are not correctly rounded, and with `-r` against the host's `long double` functions, which tell the correctly rounded result. `tests/test_math_exp.c` checks both forms on the hard cases in `tests/data/math_exp_cases.h`, bit for bit: the thresholds, the inputs around 1, and those whose results lie nearest a halfway point between two floats, which `build/math-sweep -h` finds. It also hashes the results of 2^18 floats spread over all of them, and compares the hash with the sweep's on x86_64.
+
+### Sines and cosines {#math-trig}
+
+`lc_sinf(x)` and `lc_cosf(x)` are `<math.h>`'s `sinf` and `cosf`, of `x` in radians, and `lc_sincosf(x, &s, &c)` stores both, as the `sincosf` of GNU libcs does, with the bits of `lc_sinf(x)` and `lc_cosf(x)`. Each is correctly rounded for every float, as the exponentials are, so within half an ulp, where lightc promises 1 ulp. `x` is reduced by multiples of 2π with enough bits of π for every float, so a huge `x` is as correctly rounded as a small one, also the floats nearest a multiple of π/2, whose sine or cosine is nearest 0. The bits are the same on x86_64 and aarch64; no `errno` is set and no FP flag is read, and the default FP environment is assumed.
+
+| Function | Special values |
+|---|---|
+| `lc_sinf(x)` | `x` itself, `-0` for `-0`, for every `x` of magnitude up to 0x1.d12edp-12, about 0.000444 |
+| `lc_cosf(x)` | 1 for every `x` of magnitude up to 2^-12, ±0 among them |
+| `lc_sincosf(x, &s, &c)` | `lc_sinf(x)` in `s` and `lc_cosf(x)` in `c` |
+
+Each gives a NaN for an infinity, and a quiet NaN for a NaN. They are functions of `liblightc.a`, as the exponentials are, and `liblightc.a` also defines `sinf`, `cosf` and `sincosf`, the same functions under the standard names, which no lightc header declares: GCC and clang call `sinf` for `__builtin_sinf`, and at `-O2` both join a sine and a cosine of the same argument into one call of `sincosf`, which is why `lc_sincosf` takes `sincosf`'s pointers. Each multiplies the float's significand by 128/(2π) in integers, which gives the multiple of 2π/128 nearest `x` and the rest, |r| at most π/128, to about 80 bits; then a table of sin(2πk/128) and the Taylor series of sin r and cos r give the result in double, within about 2^-61 of the exact value, which is rounded once to a float.
+
+`tools/math-sweep.c` checks `sinf` and `cosf` over all 2^32 floats against the host's float functions, within 1 ulp, and with `-r` against the host's `long double` functions; it checks `sincosf` over all 2^32 floats against the host's `sincosf`, and against the bits of `sinf` and `cosf`, which it must give. `tests/test_math_trig.c` checks both forms of `sinf` and `cosf` bit for bit on the hard cases in `tests/data/math_trig_cases.h`, and both forms of `sincosf` on the same cases: huge arguments, the floats nearest a multiple of π/2, the edges of the small arguments, and those whose results lie nearest a halfway point between two floats. It also hashes the results of 2^18 floats of each function, and compares the hashes with the sweep's on x86_64.
+
+### Hyperbolic tangent, error function and powers {#math-hyp}
+
+`lc_tanhf(x)`, `lc_erff(x)`, `lc_powf(x, y)`, `lc_log1pf(x)` and `lc_expm1f(x)` are `<math.h>`'s `tanhf`, `erff`, `powf`, `log1pf` and `expm1f`: the hyperbolic tangent and the error function of `x`, `x` to the power `y`, the natural logarithm of 1 + `x`, and e^x - 1, the last two accurate where 1 + `x` and e^x are near 1. `lc_tanhf`, `lc_erff`, `lc_log1pf` and `lc_expm1f` are correctly rounded for every float, as the exponentials are. `lc_powf` is within 1 ulp: its error is below 2^-51 of the result, so it is within half an ulp and 2^-27 of one, and it is correctly rounded on each of the 2^32 random pairs the sweep draws, and for each pair whose exact power is halfway between two floats, such as (1 + 2^-12)^2 or 66049^1.5, which goes to the even one. lightc promises 2 ulp for each. The special values are C23 Annex F's, and the bits are the same on x86_64 and aarch64. No `errno` is set and no FP flag is read, and the default FP environment is assumed: rounding to nearest, with subnormals kept.
+
+| Function | Special values |
+|---|---|
+| `lc_tanhf(x)` | odd; `x` itself within 2^-12 of 0; ±1 from about ±9.011 outward, and for ±infinity |
+| `lc_erff(x)` | odd; ±0 for ±0; ±1 from about ±3.919 outward, and for ±infinity |
+| `lc_log1pf(x)` | `x` itself within 2^-25 of 0; -infinity for -1, and a NaN below -1; +infinity for +infinity |
+| `lc_expm1f(x)` | `x` itself within 2^-25 of 0; -1 from about -17.33 down, and for -infinity; +infinity from about 88.72 |
+| `lc_powf(x, y)` | 1 for `y` = ±0 and for `x` = 1, whatever the other, a quiet NaN too, but a quiet NaN for a signalling one, as IEEE 754 has it; 1 for `x` = -1 and `y` = ±infinity; for `x` = ±0 or ±infinity, ±0 or ±infinity by the signs, with the sign of `x` when `y` is an odd integer; for `y` = ±infinity, +infinity or +0 as the magnitude of `x` is above or below 1, the other way round for -infinity; a NaN for `x` below 0 and `y` not an integer, and the sign of `x` for `y` an odd one |
+
+They are functions of `liblightc.a`, as the exponentials are, and `liblightc.a` also defines `tanhf`, `erff`, `powf`, `log1pf` and `expm1f`, which GCC and clang call for `__builtin_tanhf` and the like. `lc_expm1f` reduces `x` with the exponentials' table and keeps e^x - 1 as a sum of two doubles, with each product that would lose bits made exact by cutting a factor to 26 or 27 bits; `lc_tanhf` divides e^2x - 1 by e^2x + 1 in that precision; `lc_log1pf` reduces 1 + `x` with the logarithms' table without rounding it to a float; `lc_erff` is a polynomial of degree 5 in x^2 below 1/8, and of degree 10 on each of the 31 intervals of width 1/8 from there to 4; and `lc_powf` is e^(y ln x), with the logarithm and the product each a sum of two doubles, or, for an integer `y` up to 27 whose power of `x` fits a double, that power, rounded once, and so for `y` a multiple of 1/4 when `x` has an exact square or fourth root, the only other pairs whose power can be halfway between two floats; for `y` = 1/2 it is the square root. Each rounds its sum once to a float.
+
+`tools/math-sweep.c` checks the four functions of one float over all 2^32 floats against the host's, within 2 ulp, and with `-r` against the host's `long double` functions; glibc 2.41's float functions are correctly rounded for these four, so lightc's give their bits. It checks `powf`, of its kind `F_FFR`, on 2^32 random pairs drawn to reach its hard regions: results near the overflow and underflow thresholds and subnormal ones, `x` near 1 with large `y`, negative `x` with odd and even integers `y`, small integer powers of `x` of few bits, and special values; `-e` takes pairs spread over the floats instead. `tests/test_math_hyp.c` checks both forms on the hard cases in `tests/data/math_hyp_cases.h`, bit for bit but within 1 ulp for `powf`, and hashes 2^18 results of each, which it compares with the sweep's on x86_64.
+
+{.source}
+Header `include/lightc/math.h`, whose functions are each `static inline` but for the exponentials and logarithms, the sines and the cosines, and the functions of `src/math_hyp.c`; the standard names in `src/math_exact.c`, the exponentials and logarithms in `src/math_exp.c`, the sines and cosines in `src/math_trig.c`, and `tanhf`, `erff`, `powf`, `log1pf` and `expm1f` in `src/math_hyp.c`, which builds on the tables and reductions of `src/math_exp.c` through `src/math_internal.h`. `tests/test_math.c` is built twice, as `test_math` and, with `-O3 -ffast-math`, as `test_math_fast`; `tests/test_math_builtins.c` four times, at `-O0` and `-O2`, with and without `-fno-math-errno`.
+
+## 16-bit floats and popcount {#f16}
+
+A program on lightc can use `_Float16` and `__bf16`, as GCC and clang give them, and `__builtin_popcount`, `__builtin_popcountl` and `__builtin_popcountll`, with no header of lightc's. Where the target has no instruction for a conversion or a count, the compiler calls a helper of libgcc's, and a lightc link takes no libgcc, so `liblightc.a` defines these helpers, under libgcc's names and with its signatures, as it defines `memcpy`. No lightc header declares them, and a program never calls them by name.
+
+| Helper | What it does | Called |
+|---|---|---|
+| `__extendhfsf2`, `__truncsfhf2` | `_Float16` to `float`, and back | by GCC and clang on x86_64 without F16C; aarch64's `fcvt` converts |
+| `__extendhfdf2`, `__truncdfhf2` | `_Float16` to `double`, and back | by GCC on x86_64, and `__truncdfhf2` by clang; GCC converts an `int` to a `_Float16` through a `double` |
+| `__extendbfsf2`, `__truncsfbf2` | `__bf16` to `float`, and back | by GCC on both arches, and `__truncsfbf2` by clang on x86_64 |
+| `__truncdfbf2`, `__trunchfbf2` | `double` and `_Float16` to `__bf16` | by GCC on both arches, and `__truncdfbf2` by clang on x86_64; an `int` goes through a `double` |
+| `__popcountdi2` | the bits set in 64 bits | by GCC for each of the three builtins on x86_64 without POPCNT, and on aarch64 under `-mgeneral-regs-only` |
+| `__popcountsi2` | the bits set in 32 bits | libgcc's name on 32-bit targets, which GCC calls on neither arch |
+
+Each conversion gives what IEEE 754 gives in the default rounding mode, as F16C's `vcvtps2ph` and `vcvtph2ps` and aarch64's `fcvt` and `bfcvt` do. A narrowing rounds once, to nearest with ties to even, a `double` directly and not through a `float`, which would round twice; a value half a unit beyond the largest finite one or more is an infinity; a result too small for the smallest subnormal is a zero, and no subnormal is flushed, in either direction. Each zero keeps its sign. A NaN gives a quiet NaN of its sign whose payload is the top bits of its own fraction, so a quiet NaN converts to a wider type and back to its own bits, and a signalling one comes back quiet. The helpers work on the bits, so they round to nearest whatever the rounding mode, and raise no FP flag, where libgcc's honour the mode and raise flags. GCC takes a signalling NaN for a quiet one unless `-fsignaling-nans`: it may fold a conversion and its inverse to nothing, and it converts a `__bf16` to a `float` with a shift in some places, as clang always does, which keeps a signalling NaN signalling.
+
+clang 18 compiles a cast of a `_Float16` to `__bf16`, `(__bf16)h`, as a copy of its bits, a bug of clang's that clang 21 does not have: there, go through a `float`, `(__bf16)(float)h`, which rounds once, as a `float` holds every `_Float16` exactly.
+
+`liblightc.a` has no other helper of libgcc's: `long double` arithmetic on aarch64, where it is binary128, `__int128` division, the shifts of an `__int128` that GCC makes calls of at `-Os` on aarch64, and `__builtin_parity` under `-mgeneral-regs-only` on aarch64 still fail the link.
+
+`tests/test_compiler_rt.c` converts every one of the 65,536 patterns of each type to `float` and to `double` and back, and floats and doubles on every exponent and around every tie, against a reference written from the definition and, where the CPU has them, against F16C, `fcvt` and `bfcvt`; it counts bits against a count of one bit at a time. It calls the helpers by name and through the conversions and builtins of the language, so it links only if `liblightc.a` defines each one. configure checks with every build, through `tools/math-objects.sh`, that the object of the helpers calls none of them, which a conversion written in C there would.
+
+{.source}
+Source: `src/compiler_rt.c`.
+
+## Random bytes {#random}
+
+`random.h` draws from the kernel's pool with `getrandom`, for what must not be guessed: temporary names, hash seeds, keys and nonces. lightc keeps no random state of its own, so there is nothing to seed, and a fork copies nothing that two processes would then share. Both functions are `[[nodiscard]]` and return an `lc_result` whose `value` is 0.
+
+| Function | Result |
+|---|---|
+| `lc_random_bytes(buf, len)` | `len` random bytes at `buf`. It calls `getrandom` with flags 0 until every byte is written: a call that a signal cuts short, or that writes the 33,554,431 bytes that kernels as old as 5.10 write at most, goes on from where it stopped, and one that fails with `EINTR` is made again |
+| `lc_random_hex(buf, size)` | `size` random hex digits at `buf`, `0` to `9` and `a` to `f`, each 4 bits from `lc_random_bytes`, and no NUL |
+
+Only a call made before the kernel's pool is first initialized, early in boot, waits. When `getrandom` fails, its error comes back, and nothing else is tried: `LC_ERR_PERM` or `LC_ERR_NOSYS` where a seccomp filter refuses the call, `LC_ERR_FAULT` for a buffer the kernel cannot write. A length of 0 makes no system call. Neither function touches any state of the library, so a signal handler and the child of a raw clone can call them.
+
+```c
+char name[4 + 12 + 1] = "run-";
+lc_result r = lc_random_hex(name + 4, 12);
+if (r.error) return r;   /* LC_ERR_PERM or LC_ERR_NOSYS under a filter */
+name[16] = '\0';
+```
+
+`lc_kernel_get_random(buf, len, flags)` of `syscall.h` is the system call itself, with `LC_GRND_NONBLOCK`, which fails with `-EAGAIN` rather than wait for the pool, and `LC_GRND_INSECURE`, which never waits; it returns how many bytes it wrote, which can be fewer than `len`.
+
+{.source}
+Header: `include/lightc/random.h`. Source: `src/random.c`.
+
+## CPU features {#cpu}
+
+lightc builds for baseline x86-64 and armv8-a, and runs no IFUNC resolver, so a program that wants AVX2 or dot products compiles each kernel with `__attribute__((target(...)))` and picks one through a function pointer, once, by `lc_cpu_features()` of `cpu.h`. It gives a set of `LC_CPU_X86_*` and `LC_CPU_AARCH64_*` bits, named as Linux names them in `/proc/cpuinfo`, and the same set at every call for the life of the process.
+
+| Arch | Features | Read from |
+|---|---|---|
+| x86_64 | SSE3, SSSE3, SSE4_1, SSE4_2, POPCNT, AVX, AVX2, FMA, F16C, BMI2; AVX512F, AVX512BW, AVX512DQ, AVX512VL, AVX512_VNNI, AVX512_BF16, AVX512_FP16, AVX_VNNI; AMX_TILE, AMX_INT8, AMX_BF16; ERMS, FSRM | `cpuid` leaves 1, 7 (subleaves 0 and 1), 0xD and 0x80000001, and XCR0 by `xgetbv` |
+| aarch64 | FP, ASIMD, FPHP, ASIMDHP, ASIMDDP, ASIMDFHM, I8MM, BF16, SVE, SVE2, SME | `AT_HWCAP` and `AT_HWCAP2`, as `lc_auxv_get` keeps them |
+
+A feature whose registers the kernel must save counts only when XCR0 shows it saves them: bits 1 and 2 for AVX and what builds on it, 5 to 7 for AVX-512, 17 and 18 for AMX, so a VM that hides the AVX-512 state hides AVX-512. A feature also counts only with what it needs, by the table in `<lightc/cpu.h>`: no AVX2 without AVX, no SVE2 without SVE. `lc_cpu_x86_64_level()` gives the x86-64 psABI's level of the set, 1 to 4 for x86-64 to x86-64-v4, and 0 on aarch64; `LC_CPU_X86_64_V2_FEATURES` to `_V4_FEATURES` are the bits each level adds.
+
+```c
+static void (*dot)(const float *, const float *, float *, size_t) = dot_sse2;
+
+int main(void) {
+    /* A run that tests the baseline kernels takes the rest out before the first read. */
+    if (force_baseline && lc_cpu_features_disable(LC_CPU_ALL).error) return 1;
+    lc_cpu_feature_set cpu = lc_cpu_features();
+    if ((cpu & LC_CPU_X86_AVX2) && (cpu & LC_CPU_X86_FMA)) dot = dot_avx2;
+    ...
+}
+```
+
+The first call of `lc_cpu_features` or `lc_cpu_x86_64_level`, in any thread, works the set out and fixes it, with one compare-and-swap; threads that race for it all get what was published. `lc_cpu_features_disable(features)` takes features out before that, with every feature that needs one of them, so that CI can run each tier of a program's kernels on one machine: it never adds one, the level follows, and once the set is fixed it fails with `LC_ERR_BUSY` and changes nothing. lightc reads no environment variable for it; a program that wants one reads its own and calls it first thing in `main`. None of them makes a system call, takes a lock, allocates or reads the thread pointer, so a signal handler and the child of a raw clone can call them; a child of `fork` gets the parent's set, or the features taken out so far.
+
+The bits say what the CPU and the kernel allow, not all a kernel needs: AMX's tile data also needs the process to ask Linux for it with `arch_prctl(ARCH_REQ_XCOMP_PERM)`, and SVE and SME code reads its vector length with `prctl`.
+
+### The CPUs a thread may run on {#cpu-count}
+
+`lc_cpu_count_available()` counts the CPUs the calling thread may run on, the bits of its affinity mask, which is how many workers a program sizes its pool to. `taskset` sets that mask, and a cgroup's cpuset, as `docker run --cpuset-cpus` makes one, narrows it, so under `taskset -c 0,2` the count is 2 on any machine; it counts only CPUs that are online. A CPU quota, as `cpu.max` or `docker run --cpus` sets, leaves the mask as it is, and the count with it, and SMT siblings count as two. A thread or process starts with the mask of the thread that made it, and each call asks the kernel again, so a mask changed since counts as it is now.
+
+```c
+lc_result cpus = lc_cpu_count_available();
+int64_t workers = cpus.error ? 1 : cpus.value;
+```
+
+It returns the count, at least 1, in `.value`, or the errno of `sched_getaffinity` in `.error`, as a seccomp filter or a security module that refuses the call gives one, with `LC_ERR_IO` for an answer with no CPU in it. It passes a mask of 1024 bytes on its stack, 8192 CPUs, the most `CONFIG_NR_CPUS` allows on x86_64 and arm64; a kernel built for more refuses that with `EINVAL`, and then it doubles the mask in memory it maps, up to 64 KiB, and unmaps it. It makes no other system call, takes no lock, keeps no state and never reads the thread pointer, so a signal handler and the child of a raw clone can call it.
+
+The system calls are in `syscall.h`: `lc_kernel_sched_getaffinity(pid, len, mask)` and `lc_kernel_sched_setaffinity(pid, len, mask)` read and set the mask of a thread by its id, 0 for the caller's own, as words of 64 CPUs each, CPU `n` in bit `n % 64` of `mask[n / 64]`, with `len` in bytes, a multiple of 8, as qemu-user takes no other size; and `lc_kernel_getcpu(&cpu, &node, NULL)` gives the CPU the thread runs on and its NUMA node, which may change at once unless the mask holds one CPU.
+
+{.source}
+Header: `include/lightc/cpu.h`. Source: `src/cpu.c`. `tests/test_cpu.c` compares the set with `/proc/cpuinfo`, runs an instruction of each feature it has, and takes each tier out; `LIGHTC_TEST_CPU_DISABLE` runs the whole suite with features taken out in `main`. It compares the count with the `Cpus_allowed` line of `/proc/self/status`, sets its own mask to two CPUs and counts 2, and stands in for a kernel built for more than 8192 CPUs with a seccomp filter.
+
+## Intrinsics headers {#intrinsics}
+
+A program on lightc can include the compiler's intrinsics headers, `<immintrin.h>`, `<x86intrin.h>` and `<cpuid.h>` on x86_64 and `<arm_neon.h>` on aarch64, also under `-nostdinc`. Of these, only GCC's `<immintrin.h>` reaches a header of the C library: its `<xmmintrin.h>` includes `<mm_malloc.h>`, and GCC's `mm_malloc.h` writes `_mm_malloc` and `_mm_free` on `malloc`, `posix_memalign` and `free`, so it includes `<stdlib.h>`. clang's `<xmmintrin.h>` includes its `mm_malloc.h` only in a hosted build, and `-ffreestanding` makes the build freestanding.
+
+So `ninja install` puts a `mm_malloc.h` of lightc's in `include/lightc/compat/`, and `lightc.pc`'s Cflags pass that directory with `-I`. A compiler searches every `-I` directory before any `-isystem` one, and before its own, so lightc's is found first whichever order the flags come in, as here:
+
+```sh
+cc -nostdinc -isystem $(cc -print-file-name=include) $(pkg-config --cflags lightc) \
+    kernels.c $(pkg-config --libs lightc) -o kernels
+```
+
+It includes nothing, and it marks itself a system header, as the compiler's is, so the program's warnings do not reach it. A directory passed with `-isystem` would not do: those are searched in the order given, so after `-isystem $(cc -print-file-name=include)` GCC would find its own `mm_malloc.h` first. No compiler searches `include/lightc/compat/` unless told to, so only a program built with lightc's flags gets lightc's `mm_malloc.h`. A program built against a lightc tree in place, not an install, passes the tree's `include/compat/` with `-I` itself.
+
+lightc's heap has no aligned allocation yet, so `_mm_malloc` and `_mm_free` are declared unavailable: a program that names either fails to compile, with a message that points to `lc_arena_allocate_aligned` of `memory.h`, which gives memory at any power-of-two alignment. They are to be defined on the heap once it allocates at an alignment.
+
+`<cpuid.h>` includes nothing, and `<arm_neon.h>` includes `<stdint.h>`, which is the compiler's own under `-ffreestanding`, as the Cflags give; without it, GCC's `<stdint.h>` includes the C library's. Neither needs anything of lightc's.
+
+{.source}
+Header: `include/compat/mm_malloc.h`, installed as `include/lightc/compat/mm_malloc.h`. `ci/consumer.sh` builds a program that includes these headers against an install, under `-nostdinc` with the flags in either order and with `-Wpedantic -Werror`, and runs it; with the Cflags alone it must reach no header but the compiler's and lightc's. CI runs it with GCC 13, GCC 14 and clang 18, on x86_64 and on arm64.
+
+## Clocks in milliseconds and a process's start time {#proc}
+
+`time.h` reads two clocks in whole milliseconds, for a program that keeps its timeouts so. Both count from boot, and setting the wall clock moves neither.
+
+| Function | Clock |
+|---|---|
+| `lc_time_monotonic_ms()` | `CLOCK_MONOTONIC`, which stops while the machine is suspended: for a wait on work of this machine, as `lc_poll`'s deadlines are |
+| `lc_time_boottime_ms()` | `CLOCK_BOOTTIME`, the same plus the time spent suspended, so it runs ahead of the monotonic clock after a suspend: for a lifetime that a suspend must not stretch, such as a time to live |
+
+Each returns an `int64_t`, which never wraps, and 0 when its clock cannot be read, as `lc_time_now_ns` does: neither fails on the kernels lightc runs on, but a seccomp filter can refuse `clock_gettime`. `LC_CLOCK_BOOTTIME` of `syscall.h` names the boot clock for `lc_time_now_ns` and `lc_timer_fd_create`.
+
+`process.h` reads a process's files in `/proc`:
+
+| Function | Result |
+|---|---|
+| `lc_proc_path(buf, size, pid, name)` | `/proc/<pid>/<name>`, or `/proc/self/<name>` for pid 0, with `name` joined as `lc_path_join` joins, so `"stat"` and `"/stat"` are one; a `NULL` name gives the directory. It never cuts a path that does not fit, and gives `LC_ERR_NAMETOOLONG` with the length it needs, as `path.h` does |
+| `lc_process_start_time(pid)` | field 22 of `/proc/<pid>/stat`, when the process started, in clock ticks of `CLOCK_BOOTTIME` since boot: `lc_auxv_get(LC_AT_CLKTCK)` a second, 100 on x86_64 and aarch64. The fields are counted from the last `)` of the line, as a process can name itself `a) (b`; `LC_ERR_SRCH` once the process is reaped, and `LC_ERR_BADMSG` for a line it cannot read |
+
+A pid is free again once its process is reaped, so a pid alone does not tell one process from a later one that took it. A pid and its start time do:
+
+```c
+lc_result then = lc_process_start_time(pid);   /* kept with pid */
+...
+lc_result now = lc_process_start_time(pid);
+bool same = now.error == 0 && then.error == 0 && now.value == then.value;
+```
+
+A process that has ended but is not yet reaped keeps its start time. Neither function allocates or touches any state of the library, so a signal handler and the child of a raw clone can call both. [Contracts](contracts.html#proc) gives the rules each is held to.
+
+{.source}
+Headers: `include/lightc/time.h`, `process.h`. Source: `src/time.c`, `src/proc.c`.

@@ -4,6 +4,7 @@
 #include <lightc/syscall.h>
 #include <lightc/string.h>
 #include <lightc/print.h>
+#include <lightc/format.h>
 #include <lightc/memory.h>
 
 #include "checks.h"
@@ -62,11 +63,7 @@ int main(int argc, char **argv, char **envp) {
     say_pass_fail(used > 0 && used + remaining == arena.capacity);
 
     /* Print actual numbers */
-    lc_print_string(STDOUT, S("  used: "));
-    lc_print_unsigned(STDOUT, used);
-    lc_print_string(STDOUT, S(" remaining: "));
-    lc_print_unsigned(STDOUT, remaining);
-    lc_print_newline(STDOUT);
+    LC_PRINT_LINE(STDOUT, "  used: ", used, " remaining: ", remaining);
 
     /* --- Arena reset --- */
     lc_print_string(STDOUT, S("arena_reset"));
@@ -79,8 +76,7 @@ int main(int argc, char **argv, char **envp) {
     char *msg = lc_arena_allocate(&arena, 32);
     const char hello[] = "arena reuse works!";
     lc_bytes_copy(msg, hello, sizeof(hello));
-    lc_print_string(STDOUT, S("  "));
-    lc_print_line(STDOUT, msg, lc_string_length(msg));
+    LC_PRINT_LINE(STDOUT, "  ", msg);
     say_pass_fail(lc_string_equal(msg, sizeof(hello) - 1, hello, sizeof(hello) - 1));
 
     /* --- Allocation failure (request more than remaining) --- */

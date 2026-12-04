@@ -10,6 +10,18 @@
  * slots as they were, and lc_tls_get gave it the dead thread's values. The
  * slots are now cleared when a thread takes a local over.
  *
+ * A thread of lc_thread_create now gives its local back when its function
+ * returns (HEAP-thread-exit-leak), so only a thread that ends itself with
+ * its own SYS_exit leaves a local behind for a thread of its id to take
+ * over. The marked threads end so, which keeps this test on the takeover.
+ *
+ * Since then the table is gone: each thread's slots and heap state are in
+ * its control block (src/tcb.h), which lc_thread_create makes new at the
+ * top of each thread's stack, and the join gives back what a thread that
+ * made its own SYS_exit left there. No thread takes another's over, by its
+ * id or otherwise, and the test keeps checking that one that gets a dead
+ * thread's id starts with the slot NULL.
+ *
  * MARKED threads each set a key to a value of their own and exit. Probe
  * threads then run one at a time, each joined before the next starts,
  * until the kernel's thread ids have wrapped round and WANTED probes got
@@ -49,12 +61,14 @@ static lc_tls_key key;
 static report marked[MARKED];
 static uint8_t is_marked[PID_MAX_LIMIT / 8];   /* one bit per thread id */
 
-/* Sets the key to this thread's own report, a value no other thread sets. */
+/* Sets the key to this thread's own report, a value no other thread sets,
+ * and ends the thread with SYS_exit, which leaves its local in the table. */
 static int32_t marker(void *arg) {
     report *r = arg;
     r->tid = lc_kernel_get_thread_id();
     r->found = lc_tls_get(key);
     lc_tls_set(key, r);
+    (void)lc_syscall1(SYS_exit, 0);
     return 0;
 }
 
@@ -153,6 +167,7 @@ static void test_reused_tid_starts_with_empty_tls(void) {
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
-    TEST_RUN(test_reused_tid_starts_with_empty_tls);
+    /* A limit past the test's own bound: under qemu-user it takes 30 s. */
+    TEST_RUN_TIMEOUT(test_reused_tid_starts_with_empty_tls, TIME_LIMIT_MS + 30000);
     return test_main();
 }

@@ -236,8 +236,10 @@ int main(int argc, char **argv, char **envp) {
     }
     ok = allocated == RECLAIM_COUNT;
     /* Free all. Each page that empties goes back to the OS through
-     * madvise, except one per size class, which the heap keeps for the
-     * next allocation. */
+     * madvise, but for the head page of its size class, which the heap
+     * keeps for the next allocation, and up to two more, which it keeps
+     * in the class's reserve until 4096 allocations and frees have passed
+     * without reusing them. */
     lc_heap_stats before, after;
     lc_heap_get_stats(&before);
     for (int i = 0; i < allocated; i++) lc_heap_free(rptrs[i]);

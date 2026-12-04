@@ -91,16 +91,10 @@ static bool test_echo(void) {
     bool ok = (!lc_is_err(rr) && rr.value == (int64_t)(sizeof(msg) - 1) &&
                lc_string_equal(buf, (size_t)rr.value, msg, sizeof(msg) - 1));
 
-    /* Stop the server */
+    /* Stop the server. The loop is blocked in io_uring_enter, waiting for a
+     * completion: the stop writes the loop's eventfd, whose read the loop
+     * keeps in flight, and that ends the wait. */
     lio_loop_stop(loop);
-
-    /*
-     * The event loop might be blocked in io_uring_enter (waiting for CQEs).
-     * Connect briefly to trigger an accept completion and unblock it.
-     */
-    r = lc_socket_connect_to(127, 0, 0, 1, TEST_PORT);
-    if (!lc_is_err(r)) lc_socket_close((int32_t)r.value);
-
     lc_thread_join(&t);
     lio_loop_destroy(loop);
 
@@ -174,9 +168,6 @@ static bool test_concurrent(void) {
 
     /* Stop server */
     lio_loop_stop(loop);
-    lc_result wr = lc_socket_connect_to(127, 0, 0, 1, port);
-    if (!lc_is_err(wr)) lc_socket_close((int32_t)wr.value);
-
     lc_thread_join(&server);
     lio_loop_destroy(loop);
 
@@ -187,14 +178,19 @@ static bool test_concurrent(void) {
  * Test: multi-threaded server (4 worker threads)
  * ======================================================================== */
 
+#define MT_WORKERS 4
+
 typedef struct {
     lio_loop *loop;
     uint16_t port;
+    lc_result result;            /* what lio_loop_run_threaded returned */
+    _Atomic(int32_t) returned;   /* 1 once it has */
 } threaded_server_args;
 
 static int32_t threaded_server_thread(void *arg) {
     threaded_server_args *a = (threaded_server_args *)arg;
-    lio_loop_run_threaded(a->loop, 4);
+    a->result = lio_loop_run_threaded(a->loop, MT_WORKERS);
+    atomic_store(&a->returned, 1);
     return 0;
 }
 
@@ -244,6 +240,15 @@ static bool test_threaded(void) {
 
     lc_time_sleep_milliseconds(100);
 
+    /* It returns at once only when no worker started: then nothing would
+     * accept the clients below, which would wait for ever. */
+    if (atomic_load(&sargs.returned)) {
+        lc_print_line(STDERR, S("  FAIL: lio_loop_run_threaded started no worker"));
+        lc_thread_join(&server);
+        lio_loop_destroy(loop);
+        return false;
+    }
+
     /* Launch 8 concurrent client threads */
     #define MT_CLIENTS 8
     lc_thread clients[MT_CLIENTS];
@@ -259,14 +264,14 @@ static bool test_threaded(void) {
 
     bool ok = (atomic_load(&mt_clients_passed) == MT_CLIENTS);
 
-    /* Stop server */
+    /* Stop server: lio_loop_run_threaded stops each worker, and returns
+     * once it has joined them. */
     lio_loop_stop(loop);
-    lc_time_sleep_milliseconds(200);
-
     lc_thread_join(&server);
     lio_loop_destroy(loop);
 
-    return ok;
+    /* Every worker started, and the call says so. */
+    return ok && lc_is_ok(sargs.result) && sargs.result.value == MT_WORKERS;
 }
 
 /* ========================================================================

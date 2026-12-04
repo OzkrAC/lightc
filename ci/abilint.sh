@@ -18,6 +18,16 @@
 #           Any other lc_syscallN that is not a call whose first argument is
 #           a SYS_ name followed by "," or ")" fails, as the lint cannot
 #           tell which syscall it makes.
+#
+#           The faultinject build renames the assembly's lc_syscall0 to 6
+#           lc_fault_raw_syscall0 to 6, and src/fault.c defines lc_syscall0
+#           to 6 as shims that check the fault rules, then pass their nr on
+#           to those. The shims' definitions, "lc_syscallN(int64_t nr, ...)",
+#           are left out as the prototypes are, and the calls of the shims
+#           are checked as any other. A call of an lc_fault_raw_ function
+#           makes a system call that no fault rule checks, with whatever nr
+#           it is given, so any lc_fault_raw_ name outside src/fault.c
+#           fails.
 #   macros  Each macro that a header under include/ or src/ defines is named
 #           in exactly one of the lists of tests/abi_check.c: those it
 #           compares with the UAPI value (UAPI_CONSTANTS,
@@ -26,9 +36,11 @@
 #           no such check. So a new constant fails here until it gets a
 #           check or a reason. Include guards, an #ifndef NAME and a
 #           #define NAME with no value on the next line, are left out, and
-#           so are the syscall_nr.h files under include/lightc/arch/:
-#           tools/gensyscalls.sh generates them from syscalls.def, and
-#           abi_check.c checks each SYS_* they define. Each name in those
+#           so are the syscall_nr.h files under include/lightc/arch/ and
+#           <lightc/syscall_table.h>: tools/gensyscalls.sh generates them
+#           from syscalls.def, and abi_check.c checks each SYS_* and
+#           LC_SYS_* they define, and the AUDIT_ARCH_* of syscall_table.h
+#           and the macros they are made of. Each name in those
 #           lists must be a macro of those headers, and each name that
 #           abi_check.c captures under its own name (UAPI_CONSTANTS,
 #           UAPI_CONSTANTS_X86_64, UAPI_FUNCTIONS) must be #undef'd there,
@@ -62,7 +74,8 @@ done
 
 # The C sources and the headers, in a stable order. No path has a space.
 sources=$(find include src tests examples bench -name '*.[ch]' 2>/dev/null | sort)
-headers=$(find include src -name '*.h' ! -path 'include/lightc/arch/*/syscall_nr.h' 2>/dev/null | sort)
+headers=$(find include src -name '*.h' ! -path 'include/lightc/arch/*/syscall_nr.h' \
+    ! -path 'include/lightc/syscall_table.h' 2>/dev/null | sort)
 
 # strip(line) returns the line without its comments and with each string or
 # character literal emptied, so that what is left is code. A comment that
@@ -197,6 +210,23 @@ function scan(    rest, line, pre, prev, n, s, ident, c, where, name, found, nou
         }
     }
     files_with_calls += found
+    raw_names_in_text()
+}
+
+# The lc_fault_raw_ names in text, the stripped lines of file, each of which
+# fails outside src/fault.c. They are counted apart from the calls.
+function raw_names_in_text(    rest, line, pre) {
+    if (file == "src/fault.c")
+        return
+    rest = text
+    line = 1
+    while (match(rest, /lc_fault_raw_[A-Za-z0-9_]*/)) {
+        pre = substr(rest, 1, RSTART - 1)
+        line += gsub(/\n/, "", pre)
+        print "FAIL: " file ":" line ": " substr(rest, RSTART, RLENGTH) " is named outside src/fault.c: it makes a system call that no fault rule checks, so only the shims there may call it"
+        raw_names++
+        rest = substr(rest, RSTART + RLENGTH)
+    }
 }
 
 END {
@@ -208,7 +238,9 @@ END {
     } else {
         print "arity: " failures " of the " calls " lc_syscallN calls in " files_with_calls " files failed"
     }
-    exit (failures > 0 ? 1 : 0)
+    if (raw_names > 0)
+        print "arity: " raw_names " lc_fault_raw_ names outside src/fault.c"
+    exit (failures + raw_names > 0 ? 1 : 0)
 }
 '
 

@@ -7,7 +7,21 @@
 #   ./configure debug        — debug symbols, no optimization
 #   ./configure tiny         — minimal binary size, stripped
 #   ./configure ubsan        — undefined behavior traps, debug symbols
+#   ./configure faultinject  — system call fault injection and chaos points,
+#                              for tests (see <lightc/fault.h>)
+#   ./configure hosted       — the fuzz targets of tests/fuzz/, built with
+#                              clang against glibc, under ASan, UBSan and
+#                              libFuzzer (see "The hosted lane" below)
 #   ./configure clean        — remove build artifacts
+#
+# A mode may be given --pie or --no-pie, before or after it, as in
+# ./configure release --pie: --pie links every program as a static PIE
+# (-static-pie, with lightc-pie.ld or lightc-tiny-pie.ld), which the
+# kernel loads at a random base and which relocates itself at its entry,
+# _start_pie (src/reloc.c), and --no-pie as a static executable at a
+# fixed address (-static -no-pie, with lightc.ld or lightc-tiny.ld).
+# Without either, PIE_DEFAULT below decides: no PIE in 0.2.1, a PIE in
+# every mode but tiny from the release after.
 #
 # Then, in the tree root:
 #   ninja                    — build the library and the examples
@@ -16,6 +30,13 @@
 #   ninja smoke              — run the examples that check their own results
 #   ninja bench              — run the benchmarks
 #   ninja api-check          — check that api/ is the snapshot of the public API
+#   ninja math-sweep         — build build/math-sweep, which checks the math
+#                              functions against the host's libm
+#   ninja digest-check       — build the programs of ci/digest-check.sh, which
+#                              checks SHA-256 and CRC-32 against sha256sum
+#                              and gzip
+#   ninja inflate-speed      — build build/inflate-speed, which times the
+#                              DEFLATE decoder of <lightc/deflate.h>
 #
 # Environment (an empty value counts as unset):
 #   CC       — the compiler (default gcc). It sets the target: the arch is
@@ -26,6 +47,8 @@
 #              as in CC="ccache aarch64-linux-gnu-gcc"), ar, strip and objcopy
 #              for gcc. A prefixed tool that is not installed falls back to
 #              the plain name; set these when that is the wrong tool.
+#   READELF  — the same, for the readelf that checks the math objects,
+#              reloc.o and the links of a static PIE.
 #   CFLAGS   — added after configure's own C flags, so they can override them.
 #   LDFLAGS  — added after configure's own link flags.
 #   SYSROOT  — passed to every compile and link as --sysroot=$SYSROOT.
@@ -35,6 +58,13 @@
 # A cross build for aarch64, which also builds the test suites without
 # running them:
 #   CC=aarch64-linux-gnu-gcc ./configure release && ninja all tests
+#
+# The hosted mode builds the fuzz targets and nothing else, with CC when it
+# is a clang with libFuzzer and else with clang:
+#   ./configure hosted && ninja hosted-test
+# ninja builds the targets in build/fuzz/, and ninja hosted-test runs each
+# over its committed corpus, tests/fuzz/corpus/<what>/, as format for
+# diff_format. ci/fuzz.sh says how to fuzz one and how a target is added.
 
 set -e
 
@@ -74,6 +104,9 @@ find_tool() {
 AR=${AR:-$(find_tool ar)}
 STRIP=${STRIP:-$(find_tool strip)}
 OBJCOPY=${OBJCOPY:-$(find_tool objcopy)}
+# readelf for tools/math-objects.sh, which reads the math objects; any
+# readelf reads the objects of both arches.
+READELF=${READELF:-$(find_tool readelf)}
 
 # --- Detect C23 flag (GCC 14+ uses -std=c23, older uses -std=c2x) ---
 
@@ -85,7 +118,36 @@ fi
 
 # --- Build mode ---
 
-MODE="${1:-release}"
+# release and tiny strip .lightc_abi with the rest: the section only holds the
+# references to the ABI tag of <lightc/version.h>, which have done their work
+# once the program has linked.
+
+# The mode, and --pie or --no-pie, in any order.
+MODE=""
+PIE=""
+for arg in "$@"; do
+    case "$arg" in
+        --pie)    PIE=yes ;;
+        --no-pie) PIE=no ;;
+        -*)
+            echo "Unknown option: $arg"
+            echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|hosted|clean] [--pie|--no-pie]"
+            exit 1
+            ;;
+        *)
+            if [ -n "$MODE" ]; then
+                echo "Two modes: $MODE and $arg"
+                exit 1
+            fi
+            MODE=$arg
+            ;;
+    esac
+done
+MODE=${MODE:-release}
+
+# Flags of the mode's own for the assembler, which takes no C flags. Only
+# faultinject sets them.
+MODE_ASFLAGS=""
 
 case "$MODE" in
     debug)
@@ -99,14 +161,14 @@ case "$MODE" in
         MODE_CFLAGS="$CSTD -O2 -DNDEBUG -Wall -Wextra -Wpedantic"
         MODE_LDFLAGS="-static -no-pie"
         LDSCRIPT="lightc.ld"
-        STRIP_CMD="$STRIP \$out"
+        STRIP_CMD="$STRIP -R .lightc_abi \$out"
         DESC="release (optimized, stripped)"
         ;;
     tiny)
         MODE_CFLAGS="$CSTD -Os -DNDEBUG -Wall -Wextra -Wpedantic -fno-asynchronous-unwind-tables"
         MODE_LDFLAGS="-static -no-pie"
         LDSCRIPT="lightc-tiny.ld"
-        STRIP_CMD="$STRIP \$out && $OBJCOPY --strip-section-headers \$out"
+        STRIP_CMD="$STRIP -R .lightc_abi \$out && $OBJCOPY --strip-section-headers \$out"
         DESC="tiny (minimal binary size)"
         ;;
     # Undefined behavior checks. -fsanitize-trap=all makes each failed check
@@ -125,6 +187,40 @@ case "$MODE" in
         STRIP_CMD=""
         DESC="ubsan (undefined behavior traps, debug symbols)"
         ;;
+    # Fault injection, for tests. LC_FAULTINJECT, in both the C and the
+    # assembler flags, renames the assembly entry points that make system
+    # calls, and src/fault.c defines lc_syscall0 to lc_syscall6, the clone
+    # of lc_kernel_clone and the thread start as C functions that check the
+    # rules lc_fault_arm armed before they call those. It also compiles the
+    # chaos points that lc_chaos_seed turns on. Every other mode compiles
+    # none of it: src/fault.c is then empty. As in ubsan: -O1 -g, not
+    # stripped, and without NDEBUG, so lightc's safety checks stay on.
+    # ninja test also runs tests/test_fault.c, which only this mode builds.
+    faultinject)
+        MODE_CFLAGS="$CSTD -O1 -g -Wall -Wextra -Wpedantic -DLC_FAULTINJECT"
+        MODE_ASFLAGS="-DLC_FAULTINJECT"
+        MODE_LDFLAGS="-static -no-pie"
+        LDSCRIPT="lightc.ld"
+        STRIP_CMD=""
+        DESC="faultinject (system call fault injection and chaos points, debug symbols)"
+        ;;
+    # The hosted lane, the one build of the tree against the C library:
+    # clang compiles the library's sources of format, time, string,
+    # containers, the io reader, log formatting, the DEFLATE decoder and
+    # CRC-32, unchanged, against glibc, with ASan, UBSan and libFuzzer, into
+    # the fuzz targets of tests/fuzz/, which compare them with glibc's
+    # snprintf, gmtime_r and timegm, with zlib's inflate or with a model,
+    # and tests/fuzz/shim.c stands in for the heap
+    # and the system calls. Its build.ninja, which the block "The hosted
+    # lane" below writes, has only the targets and ninja hosted-test; the
+    # flags here serve only the checks this script makes before that.
+    hosted)
+        MODE_CFLAGS="$CSTD -O1 -g"
+        MODE_LDFLAGS=""
+        LDSCRIPT="lightc.ld"
+        STRIP_CMD=""
+        DESC="hosted (fuzz targets against glibc, with ASan, UBSan and libFuzzer)"
+        ;;
     clean)
         echo "Cleaning ${BUILDDIR}/"
         rm -rf "$BUILDDIR"
@@ -132,10 +228,72 @@ case "$MODE" in
         ;;
     *)
         echo "Unknown mode: $MODE"
-        echo "Usage: $0 [debug|release|tiny|ubsan|clean]"
+        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|hosted|clean] [--pie|--no-pie]"
         exit 1
         ;;
 esac
+
+# --- Static PIE or not ---
+
+# Whether programs link as static PIEs when configure is given neither
+# --pie nor --no-pie: PIE_DEFAULT for every mode but tiny, TINY_PIE_DEFAULT
+# for tiny. This is the one place the default is set. lightc.pc's Libs,
+# which ninja install writes the same in every mode, follow PIE_DEFAULT:
+# its libs_pie and libs_nopie give each kind, whichever is the default.
+# A static PIE is opt-in in 0.2.1, and PIE_DEFAULT becomes yes in the
+# release after, so that a program that builds against lightc's Libs has
+# a release to try libs_pie before they become its Libs. TINY_PIE_DEFAULT
+# stays no.
+PIE_DEFAULT=no
+TINY_PIE_DEFAULT=no
+# The hosted lane links its fuzz targets against glibc, with clang's
+# runtimes, never with lightc's startup or linker scripts: --pie means
+# nothing there, so it is refused, and the default does not apply.
+if [ "$MODE" = hosted ]; then
+    if [ "$PIE" = yes ]; then
+        echo "configure: hosted builds the fuzz targets against glibc, which --pie does not apply to"
+        exit 1
+    fi
+    PIE=no
+fi
+if [ -z "$PIE" ]; then
+    case "$MODE" in
+        tiny) PIE=$TINY_PIE_DEFAULT ;;
+        *)    PIE=$PIE_DEFAULT ;;
+    esac
+fi
+# A static PIE: an ET_DYN with no PT_INTERP and DF_1_PIE, linked at 0 with
+# the mode's script's -pie twin, which adds the dynamic section that its
+# relocation reads and maps the ELF header. -static-pie also passes -z
+# text, so a relocation in the text segment fails the link. It enters at
+# _start_pie (arch/<arch>/start_pie.S), which relocates the program and
+# goes on as _start. The PIE scripts name it, and so does -e, as in
+# lightc.pc's libs_pie, where it names it whatever script follows.
+if [ "$PIE" = yes ]; then
+    MODE_LDFLAGS="-static-pie -Wl,-e,_start_pie"
+    LDSCRIPT="${LDSCRIPT%.ld}-pie.ld"
+    DESC="$DESC, static PIE"
+fi
+
+# Every program gets a GNU build ID, a SHA-1 of its contents, which the
+# linker scripts keep: a toolchain that adds one by default may make it of
+# another kind or length, and one that does not would leave it out.
+MODE_LDFLAGS="$MODE_LDFLAGS -Wl,--build-id=sha1"
+
+# Every program links with --gc-sections, as lightc.pc's Libs ask too: the
+# library's objects put each function and each variable in a section of
+# its own (COMMON_FLAGS below), and the link keeps only the sections that
+# _start reaches, through main and what main calls. _start reaches the
+# heap's and the startup data's setup through weak references, so a
+# program that never allocates links no heap.o or thread.o, and one that
+# also uses neither the startup data nor an arena links no memory.o
+# (arch/x86_64/start.S says why the setup is never left out where it is
+# needed). The linker scripts
+# KEEP what a program needs that nothing refers to: the build ID, the ABI
+# tag's references in .lightc_abi, which the link checks only if it keeps
+# them, and the TLS, constructor and destructor sections that their
+# ASSERTs look at.
+MODE_LDFLAGS="$MODE_LDFLAGS -Wl,--gc-sections"
 
 # --- Target arch: the first field of CC's target triple ---
 
@@ -165,13 +323,109 @@ case "$ARCH" in
         ;;
 esac
 
-COMMON_FLAGS="-ffreestanding -nostdlib -nostartfiles -nodefaultlibs -fno-stack-protector${ARCH_FLAGS:+ ${ARCH_FLAGS}} -Iinclude"
+COMMON_FLAGS="-ffreestanding -nostdlib -nostartfiles -nodefaultlibs${ARCH_FLAGS:+ ${ARCH_FLAGS}} -Iinclude"
+
+# The stack protector, in every mode, tiny's too, and in every compile, the
+# library's, the tests', the examples' and the benchmarks': each function
+# with an array or a local whose address it takes checks, as it returns,
+# the canary it put in its frame as it started, and calls __stack_chk_fail
+# when an overrun changed it. -strong, as distributions' GCC builds by
+# default, and as lightc.pc's Cflags, which give no such flag, leave a
+# program's compiler to choose; named here so that a compiler that does
+# not default to it, as clang, builds the same. src/tcb.c seeds the canary
+# from AT_RANDOM before main and defines __stack_chk_fail, so an object
+# built with it links tcb.o and its startup hook, unless the program
+# defines its own __stack_chk_fail (src/tcb.c); the code that runs
+# before the seed, _start_pie, lc_start_relocate, _start and the hook, is
+# built without it whatever these flags say (src/tcb.c says why). Tiny
+# takes it as every mode does: a tiny program then links tcb.o when an
+# object it links has a function so built, as hello's main, with its
+# array, is, which costs its size the hook and __stack_chk_fail, and on
+# x86_64 an arch_prctl before main; one that links no such object links
+# neither, as before.
+COMMON_FLAGS="$COMMON_FLAGS -fstack-protector-strong"
+
+# The math functions' flags, which every source takes. -fno-math-errno, as
+# lightc has no errno and lightc.pc gives it to programs too: with it a
+# builtin such as __builtin_sqrtf is one instruction, and without it GCC
+# adds a call to sqrtf for a negative argument, which in src/math_exact.c's
+# sqrtf would call itself. -ffp-contract=off, so that GCC fuses no a * b + c
+# into an fma on aarch64 that it leaves apart on x86_64, and the math
+# functions give the same bits on both; it is also GCC's default in the ISO
+# C modes. They are in every compile, not only the math sources', as
+# tools/api-snapshot.sh reads the library's objects from cc edges that set
+# no variable; neither changes the code of any other source.
+COMMON_FLAGS="$COMMON_FLAGS -fno-math-errno -ffp-contract=off"
+
+# Each function and each variable in a section of its own, .text.NAME,
+# .rodata.NAME, .data.NAME or .bss.NAME, so that the --gc-sections of every
+# link (MODE_LDFLAGS above) drops those a program does not reach, not only
+# whole objects. The library's objects are what a program built with
+# lightc.pc links, so these matter there; the tests and examples take them
+# too, as every compile takes these flags. The .S files put each function
+# in a section of their own by hand, where they hold more than one.
+COMMON_FLAGS="$COMMON_FLAGS -ffunction-sections -fdata-sections"
+
+# Position-independent code in every mode, so that one liblightc.a links
+# into a static PIE and into a static executable alike, as the installed
+# lightc.pc offers both. GCC and clang make it by default on most
+# distributions, where this changes nothing; it makes it so where they do
+# not. In a static executable the linker fills the GOT at link time.
+COMMON_FLAGS="$COMMON_FLAGS -fPIE"
+
+# --- The version, and the config.h that ninja install writes ---
+
+# include/lightc/version.h is the one place the version is written; lightc.pc
+# takes it from there.
+VERSION=$(awk '$1 == "#define" && $2 ~ /^LC_VERSION_(MAJOR|MINOR|PATCH)$/ { if (!($2 in v)) n++; v[$2] = $3 }
+               END { if (n == 3) print v["LC_VERSION_MAJOR"] "." v["LC_VERSION_MINOR"] "." v["LC_VERSION_PATCH"] }' \
+          include/lightc/version.h)
+if [ -z "$VERSION" ]; then
+    echo "include/lightc/version.h does not define LC_VERSION_MAJOR, _MINOR and _PATCH"
+    exit 1
+fi
+
+# The LC_STATS the library is built with: its default, from NDEBUG in the
+# mode's flags, or a -DLC_STATS in CFLAGS. An install's <lightc/config.h>
+# fixes it, so the inline code of the headers that a program compiles
+# agrees with the library.
+LIBRARY_LC_STATS=$(printf '#include <lightc/memory.h>\nlightc_stats=LC_STATS\n' |
+    $CC ${MODE_CFLAGS} ${COMMON_FLAGS}${CFLAGS:+ ${CFLAGS}}${SYSROOT:+ --sysroot=${SYSROOT}} -E -P -x c - 2>/dev/null |
+    sed -n 's/^lightc_stats=//p')
+case "$LIBRARY_LC_STATS" in
+    0|1) ;;
+    *) echo "cannot tell the LC_STATS the library is built with (got '$LIBRARY_LC_STATS')"; exit 1 ;;
+esac
+# The lines of that config.h. ninja install writes them with one printf,
+# so they hold no ' and no $.
+CONFIG_H_PRINTF="printf '%s\\n'"
+while IFS= read -r line; do
+    CONFIG_H_PRINTF="$CONFIG_H_PRINTF '$line'"
+done << EOF
+/*
+ * lightc: the settings this install was built with. ninja install wrote
+ * this file, and <lightc/types.h> includes it.
+ */
+#ifndef LIGHTC_CONFIG_H
+#define LIGHTC_CONFIG_H
+
+/* Whether the library keeps heap and arena statistics. The inline code of
+ * the headers updates them too, so a program must agree with the library. */
+#if defined(LC_STATS) && (LC_STATS + 0) != ${LIBRARY_LC_STATS}
+#error "lightc: this install was built with LC_STATS=${LIBRARY_LC_STATS}: build without -DLC_STATS, or with a lightc built with the LC_STATS you want"
+#endif
+#ifndef LC_STATS
+#define LC_STATS ${LIBRARY_LC_STATS}
+#endif
+
+#endif /* LIGHTC_CONFIG_H */
+EOF
 
 # --- Test plugins: the shared objects the loader's tests load ---
 
 # Their build edges are under "Test plugins" in build.ninja below.
 TEST_PLUGINS=""
-for plugin in plt relr based abs tls_ie tls_gd imp weak page64k page4k hash_cycle relaent1 unknown_reloc wild_reloc none_reloc; do
+for plugin in plt relr based abs tls_ie tls_gd imp weak page64k page4k align ifunc ifunc_symbol versioned embedded hash_cycle relaent1 unknown_reloc wild_reloc none_reloc ssp; do
     TEST_PLUGINS="$TEST_PLUGINS${TEST_PLUGINS:+ }\$builddir/plugins/$plugin.so"
 done
 
@@ -232,6 +486,61 @@ if [ "$RELR_LINKER" != lld-link ] && [ -n "$LLD_PATH" ]; then
     rmdir "$BUILDDIR/lld" 2>/dev/null || true
 fi
 
+# --- A static PIE's relocations ---
+
+# A static PIE's relative relocations are in DT_RELA, 24 bytes each. ld -z
+# pack-relative-relocs would pack them in DT_RELR, 8 bytes for up to 63
+# words, but the programs here have few (x86_64's ld turns most GOT loads
+# into direct references), GNU ld 2.44 warns that it "can't allocate"
+# .relr.dyn in the text segment of the -pie scripts' PHDRS when a program
+# has none, and Ubuntu 24.04's 2.42 does not pack them on aarch64. So the
+# links and lightc.pc's libs_pie leave them in DT_RELA. _start_pie applies
+# DT_RELR too (src/reloc.c), for a program linked with the flag or by lld:
+# test_pie_relr, test_pie linked with it, checks that where CC's linker
+# packs without a warning, as the probe above found.
+PIE_RELR_FLAGS=""
+if [ "$PIE" = yes ] && [ "$RELR_LINKER" = cc ]; then
+    PIE_RELR_FLAGS="-Wl,-z,pack-relative-relocs"
+fi
+
+# tests/test_pie.c checks the suite is what the build links, a static PIE
+# or not, and test_pie_relr, the suite linked with PIE_RELR_FLAGS, that
+# _start_pie applies DT_RELR's bitmaps, where CC's linker packs them.
+PIE_EXPECTED=0
+PIE_RELR_SUITE=""
+PIE_RELR_EDGES=""
+if [ "$PIE" = yes ]; then
+    PIE_EXPECTED=1
+fi
+if [ -n "$PIE_RELR_FLAGS" ]; then
+    PIE_RELR_SUITE=" \$builddir/test_pie_relr"
+    PIE_RELR_EDGES="build \$builddir/test_pie_relr.o: cc_test tests/test_pie.c
+  cflags = \$cflags -DTEST_PIE_EXPECTED=1 -DTEST_PIE_RELR=1
+build \$builddir/test_pie_relr: link \$builddir/test_pie_relr.o \$builddir/liblightc.a | \$ldscript \$builddir/reloc.check
+  ldflags = \$ldflags $PIE_RELR_FLAGS"
+fi
+# lightc.pc's Libs: ${libs_pie} or ${libs_nopie}, after PIE_DEFAULT.
+if [ "$PIE_DEFAULT" = yes ]; then
+    PC_LIBS_KIND=pie
+else
+    PC_LIBS_KIND=nopie
+fi
+
+# After each link of a static PIE, a check that it holds no relocation but
+# R_X86_64_RELATIVE or R_AARCH64_RELATIVE (and R_*_NONE, the entries with
+# no target that GNU ld leaves in a table it sized larger than it filled),
+# the only ones _start_pie applies: an R_*_64 or GLOB_DAT against a
+# symbol, an IRELATIVE of an IFUNC or a TLS relocation fails the link,
+# naming it, instead of stopping the program at startup. DT_RELR holds
+# only relative relocations, which readelf lists with no R_ type. A DT_REL
+# table, which lld -z rel makes, fails it too, as src/reloc.c does not
+# apply one, and so does a readelf that fails. The check comes before
+# tiny's strip, which removes the section headers that readelf -r reads.
+PIE_CHECK=""
+if [ "$PIE" = yes ]; then
+    PIE_CHECK=' && { relocs=$$($readelf -rW $out) && printf "%s\n" "$$relocs" | awk -v out=$out '\''$$3 ~ /^.\.rel\./ { print out ": a REL table, " $$3 ", which _start_pie does not apply: a static PIE of lightc keeps its relocations in DT_RELA or DT_RELR"; bad = 1 } $$3 ~ /^R_/ && $$3 !~ /^R_(X86_64|AARCH64)_(RELATIVE|NONE)$$/ { print out ": relocation " $$3 " at " $$1 ": a static PIE of lightc may hold only relative relocations, which _start_pie applies"; bad = 1 } END { exit bad }'\'' || { rm -f $out; exit 1; }; }'
+fi
+
 # --- Regress programs: the "id state" lines of tests/regress/manifest ---
 
 # Each id gets build edges for tests/regress/<id>.c. The gating ones go to
@@ -275,10 +584,37 @@ LINE
             echo "$where: there is no tests/regress/$id.c"
             exit 1
         fi
+        # tests/regress/<id>.ldflags, when there is one, holds link flags
+        # of that program's own, such as -Wl,--wrap=NAME to stand in for a
+        # library function. Only letters, digits, spaces and _=,.- may be in
+        # it, which ninja and the shell take as they are.
+        link_flags=""
+        if [ -f "tests/regress/$id.ldflags" ]; then
+            link_flags=$(cat "tests/regress/$id.ldflags")
+            case $link_flags in
+                *[!A-Za-z0-9_=,.\ -]*)
+                    echo "tests/regress/$id.ldflags: only letters, digits, spaces and _=,.- may be in it"
+                    exit 1 ;;
+            esac
+        fi
+        # tests/regress/<id>.cflags, when there is one, holds compile flags
+        # of that program's own, such as -fstack-protector-all, for every
+        # function of it. The same characters only may be in it.
+        compile_flags=""
+        if [ -f "tests/regress/$id.cflags" ]; then
+            compile_flags=$(cat "tests/regress/$id.cflags")
+            case $compile_flags in
+                *[!A-Za-z0-9_=,.\ -]*)
+                    echo "tests/regress/$id.cflags: only letters, digits, spaces and _=,.- may be in it"
+                    exit 1 ;;
+            esac
+        fi
         regress_ids="$regress_ids$id "
         REGRESS_BUILDS="${REGRESS_BUILDS}build \$builddir/regress/$id.o: cc_test tests/regress/$id.c
+${compile_flags:+  cflags = \$cflags $compile_flags}
 build \$builddir/regress/$id: link \$builddir/regress/$id.o \$builddir/liblightc.a | \$ldscript || $TEST_PLUGINS
-
+${link_flags:+  ldflags = \$ldflags $link_flags
+}
 "
     done < "$REGRESS_MANIFEST"
 fi
@@ -290,6 +626,198 @@ if [ -n "$REGRESS_GATING" ]; then
   description = Running regress programs"
 else
     REGRESS_EDGE="build regress: phony"
+fi
+
+# --- The suite of the faultinject mode ---
+
+# tests/test_fault.c tests what only the faultinject mode compiles, the
+# fault rules and the chaos points of <lightc/fault.h>, so only that mode has
+# its build edges and puts it in the tests target and in ninja test. In
+# another mode it could not link, and a suite whose every test skipped
+# would fail ninja test.
+FAULT_SUITES=""
+FAULT_SUITE_EDGES=""
+if [ "$MODE" = faultinject ]; then
+    FAULT_SUITES=" \$builddir/test_fault"
+    FAULT_SUITE_EDGES="build \$builddir/test_fault.o: cc_test tests/test_fault.c
+build \$builddir/test_fault: link \$builddir/test_fault.o \$builddir/liblightc.a | \$ldscript
+"
+fi
+
+# --- The hosted lane: ./configure hosted ---
+
+# The hosted mode writes a build.ninja of its own here and stops, as it
+# shares no object, flag or target with the others: the fuzz targets of
+# tests/fuzz/, each a libFuzzer program, and the part of the library they
+# test, built with clang against glibc, under ASan and UBSan with every
+# check fatal (-fno-sanitize-recover=all).
+#
+# That part is the sources of the hosted_source lines below, compiled as
+# they are, and tests/fuzz/shim.c, which maps lc_heap_* to malloc and
+# lc_syscall0 to lc_syscall6 to syscall(2), or to glibc's read, write and
+# writev, whose buffers ASan checks. src/mem.c, the math sources and
+# src/compiler_rt.c stay out, so memcpy, strlen and the other standard
+# names lightc defines are glibc's here, which ASan intercepts, and no name
+# of lightc's clashes with one of glibc's or libm's. The heap, threads,
+# coroutines and the startup stay out too: glibc's start runs the targets.
+#
+# A target is tests/fuzz/NAME.c, where NAME is a word, an underscore and
+# what it tests, as diff_format; its corpus, tests/fuzz/corpus/WHAT/, where
+# WHAT is NAME after its first underscore; and a hosted_target line below,
+# with the link flags of any library it compares with, as in
+# "hosted_target fuzz_inflate -lz". A library source it tests that the lane
+# does not compile yet gets a hosted_source line. ci/fuzz.sh reads the
+# hosted_target lines for the list of targets, which the nightly workflow,
+# .github/workflows/fuzz.yml, fuzzes one by one, and says how to fuzz one,
+# how to make its corpus again and, step by step, how to add a target.
+if [ "$MODE" = hosted ]; then
+    # libFuzzer comes with clang: CC when it links a fuzz target, else
+    # clang. GCC has no -fsanitize=fuzzer.
+    probe_dir="$BUILDDIR/hosted-probe"
+    mkdir -p "$probe_dir"
+    printf '%s\n' '#include <stddef.h>' '#include <stdint.h>' \
+        'int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { (void)data; (void)size; return 0; }' \
+        > "$probe_dir/probe.c"
+    HOSTED_CC=""
+    for try in "$CC" clang; do
+        if $try -fsanitize=fuzzer,address,undefined "$probe_dir/probe.c" -o "$probe_dir/probe" >/dev/null 2>&1; then
+            HOSTED_CC=$try
+            break
+        fi
+    done
+    rm -rf "$probe_dir"
+    if [ -z "$HOSTED_CC" ]; then
+        echo "The hosted mode needs clang with libFuzzer, and neither $CC nor clang links"
+        echo "a program with -fsanitize=fuzzer,address,undefined. On Ubuntu, install clang"
+        echo "and its runtime, as in: apt-get install clang libclang-rt-18-dev"
+        exit 1
+    fi
+    if $HOSTED_CC -std=c23 -x c -E /dev/null >/dev/null 2>&1; then
+        HOSTED_CSTD="-std=c23"
+    else
+        HOSTED_CSTD="-std=c2x"
+    fi
+    HOSTED_CFLAGS="$HOSTED_CSTD -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-sanitize-recover=all -fsanitize=fuzzer-no-link -Iinclude"
+
+    HOSTED_EDGES=""
+    HOSTED_OBJECTS=""
+    HOSTED_TARGETS=""
+    # A library source of the lane: src/$1.c.
+    hosted_source() {
+        if [ ! -f "src/$1.c" ]; then
+            echo "configure: hosted_source $1: there is no src/$1.c"
+            exit 1
+        fi
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/fuzz/lib/$1.o: hosted_cc src/$1.c
+"
+        HOSTED_OBJECTS="$HOSTED_OBJECTS \$builddir/fuzz/lib/$1.o"
+    }
+    # A target: tests/fuzz/$1.c, linked with the link flags after it.
+    hosted_target() {
+        name=$1
+        shift
+        case "$name" in
+            [a-z]*_[a-z0-9]*) ;;
+            *) echo "configure: hosted_target $name: a target's name is a word, an underscore and what it tests, as diff_format"; exit 1 ;;
+        esac
+        if [ ! -f "tests/fuzz/$name.c" ]; then
+            echo "configure: hosted_target $name: there is no tests/fuzz/$name.c"
+            exit 1
+        fi
+        if [ ! -d "tests/fuzz/corpus/${name#*_}" ]; then
+            echo "configure: hosted_target $name: there is no corpus, tests/fuzz/corpus/${name#*_}/"
+            exit 1
+        fi
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/fuzz/obj/$name.o: hosted_cc tests/fuzz/$name.c
+  cflags = \$fuzz_cflags
+build \$builddir/fuzz/$name: hosted_link \$builddir/fuzz/obj/$name.o \$builddir/fuzz/liblightc-hosted.a
+${*:+  libs = $*
+}"
+        HOSTED_TARGETS="$HOSTED_TARGETS \$builddir/fuzz/$name"
+    }
+
+    # The library's sources the lane compiles, one line each.
+    hosted_source format
+    hosted_source time
+    hosted_source string
+    hosted_source containers
+    hosted_source io
+    hosted_source log
+    hosted_source version
+    # fuzz_inflate's: the decoder of <lightc/deflate.h> and the CRC-32 that
+    # checks each gzip member's output.
+    hosted_source inflate
+    hosted_source crc32
+
+    # The targets, one line each. tests/fuzz/<name>.c says what each
+    # compares, with what, and the differences it allows.
+    hosted_target diff_format
+    hosted_target diff_time
+    hosted_target model_hashmap
+    hosted_target fuzz_readline
+    hosted_target fuzz_inflate -lz
+
+    cat > build.ninja << EOF
+# lightc — generated by ./configure hosted
+# Mode: ${DESC}
+# Compiler: ${HOSTED_CC}
+#
+# Usage:
+#   ninja              — build the fuzz targets, in \$builddir/fuzz/
+#   ninja hosted-test  — build them and run each over its corpus
+#   ninja clean        — remove build artifacts
+
+cc = ${HOSTED_CC}
+ar = ${AR}
+builddir = ${BUILDDIR}
+
+# cflags compiles the library's sources and the shim, with the math flags
+# every compile of the library takes; fuzz_cflags the targets, which also
+# see tests/fuzz/. Both instrument for libFuzzer, whose main only the link
+# adds.
+cflags = ${HOSTED_CFLAGS} -fno-math-errno -ffp-contract=off${CFLAGS:+ ${CFLAGS}}
+fuzz_cflags = ${HOSTED_CFLAGS} -Itests/fuzz${CFLAGS:+ ${CFLAGS}}
+ldflags = -fsanitize=fuzzer,address,undefined${LDFLAGS:+ ${LDFLAGS}}
+
+rule hosted_cc
+  command = \$cc \$cflags -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  description = CC \$out (hosted)
+
+rule hosted_ar
+  command = rm -f \$out && \$ar rcs \$out \$in
+  description = AR \$out
+
+rule hosted_link
+  command = \$cc \$ldflags \$in \$libs -o \$out
+  description = LINK \$out (hosted)
+
+# ci/fuzz.sh check runs each target over the files of its corpus, once
+# each, and fails when one of them crashes, trips a sanitizer or makes the
+# target report a difference.
+rule fuzz_check
+  command = sh ci/fuzz.sh check \$in
+  description = Running the fuzz targets over their corpora
+  pool = console
+
+rule clean_cmd
+  command = rm -rf \$builddir
+  description = CLEAN
+
+${HOSTED_EDGES}build \$builddir/fuzz/lib/shim.o: hosted_cc tests/fuzz/shim.c
+build \$builddir/fuzz/liblightc-hosted.a: hosted_ar${HOSTED_OBJECTS} \$builddir/fuzz/lib/shim.o
+
+build hosted: phony${HOSTED_TARGETS}
+build all: phony hosted
+build hosted-test: fuzz_check${HOSTED_TARGETS} | ci/fuzz.sh
+default hosted
+
+build clean: clean_cmd
+EOF
+
+    echo "Configured: ${DESC} [${ARCH_DIR}], with ${HOSTED_CC}"
+    echo "Run 'ninja hosted-test' to build the targets and run them over their corpora."
+    exit 0
 fi
 
 # --- Generate build.ninja ---
@@ -310,8 +838,12 @@ builddir = ${BUILDDIR}
 ldscript = ${LDSCRIPT}
 
 cflags = ${MODE_CFLAGS} ${COMMON_FLAGS}${CFLAGS:+ ${CFLAGS}}
-asflags = -Iinclude -Wa,--noexecstack
+asflags = -Iinclude -Wa,--noexecstack${MODE_ASFLAGS:+ ${MODE_ASFLAGS}}
 ldflags = ${MODE_LDFLAGS}${LDFLAGS:+ ${LDFLAGS}}
+
+# The binutils of the math objects' checks and of the sweep tool.
+objcopy = ${OBJCOPY}
+readelf = ${READELF}
 
 # --- Rules ---
 
@@ -319,6 +851,19 @@ rule cc
   command = \$cc \$cflags -MMD -MF \$out.d -c \$in -o \$out
   depfile = \$out.d
   description = CC \$out
+
+# src/reloc.c runs before anything is relocated, so its code may read no
+# global, call no other function and hold no absolute address. This check
+# fails the build when its object has a relocation against a symbol, or
+# one of an absolute or GOT type, outside the debug sections and
+# .lightc_abi: what is left are the PC-relative references to its own
+# sections, as to a jump table in .rodata or the cold part of the function
+# in .text.unlikely, which the link resolves. A readelf that fails fails
+# it too. ninja builds it with the library, as part of all, and test_pie's
+# links depend on it.
+rule reloc_check
+  command = relocs=\$\$(\$readelf -rW \$in) && printf "%s\\n" "\$\$relocs" | awk '/^Relocation section/ { on = !index(\$\$3, ".rela.debug") && !index(\$\$3, ".rela.lightc_abi") && !index(\$\$3, ".rela.eh_frame"); next } on && \$\$3 ~ /^R_/ && (\$\$5 !~ /^\./ || \$\$3 ~ /_(64|32|32S|ABS64|ABS32|PLT32|GOT.*)\$\$/) { print "\$in: relocation " \$\$3 " against " \$\$5 ": the relocation of a static PIE may need none"; bad = 1 } END { exit bad }' && touch \$out
+  description = CHECK \$in
 
 rule as
   command = \$cc \$asflags -c \$in -o \$out
@@ -331,7 +876,7 @@ rule ar
 # Every link edge also lists the linker script as an implicit input, so
 # editing it relinks every binary.
 rule link
-  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out ${STRIP_CMD:+&& ${STRIP_CMD}}
+  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out${PIE_CHECK} ${STRIP_CMD:+&& ${STRIP_CMD}}
   description = LINK \$out
 
 rule clean_cmd
@@ -341,6 +886,9 @@ rule clean_cmd
 # --- Arch objects ---
 
 build \$builddir/start.o: as arch/\$arch/start.S
+# The entry point of a static PIE, which relocates it and goes on as
+# _start: only a PIE links it (arch/x86_64/start_pie.S says why).
+build \$builddir/start_pie.o: as arch/\$arch/start_pie.S
 build \$builddir/syscall.o: as arch/\$arch/syscall.S
 build \$builddir/thread_asm.o: as arch/\$arch/thread.S
 build \$builddir/clone_asm.o: as arch/\$arch/clone.S
@@ -354,6 +902,9 @@ build \$builddir/print.o: cc src/print.c
 build \$builddir/memory.o: cc src/memory.c
 build \$builddir/heap.o: cc src/heap.c
 build \$builddir/thread.o: cc src/thread.c
+# The per-thread control block: main's, and the startup hook that installs
+# it (src/tcb.h). Every object that reads the thread pointer links it.
+build \$builddir/tcb.o: cc src/tcb.c
 build \$builddir/io.o: cc src/io.c
 build \$builddir/async.o: cc src/async.c
 build \$builddir/socket.o: cc src/socket.c
@@ -366,10 +917,69 @@ build \$builddir/library.o: cc src/library.c
 build \$builddir/containers.o: cc src/containers.c
 build \$builddir/signal.o: cc src/signal.c
 build \$builddir/lifecycle.o: cc src/lifecycle.c
+build \$builddir/version.o: cc src/version.c
+build \$builddir/probe.o: cc src/probe.c
+build \$builddir/fault.o: cc src/fault.c
+build \$builddir/math_exact.o: cc src/math_exact.c
+build \$builddir/event.o: cc src/event.c
+build \$builddir/math_exp.o: cc src/math_exp.c
+build \$builddir/process.o: cc src/process.c
+build \$builddir/math_trig.o: cc src/math_trig.c
+build \$builddir/math_hyp.o: cc src/math_hyp.c
+build \$builddir/pidfd.o: cc src/pidfd.c
+build \$builddir/userns.o: cc src/userns.c
+build \$builddir/shutdown.o: cc src/shutdown.c
+build \$builddir/netlink.o: cc src/netlink.c
+build \$builddir/path.o: cc src/path.c
+build \$builddir/spawn.o: cc src/spawn.c
+build \$builddir/random.o: cc src/random.c
+build \$builddir/parse.o: cc src/parse.c
+build \$builddir/assert.o: cc src/assert.c
+build \$builddir/file_map.o: cc src/file_map.c
+build \$builddir/cpu.o: cc src/cpu.c
+build \$builddir/proc.o: cc src/proc.c
+build \$builddir/compiler_rt.o: cc src/compiler_rt.c
+build \$builddir/sort.o: cc src/sort.c
+# <lightc/digest.h>: SHA-256 and CRC-32 in objects of their own, so a
+# program that calls one links none of the other's code or tables (see
+# ninja digest-check below).
+build \$builddir/sha256.o: cc src/sha256.c
+build \$builddir/crc32.o: cc src/crc32.c
+# <lightc/deflate.h>: DEFLATE and gzip decoding, which links crc32.o for
+# gzip's CRC-32.
+build \$builddir/inflate.o: cc src/inflate.c
+
+# The relocation of a static PIE, which _start_pie calls before anything
+# reads a global (src/reloc.c): its attributes keep the stack protector
+# and the sanitizers' checks out of it in every mode, and reloc.check
+# fails the build if its code needs a relocation.
+build \$builddir/reloc.o: cc src/reloc.c
+build \$builddir/reloc.check: reloc_check \$builddir/reloc.o
 
 # --- Library ---
 
-build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o
+build \$builddir/liblightc.a: ar \$builddir/start.o \$builddir/syscall.o \$builddir/thread_asm.o \$builddir/clone_asm.o \$builddir/coroutine_asm.o \$builddir/mem.o \$builddir/string.o \$builddir/print.o \$builddir/memory.o \$builddir/heap.o \$builddir/thread.o \$builddir/tcb.o \$builddir/io.o \$builddir/async.o \$builddir/socket.o \$builddir/coroutine.o \$builddir/format.o \$builddir/log.o \$builddir/time.o \$builddir/lightio.o \$builddir/library.o \$builddir/containers.o \$builddir/signal.o \$builddir/lifecycle.o \$builddir/version.o \$builddir/probe.o \$builddir/fault.o \$builddir/process.o \$builddir/math_exact.o \$builddir/event.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/pidfd.o \$builddir/userns.o \$builddir/shutdown.o \$builddir/netlink.o \$builddir/path.o \$builddir/spawn.o \$builddir/random.o \$builddir/parse.o \$builddir/assert.o \$builddir/file_map.o \$builddir/cpu.o \$builddir/proc.o \$builddir/compiler_rt.o \$builddir/sort.o \$builddir/sha256.o \$builddir/crc32.o \$builddir/inflate.o \$builddir/reloc.o \$builddir/start_pie.o
+
+# --- Math objects ---
+
+# The objects of the math sources, src/math_*.c, define the standard names
+# GCC calls for a builtin it cannot inline, such as floorf, and must not
+# call them: a builtin that GCC did not inline there would be a call to the
+# function it is in. tools/math-objects.sh fails the build when an object
+# has one, and ninja builds this stamp with the library. A new math source
+# adds a cc edge for its object, which takes the math flags with every
+# other source, and adds the object to the liblightc.a edge, to this edge
+# and to the sweep's names.map edge below.
+rule math_calls
+  command = READELF=\$readelf sh tools/math-objects.sh calls \$out \$in
+  description = CHECK \$in
+
+# src/compiler_rt.c's object is checked with them. It defines the helpers
+# GCC calls for _Float16, __bf16 and popcount, such as __truncsfhf2 and
+# __popcountdi2, so a conversion or a popcount written there that GCC
+# compiled to a call would call one of its own functions, which the check
+# finds as it finds floorf in floorf.
+build \$builddir/math.calls: math_calls \$builddir/math_exact.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/compiler_rt.o | tools/math-objects.sh
 
 # --- Examples ---
 
@@ -452,9 +1062,13 @@ build \$builddir/lightio_test.o: cc examples/lightio_test.c
 build \$builddir/lightio_test: link \$builddir/lightio_test.o \$builddir/liblightc.a | \$ldscript
 
 # so_flags, empty for test_plugin.so, are the link flags a test plugin is
-# about (see Test plugins below).
+# about (see Test plugins below). Every plugin is built with the stack
+# protector, as the library is and as a plugin built with lightc.pc's
+# Cflags is wherever the compiler defaults to it: one with a function so
+# built imports __stack_chk_fail, and on aarch64 __stack_chk_guard, which
+# lc_library_open resolves to the program's (src/library.c).
 rule cc_shared
-  command = \$cc -shared -fPIC -nostdlib \$so_flags -o \$out \$in
+  command = \$cc -shared -fPIC -nostdlib -fstack-protector-strong \$so_flags -o \$out \$in
   description = SO \$out
 
 build \$builddir/test_plugin.so: cc_shared examples/test_plugin.c
@@ -464,6 +1078,19 @@ build \$builddir/library.example: link \$builddir/library.example.o \$builddir/l
 
 build \$builddir/containers.example.o: cc examples/containers.c
 build \$builddir/containers.example: link \$builddir/containers.example.o \$builddir/liblightc.a | \$ldscript
+
+# Short examples of one pattern each, to copy, which check their own
+# results under ninja smoke: a TCP relay driven by lc_poll to a deadline,
+# a program spawned with a pidfd and waited for, a route netlink dump of
+# the links, and a file replaced atomically, in \$builddir/write_file.d.
+build \$builddir/tcp_relay.example.o: cc examples/tcp_relay.c
+build \$builddir/tcp_relay.example: link \$builddir/tcp_relay.example.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/spawn_wait.example.o: cc examples/spawn_wait.c
+build \$builddir/spawn_wait.example: link \$builddir/spawn_wait.example.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/netlink_links.example.o: cc examples/netlink_links.c
+build \$builddir/netlink_links.example: link \$builddir/netlink_links.example.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/write_file.example.o: cc examples/write_file.c
+build \$builddir/write_file.example: link \$builddir/write_file.example.o \$builddir/liblightc.a | \$ldscript
 
 # --- Test plugins ---
 
@@ -491,6 +1118,17 @@ build \$builddir/plugins/page64k.so: cc_shared tests/plugins/page.c
   so_flags = -Wl,-z,relro,-z,max-page-size=0x10000,-z,common-page-size=0x10000
 build \$builddir/plugins/page4k.so: cc_shared tests/plugins/page.c
   so_flags = -Wl,-z,relro,-z,max-page-size=0x1000,-z,common-page-size=0x1000
+build \$builddir/plugins/align.so: cc_shared tests/plugins/align.c
+build \$builddir/plugins/ifunc.so: cc_shared tests/plugins/ifunc.c
+build \$builddir/plugins/ifunc_symbol.so: cc_shared tests/plugins/ifunc_symbol.c
+build \$builddir/plugins/versioned.so: cc_shared tests/plugins/versioned.c | tests/plugins/versioned.map
+  so_flags = -Wl,--version-script=tests/plugins/versioned.map
+# embedded.so is linked with liblightc.a, compiled as the library is. Its
+# objects are compiled as the toolchain makes them by default, PIE where
+# that is the default: -Bsymbolic binds their references inside the
+# plugin, so they link into a shared object.
+build \$builddir/plugins/embedded.so: cc_shared tests/plugins/embedded.c \$builddir/liblightc.a
+  so_flags = \$cflags -Wl,-Bsymbolic
 build \$builddir/plugins/sysv_hash.so: cc_shared examples/test_plugin.c
   so_flags = -Wl,--hash-style=sysv
 build \$builddir/plugins/hash_cycle.so: corrupt_plugin \$builddir/plugins/sysv_hash.so | tests/plugins/corrupt.sh
@@ -505,6 +1143,10 @@ build \$builddir/plugins/none_reloc.so: corrupt_plugin \$builddir/plugins/based.
   how = none-reloc
 build \$builddir/plugins/abs.so: corrupt_plugin \$builddir/plugins/based.so | tests/plugins/corrupt.sh
   how = abs-symbol
+# ssp.so has a function built with the stack protector, which imports
+# __stack_chk_fail, and on aarch64 __stack_chk_guard: test_library loads
+# it, and an overrun in it ends the program by SIGABRT.
+build \$builddir/plugins/ssp.so: cc_shared tests/plugins/ssp.c
 
 # --- Tests ---
 
@@ -530,6 +1172,13 @@ build \$builddir/test_memory: link \$builddir/test_memory.o \$builddir/liblightc
 
 build \$builddir/test_heap.o: cc_test tests/test_heap.c
 build \$builddir/test_heap: link \$builddir/test_heap.o \$builddir/liblightc.a | \$ldscript
+
+# test_heap_policy runs the heap policy guards of tests/heap_policy.h, which
+# the regress programs of the heap's Phase 3 ids include too: each prints
+# what it measures, and fails outside its bound only once its id's gate is
+# on, so ninja test reports every guard's value in every mode.
+build \$builddir/test_heap_policy.o: cc_test tests/test_heap_policy.c
+build \$builddir/test_heap_policy: link \$builddir/test_heap_policy.o \$builddir/liblightc.a | \$ldscript
 
 build \$builddir/test_thread.o: cc_test tests/test_thread.c
 build \$builddir/test_thread: link \$builddir/test_thread.o \$builddir/liblightc.a | \$ldscript
@@ -561,10 +1210,11 @@ build \$builddir/test_signal: link \$builddir/test_signal.o \$builddir/liblightc
 build \$builddir/test_lifecycle.o: cc_test tests/test_lifecycle.c
 build \$builddir/test_lifecycle: link \$builddir/test_lifecycle.o \$builddir/liblightc.a | \$ldscript
 
-# test_library loads test_plugin.so and plugins/page64k.so from its own
-# directory, so building the suite builds those plugins too.
+# test_library loads test_plugin.so, plugins/page64k.so and
+# plugins/versioned.so from its own directory, so building the suite builds
+# those plugins too.
 build \$builddir/test_library.o: cc_test tests/test_library.c
-build \$builddir/test_library: link \$builddir/test_library.o \$builddir/liblightc.a | \$ldscript || \$builddir/test_plugin.so \$builddir/plugins/page64k.so
+build \$builddir/test_library: link \$builddir/test_library.o \$builddir/liblightc.a | \$ldscript || \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so \$builddir/plugins/ssp.so
 
 build \$builddir/test_thread_sync.o: cc_test tests/test_thread_sync.c
 build \$builddir/test_thread_sync: link \$builddir/test_thread_sync.o \$builddir/liblightc.a | \$ldscript
@@ -574,8 +1224,152 @@ build \$builddir/test_lightio: link \$builddir/test_lightio.o \$builddir/libligh
 
 build \$builddir/test_syscall.o: cc_test tests/test_syscall.c
 build \$builddir/test_syscall: link \$builddir/test_syscall.o \$builddir/liblightc.a | \$ldscript
-
-build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall
+build \$builddir/test_index.o: cc_test tests/test_index.c
+build \$builddir/test_index: link \$builddir/test_index.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_probe.o: cc_test tests/test_probe.c
+build \$builddir/test_probe: link \$builddir/test_probe.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_sandbox.o: cc_test tests/test_sandbox.c
+build \$builddir/test_sandbox: link \$builddir/test_sandbox.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_userns.o: cc_test tests/test_userns.c
+build \$builddir/test_userns: link \$builddir/test_userns.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_path.o: cc_test tests/test_path.c
+build \$builddir/test_path: link \$builddir/test_path.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_mount.o: cc_test tests/test_mount.c
+build \$builddir/test_mount: link \$builddir/test_mount.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_random.o: cc_test tests/test_random.c
+build \$builddir/test_random: link \$builddir/test_random.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_math.o: cc_test tests/test_math.c
+build \$builddir/test_math: link \$builddir/test_math.o \$builddir/liblightc.a | \$ldscript
+# test_math_fast is test_math compiled again with -O3 -ffast-math, under
+# which the classification macros of <lightc/math.h> must still give the
+# class of each value.
+build \$builddir/test_math_fast.o: cc_test tests/test_math.c
+  cflags = \$cflags -O3 -ffast-math
+build \$builddir/test_math_fast: link \$builddir/test_math_fast.o \$builddir/liblightc.a | \$ldscript
+# test_math_exact checks both forms of the exact functions, the lc_ one
+# and the standard name, on the hard cases of tests/data/math_exact_cases.h.
+build \$builddir/test_math_exact.o: cc_test tests/test_math_exact.c
+build \$builddir/test_math_exact: link \$builddir/test_math_exact.o \$builddir/liblightc.a | \$ldscript
+# test_math_exp checks both forms of expf, exp2f, logf and log2f, the lc_
+# one and the standard name, on the hard cases of tests/data/math_exp_cases.h.
+build \$builddir/test_math_exp.o: cc_test tests/test_math_exp.c
+build \$builddir/test_math_exp: link \$builddir/test_math_exp.o \$builddir/liblightc.a | \$ldscript
+# test_math_trig checks both forms of sinf and cosf, the lc_ one and the
+# standard name, on the hard cases of tests/data/math_trig_cases.h, and
+# both forms of sincosf on the same cases.
+build \$builddir/test_math_trig.o: cc_test tests/test_math_trig.c
+build \$builddir/test_math_trig: link \$builddir/test_math_trig.o \$builddir/liblightc.a | \$ldscript
+# test_math_hyp checks both forms of tanhf, erff, powf, log1pf and expm1f,
+# the lc_ one and the standard name, on the hard cases of
+# tests/data/math_hyp_cases.h.
+build \$builddir/test_math_hyp.o: cc_test tests/test_math_hyp.c
+build \$builddir/test_math_hyp: link \$builddir/test_math_hyp.o \$builddir/liblightc.a | \$ldscript
+# test_math_builtins calls each math builtin that GCC may turn into a call,
+# so it links only if liblightc.a defines each name it calls. It is built
+# at -O0 and -O2, each with -fno-math-errno, which every compile takes and
+# lightc.pc gives, and with -fmath-errno, under which GCC calls more names.
+build \$builddir/test_math_builtins_o0.o: cc_test tests/test_math_builtins.c
+  cflags = \$cflags -O0
+build \$builddir/test_math_builtins_o0: link \$builddir/test_math_builtins_o0.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_math_builtins_o2.o: cc_test tests/test_math_builtins.c
+  cflags = \$cflags -O2
+build \$builddir/test_math_builtins_o2: link \$builddir/test_math_builtins_o2.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_math_builtins_o0_errno.o: cc_test tests/test_math_builtins.c
+  cflags = \$cflags -O0 -fmath-errno
+build \$builddir/test_math_builtins_o0_errno: link \$builddir/test_math_builtins_o0_errno.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_math_builtins_o2_errno.o: cc_test tests/test_math_builtins.c
+  cflags = \$cflags -O2 -fmath-errno
+build \$builddir/test_math_builtins_o2_errno: link \$builddir/test_math_builtins_o2_errno.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_fd.o: cc_test tests/test_fd.c
+build \$builddir/test_fd: link \$builddir/test_fd.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_process.o: cc_test tests/test_process.c
+build \$builddir/test_process: link \$builddir/test_process.o \$builddir/liblightc.a | \$ldscript
+# test_netlink runs its tests that change interfaces in a sandbox of
+# tests/sandbox.h, in a network namespace of the body's own.
+build \$builddir/test_netlink.o: cc_test tests/test_netlink.c
+build \$builddir/test_netlink: link \$builddir/test_netlink.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_openat.o: cc_test tests/test_openat.c
+build \$builddir/test_openat: link \$builddir/test_openat.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_spawn.o: cc_test tests/test_spawn.c
+build \$builddir/test_spawn: link \$builddir/test_spawn.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_parse.o: cc_test tests/test_parse.c
+build \$builddir/test_parse: link \$builddir/test_parse.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_file_map.o: cc_test tests/test_file_map.c
+build \$builddir/test_file_map: link \$builddir/test_file_map.o \$builddir/liblightc.a | \$ldscript
+# test_httpd runs the server of examples/httpd.c, which tests/httpd_server.h
+# includes, in a child process, and talks to it over loopback, so its
+# depfile names that example too.
+build \$builddir/test_httpd.o: cc_test tests/test_httpd.c
+build \$builddir/test_httpd: link \$builddir/test_httpd.o \$builddir/liblightc.a | \$ldscript
+# test_runtime compiles a second copy of src/memory.c into itself, with its
+# functions renamed, so its depfile names that file too.
+build \$builddir/test_runtime.o: cc_test tests/test_runtime.c
+build \$builddir/test_runtime: link \$builddir/test_runtime.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_cpu.o: cc_test tests/test_cpu.c
+build \$builddir/test_cpu: link \$builddir/test_cpu.o \$builddir/liblightc.a | \$ldscript
+# test_compiler_rt converts _Float16 and __bf16 values and counts bits, so
+# GCC calls the helpers of src/compiler_rt.c from it, and it links only
+# because liblightc.a defines them: the link takes no libgcc.
+build \$builddir/test_compiler_rt.o: cc_test tests/test_compiler_rt.c
+build \$builddir/test_compiler_rt: link \$builddir/test_compiler_rt.o \$builddir/liblightc.a | \$ldscript
+# test_sort sorts arrays of each order, of elements of 1 to 40 and 4095 to
+# 4097 bytes, with lc_sort of <lightc/sort.h>, and compares each with an
+# insertion sort of its own, byte for byte.
+build \$builddir/test_sort.o: cc_test tests/test_sort.c
+build \$builddir/test_sort: link \$builddir/test_sort.o \$builddir/liblightc.a | \$ldscript
+# test_bpf loads and attaches cgroup device programs with lc_kernel_bpf.
+# Most of its tests need root and skip without it; CI runs it again under
+# sudo, where none may skip.
+build \$builddir/test_bpf.o: cc_test tests/test_bpf.c
+build \$builddir/test_bpf: link \$builddir/test_bpf.o \$builddir/liblightc.a | \$ldscript
+# test_digest checks the SHA-256 and CRC-32 of <lightc/digest.h> against
+# NIST's examples, a table of sha256sum's digests and a CRC of one bit at
+# a time, in pieces at every offset and with guard pages around the bytes;
+# ci/digest-check.sh checks them against sha256sum and gzip.
+build \$builddir/test_digest.o: cc_test tests/test_digest.c
+build \$builddir/test_digest: link \$builddir/test_digest.o \$builddir/liblightc.a | \$ldscript
+# test_start_data and test_start_heap are tests/test_start.c built twice,
+# for the startup hooks that _start reaches through weak references: the
+# first reads the startup data and never allocates, so it links memory.o and
+# no heap.o or thread.o, and the second allocates, so it links heap.o, whose
+# setup of the thread pointer _start must have run before main.
+build \$builddir/test_start_data.o: cc_test tests/test_start.c
+build \$builddir/test_start_data: link \$builddir/test_start_data.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/test_start_heap.o: cc_test tests/test_start.c
+  cflags = \$cflags -DTEST_START_HEAP=1
+build \$builddir/test_start_heap: link \$builddir/test_start_heap.o \$builddir/liblightc.a | \$ldscript
+# test_inflate checks the DEFLATE and gzip decoding of <lightc/deflate.h>
+# on streams it writes bit by bit, corrupt ones among them, and on the
+# fixtures of tests/fixtures/deflate/, which it reads from the source tree
+# and tools/deflate-fixtures.py makes with gzip and zlib.
+build \$builddir/test_inflate.o: cc_test tests/test_inflate.c
+build \$builddir/test_inflate: link \$builddir/test_inflate.o \$builddir/liblightc.a | \$ldscript
+# test_tcb checks the per-thread control block of src/tcb.h: where each
+# thread's is and what it holds, the children of a fork and of
+# lc_kernel_clone, and the cost of 10,000 creates and joins. Its second
+# object is built with the stack protector, whose canary the block keeps
+# at %fs:0x28 on x86_64.
+build \$builddir/test_tcb.o: cc_test tests/test_tcb.c
+build \$builddir/test_tcb_ssp.o: cc_test tests/test_tcb_ssp.c
+  cflags = \$cflags -fstack-protector-all
+build \$builddir/test_tcb: link \$builddir/test_tcb.o \$builddir/test_tcb_ssp.o \$builddir/liblightc.a | \$ldscript
+# test_stack_protector checks the stack protector: the canary that
+# _start's hook seeds from AT_RANDOM, the threads and children that read
+# it, and __stack_chk_fail, by overrunning an array of a frame, as death
+# tests.
+build \$builddir/test_stack_protector.o: cc_test tests/test_stack_protector.c
+build \$builddir/test_stack_protector: link \$builddir/test_stack_protector.o \$builddir/liblightc.a | \$ldscript
+# test_pie checks a static PIE's relocation of itself (src/reloc.c) on
+# programs made up in memory, and that the suite, linked as the build's
+# programs are, is a static PIE where configure was given --pie, and holds
+# the addresses of its run. test_pie_relr is the same suite linked with -z
+# pack-relative-relocs, where CC's linker packs them in a PIE build.
+build \$builddir/test_pie.o: cc_test tests/test_pie.c
+  cflags = \$cflags -DTEST_PIE_EXPECTED=${PIE_EXPECTED}
+build \$builddir/test_pie: link \$builddir/test_pie.o \$builddir/liblightc.a | \$ldscript \$builddir/reloc.check
+${PIE_RELR_EDGES}
+${FAULT_SUITE_EDGES}
+build tests: phony \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_stack_protector \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES}
 
 # tests/run.sh runs every suite, even after one fails, each with a time
 # limit, and ends with a summary. The console pool streams each suite's
@@ -586,7 +1380,7 @@ rule run_tests
   description = Running tests
   pool = console
 
-build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall | \$builddir/test_plugin.so \$builddir/plugins/page64k.so tests/run.sh
+build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/test_format \$builddir/test_containers \$builddir/test_memory \$builddir/test_heap \$builddir/test_heap_policy \$builddir/test_thread \$builddir/test_coroutine \$builddir/test_io \$builddir/test_time \$builddir/test_print \$builddir/test_async \$builddir/test_socket \$builddir/test_log \$builddir/test_signal \$builddir/test_lifecycle \$builddir/test_library \$builddir/test_thread_sync \$builddir/test_lightio \$builddir/test_syscall \$builddir/test_index \$builddir/test_probe \$builddir/test_sandbox \$builddir/test_math \$builddir/test_math_fast \$builddir/test_runtime \$builddir/test_math_exact \$builddir/test_math_exp \$builddir/test_math_trig \$builddir/test_math_hyp \$builddir/test_math_builtins_o0 \$builddir/test_math_builtins_o2 \$builddir/test_math_builtins_o0_errno \$builddir/test_math_builtins_o2_errno \$builddir/test_fd \$builddir/test_process \$builddir/test_userns \$builddir/test_netlink \$builddir/test_path \$builddir/test_openat \$builddir/test_mount \$builddir/test_spawn \$builddir/test_random \$builddir/test_parse \$builddir/test_file_map \$builddir/test_cpu \$builddir/test_compiler_rt \$builddir/test_httpd \$builddir/test_sort \$builddir/test_bpf \$builddir/test_digest \$builddir/test_start_data \$builddir/test_start_heap \$builddir/test_inflate \$builddir/test_tcb \$builddir/test_stack_protector \$builddir/test_pie${PIE_RELR_SUITE}${FAULT_SUITES} | \$builddir/test_plugin.so \$builddir/plugins/page64k.so \$builddir/plugins/versioned.so \$builddir/plugins/ssp.so tests/run.sh
 
 # --- Smoke tests: the examples that check their own results ---
 
@@ -597,8 +1391,62 @@ build test: run_tests \$builddir/test_harness \$builddir/test_string \$builddir/
 # ninja runs it. Without io_uring, async.example and lightio_test skip
 # every check, which fails the run unless LIGHTC_TEST_ALLOW_SKIP names
 # them, as in LIGHTC_TEST_ALLOW_SKIP="async.example lightio_test".
-build smoke: run_tests \$builddir/async.example \$builddir/containers.example \$builddir/coroutine.example \$builddir/format.example \$builddir/heap.example \$builddir/io.example \$builddir/library.example \$builddir/log.example \$builddir/memory.example \$builddir/socket.example \$builddir/strings \$builddir/thread.example \$builddir/time.example \$builddir/lightio_test | \$builddir/test_plugin.so tests/run.sh
+build smoke: run_tests \$builddir/async.example \$builddir/containers.example \$builddir/coroutine.example \$builddir/format.example \$builddir/heap.example \$builddir/io.example \$builddir/library.example \$builddir/log.example \$builddir/memory.example \$builddir/socket.example \$builddir/strings \$builddir/thread.example \$builddir/time.example \$builddir/lightio_test \$builddir/tcp_relay.example \$builddir/spawn_wait.example \$builddir/netlink_links.example \$builddir/write_file.example | \$builddir/test_plugin.so tests/run.sh
   description = Running examples
+
+# --- Stress programs ---
+
+# ninja stress runs them through tests/run.sh, as ninja test runs the
+# suites. Each is written as a suite is, with tests/test.h, but its tests
+# take longer than ninja test's 10 s each could hold on a loaded machine,
+# so it is in neither ninja test nor the tests target. stress_fork makes
+# 1000 children of lc_kernel_fork and 1000 of lc_kernel_clone while eight
+# threads allocate and log (see tests/stress_fork.c); CI runs it in every
+# x86_64 mode, in faultinject with the chaos points seeded too, natively on
+# aarch64 and under qemu-user. stress_spawn makes 10,000 children of
+# lc_process_spawn from eight threads that allocate and log (see
+# tests/stress_spawn.c), and runs wherever stress_fork does.
+build \$builddir/stress_fork.o: cc_test tests/stress_fork.c
+build \$builddir/stress_fork: link \$builddir/stress_fork.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_spawn.o: cc_test tests/stress_spawn.c
+build \$builddir/stress_spawn: link \$builddir/stress_spawn.o \$builddir/liblightc.a | \$ldscript
+
+build stress: run_tests \$builddir/stress_fork \$builddir/stress_spawn | tests/run.sh
+  description = Running stress programs
+
+# --- Torture programs ---
+
+# ninja torture runs tests/torture_sync.c, which tortures the
+# synchronization primitives of <lightc/thread.h> under invariant checks,
+# then the four heap lifecycle programs, through tests/run.sh, as ninja
+# stress runs its programs. Each takes LIGHTC_TORTURE_SECONDS: torture_sync
+# runs for that long in all, 12 s unless it is set, and each lifecycle
+# program repeats its tests until that long has passed, after one pass
+# unless it is set. The nightly workflow, .github/workflows/torture.yml, runs
+# torture_sync for an hour and each lifecycle program for ten minutes, on
+# x86_64 and native arm64. tests/run.sh's limit for each program is
+# LIGHTC_TEST_TIMEOUT when it is set, and otherwise twice
+# LIGHTC_TORTURE_SECONDS plus 600 s; each test has a limit of its own,
+# torture_sync's sized from its share of the run, so a hang fails the test
+# that hangs. Neither ninja nor the tests target builds them, and neither
+# ninja test nor ninja stress runs them.
+build \$builddir/torture_sync.o: cc_test tests/torture_sync.c
+build \$builddir/torture_sync: link \$builddir/torture_sync.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_heap_handoff.o: cc_test tests/stress_heap_handoff.c
+build \$builddir/stress_heap_handoff: link \$builddir/stress_heap_handoff.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_thread_exit.o: cc_test tests/stress_thread_exit.c
+build \$builddir/stress_thread_exit: link \$builddir/stress_thread_exit.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_fork_locks.o: cc_test tests/stress_fork_locks.c
+build \$builddir/stress_fork_locks: link \$builddir/stress_fork_locks.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/stress_clone_vm.o: cc_test tests/stress_clone_vm.c
+build \$builddir/stress_clone_vm: link \$builddir/stress_clone_vm.o \$builddir/liblightc.a | \$ldscript
+
+rule run_torture
+  command = LIGHTC_TEST_TIMEOUT=\$\${LIGHTC_TEST_TIMEOUT:-\$\$((\$\${LIGHTC_TORTURE_SECONDS:-12} * 2 + 600))} sh tests/run.sh \$in
+  description = Running torture programs
+  pool = console
+
+build torture: run_torture \$builddir/torture_sync \$builddir/stress_heap_handoff \$builddir/stress_thread_exit \$builddir/stress_fork_locks \$builddir/stress_clone_vm | tests/run.sh
 
 # --- Regress programs ---
 
@@ -630,6 +1478,13 @@ build regress-pending: run_regress_pending${REGRESS_PENDING} | tests/run.sh test
 # the API on purpose, is out, and until then CI does not run it. Neither
 # uses what ninja builds: the tool compiles what it reads for both arches,
 # with GCC for each, the same in every mode.
+#
+# Both first check api/features.txt, the list of the LC_HAS_ macros of
+# <lightc/version.h>, which is written by hand: each function and type
+# added since 0.1.1 is on one line, dated by the release snapshots, and
+# version.h defines each macro as its release number. So ninja api-check
+# fails, naming the function, when one is added under no macro; and
+# api/ADDED.md, what each release added, is one of the files it compares.
 rule api_snapshot
   command = sh tools/api-snapshot.sh \$how \$builddir/api
   pool = console
@@ -646,14 +1501,23 @@ build api-additive: api_snapshot
 
 prefix = /usr/local
 
+# include/compat/ is installed as include/lightc/compat/, which lightc.pc's
+# Cflags pass with -I: it holds lightc's stand-ins for headers of the
+# compiler's that would reach the C library, mm_malloc.h for GCC's
+# <immintrin.h> (see its comment). Under lightc/, only a program built with
+# lightc.pc's flags finds it, as no compiler searches there on its own; and
+# the tree's own builds, which pass -Iinclude, find none of it as
+# <mm_malloc.h>.
 rule install_cmd
   command = mkdir -p \$\${DESTDIR}\$prefix/lib \$\${DESTDIR}\$prefix/include && \$
     cp \$builddir/liblightc.a \$\${DESTDIR}\$prefix/lib/ && \$
     mkdir -p \$\${DESTDIR}\$prefix/lib/lightc && \$
-    cp lightc.ld lightc-tiny.ld \$\${DESTDIR}\$prefix/lib/lightc/ && \$
+    cp lightc.ld lightc-tiny.ld lightc-pie.ld lightc-tiny-pie.ld \$\${DESTDIR}\$prefix/lib/lightc/ && \$
     cp -r include/lightc include/lightdata include/lightio \$\${DESTDIR}\$prefix/include/ && \$
+    cp -r include/compat \$\${DESTDIR}\$prefix/include/lightc/ && \$
+    ${CONFIG_H_PRINTF} > \$\${DESTDIR}\$prefix/include/lightc/config.h && \$
     mkdir -p \$\${DESTDIR}\$prefix/lib/pkgconfig && \$
-    sed -e "s|@PREFIX@|\$prefix|g" -e "s| *@ARCH_CFLAGS@|${ARCH_FLAGS:+ ${ARCH_FLAGS}}|" lightc.pc.in > \$\${DESTDIR}\$prefix/lib/pkgconfig/lightc.pc
+    sed -e "s|@PREFIX@|\$prefix|g" -e "s|@VERSION@|${VERSION}|" -e "s| *@ARCH_CFLAGS@|${ARCH_FLAGS:+ ${ARCH_FLAGS}}|" -e "s|@LIBS_KIND@|${PC_LIBS_KIND}|" lightc.pc.in > \$\${DESTDIR}\$prefix/lib/pkgconfig/lightc.pc
   description = Installing to \$prefix
 
 build install: install_cmd \$builddir/liblightc.a
@@ -691,9 +1555,93 @@ rule run_benchmarks
 
 build bench: run_benchmarks \$builddir/bench_heap2 \$builddir/bench_arena \$builddir/bench_string \$builddir/bench_containers \$builddir/bench_thread \$builddir/bench_format
 
+# --- The math sweep tool ---
+
+# ninja math-sweep builds build/math-sweep, which compares the math
+# functions with the host's libm, over all 2^32 floats and on random
+# samples: tools/math-sweep.c says how to run it. It links libc and libm,
+# so it is a hosted program, built with CC, which must then target this
+# machine, and never by ninja, ninja test or the library. It takes the
+# library's math objects, compiled as the library is, and the lc_ forms,
+# which tools/math-sweep.c compiles freestanding with the library's flags,
+# and links copies of them whose standard names are renamed lightc_NAME,
+# so that libm's keep theirs. A new math source adds its object to the
+# names.map edge, an edge that renames it, and that copy to the link.
+rule math_names
+  command = READELF=\$readelf sh tools/math-objects.sh names \$out \$in
+  description = NAMES \$out
+
+rule math_rename
+  command = READELF=\$readelf OBJCOPY=\$objcopy sh tools/math-objects.sh rename \$builddir/sweep/names.map \$in \$out
+  description = RENAME \$out
+
+rule sweep_cc
+  command = \$cc ${CSTD} -O2 -g -Wall -Wextra -pthread -fno-builtin -ffp-contract=off -fno-stack-protector -MMD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  description = CC \$out (hosted)
+
+rule sweep_link
+  command = \$cc -no-pie -pthread \$in -lm -o \$out
+  description = LINK \$out (hosted)
+
+build \$builddir/sweep/names.map: math_names \$builddir/math_exact.o \$builddir/math_exp.o \$builddir/math_trig.o \$builddir/math_hyp.o \$builddir/compiler_rt.o | tools/math-objects.sh
+build \$builddir/sweep/math_exact.o: math_rename \$builddir/math_exact.o | \$builddir/sweep/names.map tools/math-objects.sh
+build \$builddir/sweep/math_exp.o: math_rename \$builddir/math_exp.o | \$builddir/sweep/names.map tools/math-objects.sh
+build \$builddir/sweep/math_trig.o: math_rename \$builddir/math_trig.o | \$builddir/sweep/names.map tools/math-objects.sh
+build \$builddir/sweep/math_hyp.o: math_rename \$builddir/math_hyp.o | \$builddir/sweep/names.map tools/math-objects.sh
+# The compiler helpers of src/compiler_rt.c, which the tool sweeps after
+# the math functions, against the CPU's conversion instructions: its names
+# are libgcc's, which the tool links, so they are renamed too, and
+# __truncsfhf2 becomes lightc___truncsfhf2.
+build \$builddir/sweep/compiler_rt.o: math_rename \$builddir/compiler_rt.o | \$builddir/sweep/names.map tools/math-objects.sh
+# The decimal parsers of src/parse.c, which the tool sweeps after the
+# helpers, against the host's strtod and strtof: their names are lightc's
+# own, so the rename only drops the ABI tag.
+build \$builddir/sweep/parse.o: math_rename \$builddir/parse.o | \$builddir/sweep/names.map tools/math-objects.sh
+build \$builddir/sweep/lc.o: cc tools/math-sweep.c
+  cflags = \$cflags -DMATH_SWEEP_LC
+build \$builddir/sweep/lc.renamed.o: math_rename \$builddir/sweep/lc.o | \$builddir/sweep/names.map tools/math-objects.sh
+build \$builddir/sweep/main.o: sweep_cc tools/math-sweep.c
+build \$builddir/math-sweep: sweep_link \$builddir/sweep/main.o \$builddir/sweep/lc.renamed.o \$builddir/sweep/math_exact.o \$builddir/sweep/math_exp.o \$builddir/sweep/math_trig.o \$builddir/sweep/math_hyp.o \$builddir/sweep/compiler_rt.o \$builddir/sweep/parse.o
+build math-sweep: phony \$builddir/math-sweep
+
+# --- The digest check ---
+
+# ninja digest-check builds the programs of ci/digest-check.sh, for the
+# arch and mode configure chose: build/digest-check, which hashes files
+# with <lightc/digest.h> in one piece and in pieces of odd lengths, and
+# the two programs of tools/digest-only.c, each of which calls only one
+# of SHA-256 and CRC-32. Those two are linked without strip in every mode,
+# so that the script can show with nm that neither links the other's
+# code or tables. ci/digest-check.sh says how to run them; neither ninja
+# nor ninja test builds them.
+rule link_unstripped
+  command = \$cc -nostdlib -nostartfiles -nodefaultlibs \$ldflags -T \$ldscript \$in -o \$out${PIE_CHECK}
+  description = LINK \$out (not stripped)
+
+build \$builddir/digest-check.o: cc tools/digest-check.c
+build \$builddir/digest-check: link \$builddir/digest-check.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/digest/only-crc32.o: cc tools/digest-only.c
+  cflags = \$cflags -DDIGEST_ONLY_CRC32
+build \$builddir/digest/only-crc32: link_unstripped \$builddir/digest/only-crc32.o \$builddir/liblightc.a | \$ldscript
+build \$builddir/digest/only-sha256.o: cc tools/digest-only.c
+  cflags = \$cflags -DDIGEST_ONLY_SHA256
+build \$builddir/digest/only-sha256: link_unstripped \$builddir/digest/only-sha256.o \$builddir/liblightc.a | \$ldscript
+build digest-check: phony \$builddir/digest-check \$builddir/digest/only-crc32 \$builddir/digest/only-sha256
+
+# --- The inflate speed check ---
+
+# ninja inflate-speed builds build/inflate-speed, which times
+# <lightc/deflate.h> decoding a gzip file, and with -c decodes standard
+# input to standard output as gzip -dc does; tools/inflate-speed.c says
+# how to compare it with gzip. Neither ninja nor ninja test builds it.
+build \$builddir/inflate-speed.o: cc tools/inflate-speed.c
+build \$builddir/inflate-speed: link \$builddir/inflate-speed.o \$builddir/liblightc.a | \$ldscript
+build inflate-speed: phony \$builddir/inflate-speed
+
 # --- Targets ---
 
-build all: phony \$builddir/liblightc.a \$builddir/hello \$builddir/syscalls \$builddir/strings \$builddir/print.example \$builddir/memory.example \$builddir/heap.example \$builddir/thread.example \$builddir/bench_heap \$builddir/io.example \$builddir/async.example \$builddir/socket.example \$builddir/httpd \$builddir/coroutine.example \$builddir/format.example \$builddir/log.example \$builddir/time.example \$builddir/lightio_echo \$builddir/lightio_http \$builddir/lightio_test \$builddir/test_plugin.so \$builddir/library.example \$builddir/containers.example \$builddir/heapviz
+build all: phony \$builddir/liblightc.a \$builddir/hello \$builddir/syscalls \$builddir/strings \$builddir/print.example \$builddir/memory.example \$builddir/heap.example \$builddir/thread.example \$builddir/bench_heap \$builddir/io.example \$builddir/async.example \$builddir/socket.example \$builddir/httpd \$builddir/coroutine.example \$builddir/format.example \$builddir/log.example \$builddir/time.example \$builddir/lightio_echo \$builddir/lightio_http \$builddir/lightio_test \$builddir/test_plugin.so \$builddir/library.example \$builddir/containers.example \$builddir/heapviz \$builddir/math.calls \$builddir/reloc.check \$builddir/tcp_relay.example \$builddir/spawn_wait.example \$builddir/netlink_links.example \$builddir/write_file.example
 default all
 
 build clean: clean_cmd

@@ -1,0 +1,212 @@
+# api/features.txt: the LC_HAS_ feature macros of <lightc/version.h>, and
+# what each covers. A program tests one, as #ifdef LC_HAS_PIDFD, to know that
+# the lightc it is built with has every function and type on the macro's
+# line, as one that keeps its own copy of a call does before it deletes it.
+#
+# This file is a source, written by hand. tools/api-snapshot.sh reads it,
+# fails when it does not hold, as below, and writes from it api/ADDED.md,
+# the record of what each release added.
+#
+# Each line is one of these, its fields separated by spaces; a line that
+# starts with # is a comment:
+#
+#   release NAME DATE
+#       A release, oldest first. NAME is X.Y.Z or X.Y.Z-rcN, DATE the day of
+#       its release commit, YYYY-MM-DD, or - for the next release, not out
+#       yet. The first is the base: what its snapshot, api/vNAME/, declares
+#       needs no macro. Each release with a date has a snapshot too. At a
+#       release, write its snapshot with sh tools/api-snapshot.sh -o
+#       api/vNAME, then give its line the date; the next change of the API
+#       adds the line of the release after it, with -.
+#   LC_HAS_NAME RELEASE NAME...
+#       A macro, the release that added it, and the functions and types it
+#       covers: names that the public headers declare, as api/decls.txt
+#       gives them.
+#
+# The tool fails, naming what is wrong, unless:
+#   - every function and type the public headers declare that the base does
+#     not is on one line, once; an enumerator may be, but need not;
+#   - every name on a line was added in its release: the release's snapshot
+#     has it, or for the next release the tree does, and the snapshot of the
+#     release before does not;
+#   - <lightc/version.h> defines each macro as its release's number, and no
+#     header defines another LC_HAS_ macro.
+#
+# The number of a release is its version as lc_version() gives it, major *
+# 10000 + minor * 100 + patch, times 100, plus its rc, or 99 for the release
+# itself: 0.2.0-rc1 is 20001, 0.2.0-rc3 is 20003 and 0.2.0 would be 20099.
+#
+# Once its release is out, a macro never changes: it keeps its value and its
+# names. It goes only with one of them: a later minor version that removes a
+# function or type, as 0.3.0 may, removes the macro of its line too, so a
+# program that keeps its own copy under #ifndef builds it again. A function
+# or type that joins a family in a later release goes on a line of its own,
+# with a macro of its own.
+#
+# What a line covers:
+#   - a family: the calls of one kernel interface in both layers, with the
+#     types they take (LC_HAS_PIDFD: the pidfd_open and pidfd_send_signal
+#     wrappers, and lc_pidfd_open and lc_pidfd_send_signal over them), or
+#     functions that only work together (LC_HAS_FILE_MAP: lc_file_map and
+#     lc_file_unmap);
+#   - a new header that does one thing: LC_HAS_PATH for <lightc/path.h>;
+#   - else one function, with the types it takes, named for it without lc_
+#     or lc_kernel_: LC_HAS_SOCKET_OPEN for lc_socket_open, LC_HAS_CHROOT for
+#     lc_kernel_chroot;
+#   - types that come with no function: a family of their own, named for
+#     what they are.
+#
+# To add a function or a type: put it on the line of its family when that
+# line's release is the next one. Else give it a line of its own for the
+# next release, define the macro in <lightc/version.h> as the release's
+# number, and list it in LIGHTC_OWN in tests/abi_check.c. Then run
+# sh tools/api-snapshot.sh, which writes api/ADDED.md.
+
+release 0.1.1      2026-11-14
+release 0.2.0-rc1  2026-11-27
+release 0.2.0-rc2  2026-12-01
+release 0.2.0-rc3  2026-12-03
+release 0.2.1      2026-12-04
+
+# --- 0.2.0-rc1 ---
+
+LC_HAS_ASYNC_FLUSH_EX                       0.2.0-rc1  lc_async_flush_ex
+LC_HAS_ASYNC_WAIT_EX                        0.2.0-rc1  lc_async_wait_ex
+LC_HAS_ASYNC_SUBMIT_SEND                    0.2.0-rc1  lc_async_submit_send
+LC_HAS_ASYNC_SUBMIT_RECEIVE                 0.2.0-rc1  lc_async_submit_receive
+LC_HAS_FORMAT_LENGTH                        0.2.0-rc1  lc_format_length
+LC_HAS_SOCKET_OPEN                          0.2.0-rc1  lc_socket_open
+LC_HAS_SOCKET_ACCEPT_FLAGS                  0.2.0-rc1  lc_socket_accept_flags
+LC_HAS_SOCKET_GET_OPTION                    0.2.0-rc1  lc_socket_get_option
+LC_HAS_SOCKET_SET_OPTION                    0.2.0-rc1  lc_socket_set_option
+LC_HAS_SOCKET_SEND_TO_SOCKADDR              0.2.0-rc1  lc_socket_send_to_sockaddr
+LC_HAS_SOCKET_RECEIVE_FROM_SOCKADDR         0.2.0-rc1  lc_socket_receive_from_sockaddr
+LC_HAS_GETSOCKNAME                          0.2.0-rc1  lc_kernel_getsockname
+LC_HAS_CLOCK_SLEEP                          0.2.0-rc1  lc_kernel_clock_sleep
+LC_HAS_TIME_NOW_NS                          0.2.0-rc1  lc_time_now_ns
+LC_HAS_TIME_SLEEP_UNTIL                     0.2.0-rc1  lc_time_sleep_until
+LC_HAS_LIO_LOOP_ERROR                       0.2.0-rc1  lio_loop_error
+
+# --- 0.2.0-rc2 ---
+
+# <lightc/assert.h>, <lightc/async.h> and <lightc/cpu.h>
+LC_HAS_ASSERT                               0.2.0-rc2  lc_panic_at
+LC_HAS_ASYNC_RING_FD                        0.2.0-rc2  lc_async_ring_fd
+LC_HAS_CPU_FEATURES                         0.2.0-rc2  lc_cpu_features lc_cpu_features_disable lc_cpu_x86_64_level lc_cpu_feature_set
+
+# <lightc/event.h>, with their wrappers of <lightc/syscall.h>
+LC_HAS_EVENT_FD                             0.2.0-rc2  lc_kernel_create_event_fd lc_event_fd_create lc_event_fd_read lc_event_fd_write
+LC_HAS_POLL                                 0.2.0-rc2  lc_kernel_ppoll lc_poll lc_wait_fd lc_pollfd
+
+# <lightc/format.h>: the functions of LC_FORMAT
+LC_HAS_FORMAT_ARGS                          0.2.0-rc2  lc_format_args lc_format_add_args lc_format_print_line lc_format_arg_bool lc_format_arg_char lc_format_arg_double lc_format_arg_pointer lc_format_arg_signed lc_format_arg_text lc_format_arg_unsigned lc_format_arg
+
+# <lightc/io.h>
+LC_HAS_FILE_STAT                            0.2.0-rc2  lc_file_stat lc_file_stat_at lc_file_stat_fd lc_file_info lc_file_time
+LC_HAS_FILE_WRITE_ALL_FLAGS                 0.2.0-rc2  lc_file_write_all_flags
+LC_HAS_FILE_WRITE_ALL_AT                    0.2.0-rc2  lc_file_write_all_at
+LC_HAS_FILE_SYNC_PARENT                     0.2.0-rc2  lc_file_sync_parent
+LC_HAS_FILE_EXISTS                          0.2.0-rc2  lc_file_exists
+LC_HAS_FILE_IS_DIRECTORY                    0.2.0-rc2  lc_file_is_directory
+LC_HAS_DIRECTORY_IS_EMPTY                   0.2.0-rc2  lc_directory_is_empty
+LC_HAS_DIRECTORY_CREATE_ALL                 0.2.0-rc2  lc_directory_create_all
+LC_HAS_FILE_REMOVE_DURABLE                  0.2.0-rc2  lc_file_remove_durable
+LC_HAS_OPENAT_IN                            0.2.0-rc2  lc_openat_in
+LC_HAS_DIRECTORY_WALK                       0.2.0-rc2  lc_directory_walk lc_directory_walk_path lc_directory_walk_entry lc_directory_walk_fn lc_directory_walker
+LC_HAS_FILE_MAP                             0.2.0-rc2  lc_file_map lc_file_unmap lc_file_mapping
+
+# <lightc/lifecycle.h>
+LC_HAS_ATFORK                               0.2.0-rc2  lc_atfork lc_atfork_func
+LC_HAS_EXIT_BY_SIGNAL                       0.2.0-rc2  lc_exit_by_signal
+LC_HAS_LIFECYCLE_ENABLE_SHUTDOWN_SIGNALS_EX 0.2.0-rc2  lc_lifecycle_enable_shutdown_signals_ex
+LC_HAS_LIFECYCLE_SHUTDOWN_FD                0.2.0-rc2  lc_lifecycle_shutdown_fd
+
+# <lightc/math.h>
+LC_HAS_MATH                                 0.2.0-rc2  lc_ceil lc_ceilf lc_copysignf lc_cosf lc_double_from_bits lc_double_isfinite lc_double_isinf lc_double_isnan lc_double_signbit lc_double_to_bits lc_erff lc_exp2f lc_expf lc_expm1f lc_fabsf lc_float_from_bits lc_float_isfinite lc_float_isinf lc_float_isnan lc_float_signbit lc_float_to_bits lc_floor lc_floorf lc_fma lc_fmaf lc_fmax lc_fmaxf lc_fmin lc_fminf lc_frexpf lc_ldexpf lc_log1pf lc_log2f lc_logf lc_lrintf lc_nearbyint lc_nearbyintf lc_powf lc_rint lc_rintf lc_round lc_roundf lc_scalbnf lc_sincosf lc_sinf lc_sqrt lc_sqrtf lc_tanhf lc_trunc lc_truncf
+
+# <lightc/memory.h>: the startup data
+LC_HAS_STARTUP_DATA                         0.2.0-rc2  lc_runtime_argc lc_runtime_argv lc_runtime_envp lc_env_get lc_auxv_get
+
+# <lightc/netlink.h>, <lightc/parse.h>, <lightc/path.h> and <lightc/probe.h>
+LC_HAS_NETLINK                              0.2.0-rc2  lc_netlink_add_attr lc_netlink_add_attr_string lc_netlink_add_attr_u16 lc_netlink_add_attr_u32 lc_netlink_add_attr_u8 lc_netlink_add_data lc_netlink_attr_string lc_netlink_attr_u16 lc_netlink_attr_u32 lc_netlink_attr_u8 lc_netlink_begin lc_netlink_find_attr lc_netlink_finish lc_netlink_messages lc_netlink_nest_begin lc_netlink_nest_end lc_netlink_nested lc_netlink_next_attr lc_netlink_next_message lc_netlink_read_header lc_netlink_request lc_ifaddrmsg lc_ifinfomsg lc_ifreq lc_netlink_attr lc_netlink_builder lc_netlink_cursor lc_netlink_handler lc_netlink_message lc_nlmsgerr lc_nlmsghdr lc_rtattr lc_rtmsg lc_sockaddr_nl
+LC_HAS_PARSE                                0.2.0-rc2  lc_parse_int64 lc_parse_uint64 lc_parse_duration_ms
+LC_HAS_PATH                                 0.2.0-rc2  lc_path_join lc_path_normalize lc_path_parent lc_path_is_under
+LC_HAS_PROBE                                0.2.0-rc2  lc_probe_kernel
+
+# <lightc/process.h>, with their wrappers of <lightc/syscall.h>
+LC_HAS_PIDFD                                0.2.0-rc2  lc_kernel_pidfd_open lc_kernel_pidfd_send_signal lc_pidfd_open lc_pidfd_send_signal lc_queued_signal
+LC_HAS_PROCESS_WAIT                         0.2.0-rc2  lc_kernel_waitid lc_process_wait lc_process_wait_pid lc_wait_status_exit_code lc_wait_status lc_child_info lc_resource_usage
+LC_HAS_PROCESS_SPAWN                        0.2.0-rc2  lc_process_spawn lc_spawn_action lc_spawn_options lc_spawn_result
+LC_HAS_CLOSE_RANGE                          0.2.0-rc2  lc_kernel_close_range lc_close_range lc_close_all_except
+LC_HAS_PROC_PATH                            0.2.0-rc2  lc_proc_path
+LC_HAS_PROCESS_START_TIME                   0.2.0-rc2  lc_process_start_time
+
+# <lightc/random.h>, with its wrapper of <lightc/syscall.h>
+LC_HAS_RANDOM                               0.2.0-rc2  lc_kernel_get_random lc_random_bytes lc_random_hex
+
+# <lightc/signal.h>
+LC_HAS_SIGNAL_ACTION                        0.2.0-rc2  lc_signal_action lc_signal_action_handler
+LC_HAS_SIGNAL_SET                           0.2.0-rc2  lc_signal_set_empty lc_signal_set_full lc_signal_set_add lc_signal_set_remove lc_signal_set_has lc_signal_set
+LC_HAS_SIGNAL_FD                            0.2.0-rc2  lc_signal_fd_create lc_signal_fd_read
+LC_HAS_ON_CRASH_INFO                        0.2.0-rc2  lc_on_crash_info
+
+# <lightc/string.h>
+LC_HAS_STRING_COPY                          0.2.0-rc2  lc_string_copy
+LC_HAS_STRING_HAS_CONTROL                   0.2.0-rc2  lc_string_has_control
+
+# <lightc/syscall.h>
+LC_HAS_SEND_THREAD_SIGNAL                   0.2.0-rc2  lc_kernel_send_thread_signal
+LC_HAS_SET_SIGNAL_STACK                     0.2.0-rc2  lc_kernel_set_signal_stack lc_signal_stack
+LC_HAS_WAIT_FOR_SIGNAL                      0.2.0-rc2  lc_kernel_wait_for_signal
+LC_HAS_FCHMOD                               0.2.0-rc2  lc_kernel_fchmod
+LC_HAS_FCHDIR                               0.2.0-rc2  lc_kernel_fchdir
+LC_HAS_CHROOT                               0.2.0-rc2  lc_kernel_chroot
+LC_HAS_LINKAT                               0.2.0-rc2  lc_kernel_linkat
+LC_HAS_UTIMENSAT                            0.2.0-rc2  lc_kernel_utimensat
+LC_HAS_UMASK                                0.2.0-rc2  lc_kernel_umask
+LC_HAS_FLOCK                                0.2.0-rc2  lc_kernel_flock
+LC_HAS_STATFS                               0.2.0-rc2  lc_kernel_statfs lc_kernel_fstatfs lc_statfs
+LC_HAS_MEMFD_CREATE                         0.2.0-rc2  lc_kernel_memfd_create
+LC_HAS_EXECVEAT                             0.2.0-rc2  lc_kernel_execveat
+LC_HAS_FCNTL                                0.2.0-rc2  lc_kernel_fcntl lc_kernel_fcntl_pointer lc_flock
+LC_HAS_SYNC_FILE                            0.2.0-rc2  lc_kernel_sync_file
+LC_HAS_RENAMEAT2                            0.2.0-rc2  lc_kernel_renameat2
+LC_HAS_OPENAT2                              0.2.0-rc2  lc_kernel_openat2 lc_open_how
+LC_HAS_MOUNT_API                            0.2.0-rc2  lc_kernel_open_tree lc_kernel_move_mount lc_kernel_mount_setattr lc_mount_attr
+LC_HAS_SETRESUID                            0.2.0-rc2  lc_kernel_setresuid
+LC_HAS_SETRESGID                            0.2.0-rc2  lc_kernel_setresgid
+
+# <lightc/thread.h>
+LC_HAS_THREAD_JOIN_RESULT                   0.2.0-rc2  lc_thread_join_result
+LC_HAS_THREAD_MIN_STACK_SIZE                0.2.0-rc2  lc_thread_min_stack_size
+LC_HAS_TLS_KEY_CREATE_WITH_DESTRUCTOR       0.2.0-rc2  lc_tls_key_create_with_destructor lc_tls_destructor
+
+# <lightc/time.h>, with the timerfd wrappers of <lightc/syscall.h>
+LC_HAS_TIMER_FD                             0.2.0-rc2  lc_kernel_create_timer_fd lc_kernel_set_timer_fd lc_timer_fd_create lc_timer_fd_set lc_timer_fd_read lc_timer_spec
+LC_HAS_TIME_MONOTONIC_MS                    0.2.0-rc2  lc_time_monotonic_ms
+LC_HAS_TIME_BOOTTIME_MS                     0.2.0-rc2  lc_time_boottime_ms
+
+# <lightc/userns.h> and <lightio/lightio.h>
+LC_HAS_USERNS                               0.2.0-rc2  lc_userns_set_maps lc_id_range
+LC_HAS_LIO_LOOP_CREATE_EX                   0.2.0-rc2  lio_loop_create_ex
+
+# --- 0.2.0-rc3 ---
+
+LC_HAS_CAPABILITIES                         0.2.0-rc3  lc_kernel_capget lc_kernel_capset lc_cap_header lc_cap_data
+LC_HAS_GETEUID                              0.2.0-rc3  lc_kernel_geteuid
+LC_HAS_GETGID                               0.2.0-rc3  lc_kernel_getgid
+LC_HAS_GETEGID                              0.2.0-rc3  lc_kernel_getegid
+LC_HAS_FXATTR                               0.2.0-rc3  lc_kernel_fsetxattr lc_kernel_fgetxattr lc_kernel_flistxattr lc_kernel_fremovexattr
+LC_HAS_TERMIOS                              0.2.0-rc3  lc_termios lc_winsize
+LC_HAS_CPU_AFFINITY                         0.2.0-rc3  lc_kernel_sched_getaffinity lc_kernel_sched_setaffinity lc_cpu_count_available
+LC_HAS_GETCPU                               0.2.0-rc3  lc_kernel_getcpu
+LC_HAS_SORT                                 0.2.0-rc3  lc_sort lc_sort_compare
+LC_HAS_LOG_REOPEN                           0.2.0-rc3  lc_log_reopen
+LC_HAS_BPF                                  0.2.0-rc3  lc_kernel_bpf lc_bpf_prog_load lc_bpf_prog_attach lc_bpf_insn lc_bpf_cgroup_dev_ctx
+LC_HAS_HEAP_TRIM                            0.2.0-rc3  lc_heap_collect lc_heap_trim
+
+# --- 0.2.1 ---
+
+LC_HAS_DIGEST                               0.2.1      lc_sha256_start lc_sha256_add lc_sha256_finish lc_sha256 lc_sha256_hex lc_sha256_hex_valid lc_crc32_add lc_sha256_context
+LC_HAS_PARSE_FLOAT                          0.2.1      lc_parse_f64 lc_parse_f32
+LC_HAS_INFLATE                              0.2.1      lc_inflate_start lc_inflate_step lc_inflate_state

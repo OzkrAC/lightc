@@ -90,11 +90,26 @@ int64_t lc_time_now_unix(void) {
 }
 
 int64_t lc_time_now_monotonic(void) {
+    return lc_time_now_ns(LC_CLOCK_MONOTONIC);
+}
+
+int64_t lc_time_now_ns(int32_t clock_id) {
     lc_timespec ts;
-    if (lc_kernel_get_clock(LC_CLOCK_MONOTONIC, &ts) < 0) {
+    if (lc_kernel_get_clock(clock_id, &ts) < 0) {
         return 0;
     }
     return ts.seconds * 1000000000LL + ts.nanoseconds;
+}
+
+/* lc_time_now_ns gives 0 for a clock it cannot read, which stays 0 here.
+ * Its nanoseconds hold any time the kernel's clocks can: those are signed
+ * 64-bit nanoseconds too. */
+int64_t lc_time_monotonic_ms(void) {
+    return lc_time_now_ns(LC_CLOCK_MONOTONIC) / 1000000;
+}
+
+int64_t lc_time_boottime_ms(void) {
+    return lc_time_now_ns(LC_CLOCK_BOOTTIME) / 1000000;
 }
 
 /* ------------------------------------------------------------------ */
@@ -214,26 +229,73 @@ size_t lc_time_format_iso8601(const lc_date_time *dt, char *buf, size_t buf_size
 /* Sleep                                                              */
 /* ------------------------------------------------------------------ */
 
-void lc_time_sleep_milliseconds(int64_t ms) {
-    lc_timespec ts;
-    ts.seconds     = ms / 1000;
-    ts.nanoseconds = (ms % 1000) * 1000000;
-
-    /* Retry if interrupted by a signal */
-    while (lc_kernel_sleep(&ts) == -LC_ERR_INTR) {
-        /* ts is not modified by our wrapper, but the kernel would update
-         * the remaining time in the second argument. We pass 0 for that,
-         * so just retry with the original duration. For short sleeps
-         * this is fine — worst case we sleep slightly longer. */
+/* A sleep that a signal interrupts sleeps again to the same deadline, so
+ * the interruptions cost no more than the handlers' own time. Sleeping
+ * again for the whole duration, as the sleeps did, never ended while a
+ * signal came more often than the duration was long. */
+void lc_time_sleep_until(int64_t deadline_ns) {
+    if (deadline_ns <= 0) return;
+    lc_timespec deadline;
+    deadline.seconds     = deadline_ns / 1000000000LL;
+    deadline.nanoseconds = deadline_ns % 1000000000LL;
+    while (lc_kernel_clock_sleep(LC_CLOCK_MONOTONIC, LC_TIMER_ABSTIME, &deadline, NULL) == -LC_ERR_INTR) {
+        /* interrupted: the same deadline again */
     }
 }
 
-void lc_time_sleep_microseconds(int64_t us) {
-    lc_timespec ts;
-    ts.seconds     = us / 1000000;
-    ts.nanoseconds = (us % 1000000) * 1000;
+/* now + amount * unit, or INT64_MAX when that does not fit. */
+static int64_t deadline_after(int64_t amount, int64_t unit) {
+    int64_t span, deadline;
+    if (__builtin_mul_overflow(amount, unit, &span) ||
+        __builtin_add_overflow(lc_time_now_ns(LC_CLOCK_MONOTONIC), span, &deadline))
+        return INT64_MAX;
+    return deadline;
+}
 
-    while (lc_kernel_sleep(&ts) == -LC_ERR_INTR) {
-        /* retry on EINTR */
-    }
+void lc_time_sleep_milliseconds(int64_t ms) {
+    if (ms <= 0) return;
+    lc_time_sleep_until(deadline_after(ms, 1000000));
+}
+
+void lc_time_sleep_microseconds(int64_t us) {
+    if (us <= 0) return;
+    lc_time_sleep_until(deadline_after(us, 1000));
+}
+
+/* ------------------------------------------------------------------ */
+/* timerfd                                                            */
+/* ------------------------------------------------------------------ */
+
+/* The kernel's flags for the flags of lc_timer_fd_create: TFD_CLOEXEC
+ * unless LC_TIMER_FD_INHERIT is there, which goes no further. */
+static int32_t kernel_timer_fd_flags(int32_t flags) {
+    if (flags & LC_TIMER_FD_INHERIT) return flags & ~LC_TIMER_FD_INHERIT;
+    return flags | TFD_CLOEXEC;
+}
+
+lc_result lc_timer_fd_create(int32_t clock_id, int32_t flags) {
+    return lc_result_from_sysret(lc_kernel_create_timer_fd(clock_id, kernel_timer_fd_flags(flags)));
+}
+
+/* A time of 0 or more nanoseconds as seconds and nanoseconds. */
+static lc_timespec timespec_of(int64_t ns) {
+    return (lc_timespec){ .seconds = ns / 1000000000LL, .nanoseconds = ns % 1000000000LL };
+}
+
+lc_result lc_timer_fd_set(int32_t fd, int64_t first_ns, int64_t interval_ns, int32_t flags) {
+    if (first_ns < 0 || interval_ns < 0) return lc_err(LC_ERR_INVAL);
+    lc_timer_spec spec = { .interval = timespec_of(interval_ns), .value = timespec_of(first_ns) };
+    return lc_result_from_sysret(lc_kernel_set_timer_fd(fd, flags, &spec, NULL));
+}
+
+/* A read of a timerfd gives 8 bytes, the uint64_t count, or none, so
+ * another count, from an fd that is no timerfd, is LC_ERR_IO. Only a count
+ * that TFD_IOC_SET_TICKS set could pass INT64_MAX, and it reads as that. */
+lc_result lc_timer_fd_read(int32_t fd) {
+    uint64_t expirations = 0;
+    lc_sysret n = lc_kernel_read_bytes(fd, &expirations, sizeof expirations);
+    if (n == -LC_ERR_AGAIN) return lc_ok(0);   /* non-blocking, and none yet */
+    if (n < 0) return lc_result_from_sysret(n);
+    if (n != (lc_sysret)sizeof expirations) return lc_err(LC_ERR_IO);
+    return lc_ok(expirations > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)expirations);
 }
