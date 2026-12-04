@@ -27,7 +27,8 @@ jobs:
   # ci/elfcheck.sh checks the program headers of every binary the cell
   # built. Each cell also reports, as notices, the numbers README.md and
   # docs/index.html quote: the test totals, and in tiny the size of
-  # build/hello.
+  # build/hello, which then fails the cell when it is over 2 KB, the
+  # ceiling of ci/size-ceiling.sh.
   x86_64:
     name: x86_64 gcc ${{ matrix.gcc }} ${{ matrix.mode }}
     runs-on: ubuntu-24.04
@@ -122,6 +123,13 @@ jobs:
             fi
           fi
           exit 0
+      # In tiny, build/hello against the ceiling of ci/size-ceiling.sh, 2 KB:
+      # a commit that grows hello past it fails the job, and the script says
+      # what the ceiling is for. Like the step above, it also runs when an
+      # earlier step failed.
+      - name: Check tiny hello against its size ceiling
+        if: ${{ !cancelled() && matrix.mode == 'tiny' }}
+        run: sh ci/size-ceiling.sh build/hello
       # test_bpf's device programs need root, which loading one takes:
       # ninja test runs as the runner's user, so those cases skip there, and
       # this runs the suite again under sudo, where no case may skip. Each
@@ -758,6 +766,17 @@ jobs:
             echo "::warning title=Tiny hello size::build/ holds no aarch64 tiny build/hello"
           fi
           exit 0
+      # The aarch64 tiny build/hello against the ceiling of
+      # ci/size-ceiling.sh, as in the x86_64 tiny jobs, before the step below
+      # cleans it.
+      - name: Check tiny hello against its size ceiling
+        if: ${{ !cancelled() }}
+        run: |
+          if ! grep -q '^# Mode: tiny' build.ninja || ! grep -qx 'arch = aarch64' build.ninja; then
+            echo "::error title=Tiny hello ceiling::build/ holds no aarch64 tiny build"
+            exit 1
+          fi
+          sh ci/size-ceiling.sh build/hello
       # configure still takes ARCH, which a build may set beside CC and AR.
       # ARCH must equal CC's target arch: such a line for aarch64 builds,
       # and an ARCH that names another arch stops configure.
