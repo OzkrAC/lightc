@@ -10,9 +10,7 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
-#include "kernel.h"          /* IORING_OP_TIMEOUT, IORING_OP_ACCEPT, SOCK_CLOEXEC, lio_kernel_timespec */
-#include "internal.h"        /* guarded_stack_map */
-#include "tcb.h"             /* the thread's control block, which holds its loop */
+#include "lightio_kernel.h"  /* LIO_IORING_OP_*, LIO_SOCK_CLOEXEC, lio_timespec */
 
 /* ========================================================================
  * Constants
@@ -128,11 +126,11 @@ struct lio_loop {
     lio_accept_state     accept_state;
     int32_t              accept_error;
     int32_t              backoff_ms;
-    lio_kernel_timespec  backoff_spec;
+    lio_timespec         backoff_spec;
     uint32_t             cancels;
 
     /* Timeout support — one timespec per slot (for lio_sleep) */
-    lio_kernel_timespec  timeout_specs[LIO_MAX_SLOTS];
+    lio_timespec         timeout_specs[LIO_MAX_SLOTS];
 
     /* The errno of the io_uring failure that stopped the loop, or 0 */
     int32_t              error;
@@ -148,28 +146,54 @@ struct lio_loop {
     int32_t              pid;
     bool                 torn_down;
     bool                 keep_memory;
-    lio_kernel_timespec  teardown_spec;
+    lio_timespec         teardown_spec;
 };
 
 /* ========================================================================
- * Assembly context switch — defined in arch/{x86_64,aarch64}/coroutine.S
+ * Per-thread: the trampoline needs to know which loop is current.
+ *
+ * lightio keeps each thread's current loop under a TLS key of its own, read
+ * with lc_tls_get and set with lc_tls_set, as it builds on lightc's public
+ * headers alone: the field of lightc's per-thread control block that held
+ * the loop through 0.2.1 is lightc's own, out of reach of a library built
+ * on it. The key is made once, by the first lio_loop_create or
+ * lio_loop_create_ex of the process, in whatever thread, with lc_call_once.
+ * A failed creation is not tried again: no key is ever freed, so once every
+ * key is taken no creation can succeed. Every create then fails, with
+ * LC_ERR_AGAIN, before it allocates or opens anything, rather than run a
+ * loop with a key that is not its own: the one it failed to get would be
+ * 0, the program's first, as it was for the scheduler and lightio before
+ * regress/THR-tls-key-fail. A loop exists only once the key does, so each
+ * thread that runs one has it.
+ *
+ * Only the trampoline reads the key, once for each connection, as its
+ * coroutine starts. lio_loop_run sets it as the run begins and gives it
+ * back the value it had as the run returns, as lc_scheduler_run does its
+ * scheduler, so that a handler that runs a loop of its own finds its
+ * thread's current loop as it left it. Nothing reads or writes the key as
+ * the loop resumes a coroutine.
  * ======================================================================== */
 
-extern void lc_coroutine_switch(lc_coroutine_context *save,
-                                lc_coroutine_context *restore);
+static lc_once    lio_key_once = LC_ONCE_INIT;
+static lc_tls_key lio_key;
+static bool       lio_key_made;   /* written once, under lio_key_once */
 
-/* ========================================================================
- * Per-thread: the trampoline needs to know which loop is current. It is a
- * field of the thread's control block, not a TLS key, which a program that
- * took every key would have shared.
- * ======================================================================== */
+static void lio_key_create(void) {
+    lio_key_made = lc_tls_key_create(&lio_key);
+}
+
+/* Whether the key is made: by this call, the first time. */
+static bool lio_key_ready(void) {
+    lc_call_once(&lio_key_once, lio_key_create);
+    return lio_key_made;
+}
 
 static lio_loop *get_current_loop(void) {
-    return (lio_loop *)lc_tcb_self()->lio_loop;
+    return (lio_loop *)lc_tls_get(lio_key);
 }
 
 static void set_current_loop(lio_loop *loop) {
-    lc_tcb_self()->lio_loop = loop;
+    lc_tls_set(lio_key, loop);
 }
 
 /* ========================================================================
@@ -192,7 +216,7 @@ static bool lio_stage(lio_loop *loop, uint8_t opcode, int32_t fd, uint64_t addr,
 /* Queue an accept on the loop's server socket. Its op flags are accept4's:
  * the accepted socket is close-on-exec, as every socket lightc makes. */
 static bool submit_accept(lio_loop *loop) {
-    return lio_stage(loop, IORING_OP_ACCEPT, loop->server_fd, 0, 0, SOCK_CLOEXEC, LIO_TAG_ACCEPT);
+    return lio_stage(loop, LIO_IORING_OP_ACCEPT, loop->server_fd, 0, 0, LIO_SOCK_CLOEXEC, LIO_TAG_ACCEPT);
 }
 
 /* Cancel the loop's operation of `tag`, with IORING_OP_ASYNC_CANCEL, which
@@ -202,7 +226,7 @@ static bool submit_accept(lio_loop *loop) {
  * operation had completed and -EALREADY when it was completing. cancels
  * counts the cancels in flight. False when it could not be staged. */
 static bool lio_cancel(lio_loop *loop, uint64_t tag) {
-    if (!lio_stage(loop, IORING_OP_ASYNC_CANCEL, -1, tag, 0, 0, LIO_TAG_CANCEL)) return false;
+    if (!lio_stage(loop, LIO_IORING_OP_ASYNC_CANCEL, -1, tag, 0, 0, LIO_TAG_CANCEL)) return false;
     loop->cancels++;
     return true;
 }
@@ -269,7 +293,7 @@ static void lio_accept_arm(lio_loop *loop) {
         int32_t ms = loop->backoff_ms;
         loop->backoff_spec.tv_sec  = ms / 1000;
         loop->backoff_spec.tv_nsec = (int64_t)(ms % 1000) * 1000000;
-        if (lio_stage(loop, IORING_OP_TIMEOUT, -1, (uint64_t)(uintptr_t)&loop->backoff_spec,
+        if (lio_stage(loop, LIO_IORING_OP_TIMEOUT, -1, (uint64_t)(uintptr_t)&loop->backoff_spec,
                       1, 0, LIO_TAG_BACKOFF)) {
             loop->accept_state = LIO_ACCEPT_BACKING_OFF;
             loop->backoff_ms = ms >= LIO_BACKOFF_LAST_MS / 2 ? LIO_BACKOFF_LAST_MS : ms * 2;
@@ -316,10 +340,11 @@ static void connection_trampoline(void) {
 static void init_coroutine_for_slot(lio_loop *loop, int32_t slot) {
     lio_slot *s = &loop->slots[slot];
 
-    /* A stack with a guard page below it, as coroutine.c's: an overflow
-     * faults instead of running into the mapping below. */
-    s->stack_base = guarded_stack_map(LIO_STACK_SIZE, &s->stack_size);
-    if (s->stack_base == NULL) {
+    /* A stack with a guard page below it, as lc_coroutine_create's: an
+     * overflow faults instead of running into the mapping below. */
+    lc_result_ptr stack = lc_coroutine_stack_map(LIO_STACK_SIZE, &s->stack_size);
+    s->stack_base = stack.value;
+    if (lc_ptr_is_err(stack)) {
         /* Roll the slot fully back to FREE. Marking it SLOT_FINISHED would
          * strand it: the event loop only cleans up FINISHED slots on the path
          * out of a RUNNING coroutine, which this slot never entered — so the
@@ -335,7 +360,7 @@ static void init_coroutine_for_slot(lio_loop *loop, int32_t slot) {
     }
 
     /* Enter connection_trampoline on it, aligned as after a call. */
-    coroutine_context_init(&s->context, s->stack_base, s->stack_size, connection_trampoline);
+    lc_coroutine_context_init(&s->context, s->stack_base, s->stack_size, connection_trampoline);
 }
 
 /* ========================================================================
@@ -343,6 +368,10 @@ static void init_coroutine_for_slot(lio_loop *loop, int32_t slot) {
  * ======================================================================== */
 
 lc_result_ptr lio_loop_create_ex(void) {
+    /* The key of each thread's current loop first: with every key taken,
+     * no loop is made, and nothing is allocated or opened. */
+    if (!lio_key_ready()) return lc_err_ptr(LC_ERR_AGAIN);
+
     lc_result_ptr loop_alloc = lc_heap_allocate(sizeof(lio_loop));
     if (lc_ptr_is_err(loop_alloc)) return lc_err_ptr(loop_alloc.error);
     lio_loop *loop = loop_alloc.value;
@@ -575,6 +604,9 @@ static void lio_backoff_disarm(lio_loop *loop) {
 
 void lio_loop_run(lio_loop *loop) {
     loop->error = 0;
+    /* The thread's current loop, for the trampoline of each connection the
+     * run starts, and the one it had, given back as the run returns. */
+    lio_loop *outer = get_current_loop();
     set_current_loop(loop);
     bool stopped = false;
 
@@ -591,7 +623,6 @@ void lio_loop_run(lio_loop *loop) {
         for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
             if (loop->slots[i].state == SLOT_READY) {
                 loop->current_slot = i;
-                set_current_loop(loop);
                 loop->slots[i].state = SLOT_RUNNING;
                 lc_coroutine_switch(&loop->main_context, &loop->slots[i].context);
 
@@ -602,7 +633,7 @@ void lio_loop_run(lio_loop *loop) {
                         loop->slots[i].fd = -1;
                     }
                     if (loop->slots[i].stack_base) {
-                        lc_kernel_unmap_memory(loop->slots[i].stack_base, loop->slots[i].stack_size);
+                        lc_coroutine_stack_unmap(loop->slots[i].stack_base, loop->slots[i].stack_size);
                         loop->slots[i].stack_base = NULL;
                     }
                     loop->slots[i].state = SLOT_FREE;
@@ -660,6 +691,8 @@ void lio_loop_run(lio_loop *loop) {
     /* Cleared as the run returns: a stop made until now is the one it
      * returns for, and one made after is kept for the next run. */
     if (stopped) atomic_store(&loop->stop_requested, false);
+
+    set_current_loop(outer);
 }
 
 /* ========================================================================
@@ -722,7 +755,7 @@ static bool lio_teardown_pending(const lio_loop *loop) {
 /* Cancel slot's request, as lio_cancel does the loop's own operations, with
  * a cancel tagged LIO_TAG_SLOT_CANCEL plus the slot. */
 static bool lio_cancel_slot(lio_loop *loop, int32_t slot) {
-    if (!lio_stage(loop, IORING_OP_ASYNC_CANCEL, -1, (uint64_t)slot, 0, 0,
+    if (!lio_stage(loop, LIO_IORING_OP_ASYNC_CANCEL, -1, (uint64_t)slot, 0, 0,
                    LIO_TAG_SLOT_CANCEL + (uint64_t)slot))
         return false;
     loop->cancels++;
@@ -810,7 +843,7 @@ static void lio_teardown_drain(lio_loop *loop) {
         if (!t.deadline && !deadline_cancelled) {
             loop->teardown_spec.tv_sec  = LIO_TEARDOWN_MS / 1000;
             loop->teardown_spec.tv_nsec = (int64_t)(LIO_TEARDOWN_MS % 1000) * 1000000;
-            t.deadline = lio_stage(loop, IORING_OP_TIMEOUT, -1,
+            t.deadline = lio_stage(loop, LIO_IORING_OP_TIMEOUT, -1,
                                    (uint64_t)(uintptr_t)&loop->teardown_spec, 1, 0,
                                    LIO_TAG_TEARDOWN);
         }
@@ -844,7 +877,7 @@ static void lio_teardown_drain(lio_loop *loop) {
 static void lio_slot_release(lio_loop *loop, lio_slot *s) {
     if (s->fd >= 0) lc_kernel_close_file(s->fd);
     if (s->stack_base && !lio_slot_in_flight(s))
-        lc_kernel_unmap_memory(s->stack_base, s->stack_size);
+        lc_coroutine_stack_unmap(s->stack_base, s->stack_size);
     s->fd = -1;
     s->stack_base = NULL;
     s->state = SLOT_FREE;
@@ -1050,12 +1083,12 @@ void lio_sleep(lio_stream *stream, int64_t milliseconds) {
      *
      * The CQE result will be -62 (ETIME) — that's normal for a timeout.
      */
-    lc_result sr = lc_async_submit_raw(loop->ring, IORING_OP_TIMEOUT, -1,
+    lc_result sr = lc_async_submit_raw(loop->ring, LIO_IORING_OP_TIMEOUT, -1,
                                        (uint64_t)(uintptr_t)&loop->timeout_specs[slot],
                                        1, 0, 0, (uint64_t)slot);
     if (lc_is_err(sr)) {
         lc_async_flush(loop->ring);
-        sr = lc_async_submit_raw(loop->ring, IORING_OP_TIMEOUT, -1,
+        sr = lc_async_submit_raw(loop->ring, LIO_IORING_OP_TIMEOUT, -1,
                                  (uint64_t)(uintptr_t)&loop->timeout_specs[slot],
                                  1, 0, 0, (uint64_t)slot);
         /* If the timeout still can't be queued, no completion will wake us.

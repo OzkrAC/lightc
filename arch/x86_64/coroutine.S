@@ -15,7 +15,7 @@
  * that changes its rounding mode changes no other's. They are not in the
  * context, whose layout is public. The switch pushes them onto the stack
  * it leaves, so that the saved rsp points at them, and pops them off the
- * stack it enters; coroutine_context_init (src/internal.h) puts a new
+ * stack it enters; lc_coroutine_context_init (src/coroutine.c) puts a new
  * context's there, its creator's. The 8 bytes at a saved rsp:
  *   offset  0: MXCSR
  *   offset  4: x87 control word

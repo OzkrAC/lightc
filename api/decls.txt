@@ -20,8 +20,12 @@ lightc/coroutine.h: typedef enum { LC_COROUTINE_READY = 0, ... } lc_coroutine_st
 lightc/coroutine.h: typedef enum { LC_COROUTINE_RUNNING = 1, ... } lc_coroutine_state;
 lightc/coroutine.h: typedef struct { ... } lc_coroutine;
 lightc/coroutine.h: typedef struct { ... } lc_coroutine_context;
+lightc/coroutine.h: void lc_coroutine_context_init(lc_coroutine_context *context, void *base, size_t total, void (*entry)(void));
 lightc/coroutine.h: lc_coroutine *lc_coroutine_create(lc_scheduler *sched, lc_coroutine_func func, void *arg);
 lightc/coroutine.h: typedef void (*lc_coroutine_func)(void *arg);
+lightc/coroutine.h: [[nodiscard]] lc_result_ptr lc_coroutine_stack_map(size_t usable, size_t *total);
+lightc/coroutine.h: void lc_coroutine_stack_unmap(void *base, size_t total);
+lightc/coroutine.h: void lc_coroutine_switch(lc_coroutine_context *save, lc_coroutine_context *restore);
 lightc/coroutine.h: void lc_coroutine_yield(void);
 lightc/coroutine.h: struct lc_scheduler { ... };
 lightc/coroutine.h: typedef struct lc_scheduler lc_scheduler;

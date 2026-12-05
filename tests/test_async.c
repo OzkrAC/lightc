@@ -6,6 +6,7 @@
 #include "uring_fault.h"
 #include <lightc/async.h>
 #include <lightc/signal.h>
+#include <lightc/socket.h>
 #include <lightc/syscall.h>
 #include <lightc/string.h>
 #include <lightc/time.h>
@@ -653,6 +654,104 @@ static void test_async_ring_not_made_unless_kept_from_children(void) {
 }
 #endif /* LC_FAULTINJECT */
 
+/* ===== Errors and signals that lightio's loop once ran into =====
+ *
+ * The lightc half of two defects that tests/regress found through
+ * lightio, whose programs check the loop's half. */
+
+/* xm-wait-swallows-errors: lc_async_wait returned 0 on any error but
+ * EINTR, and a loop that took 0 for "nothing completed yet" waited again,
+ * at once, for ever: once a stray close took the ring's fd, every enter
+ * failed with EBADF, and the loop spun at full CPU, told nothing.
+ * lc_async_wait_ex reports each failed enter. Here a read is in flight, as
+ * a loop's would be, when the ring's fd is closed, and each of several
+ * waits must report EBADF at once, never value 0 with error 0. */
+static void test_async_wait_ex_reports_each_failed_enter(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    int32_t fds[2];
+    TEST_REQUIRE(lc_kernel_create_pipe(fds, O_CLOEXEC) >= 0);
+    /* The ring's fd is the lowest free one when it is created. */
+    lc_sysret probe = lc_kernel_open_file("/dev/null", O_RDONLY, 0);
+    TEST_REQUIRE(probe >= 0);
+    lc_kernel_close_file((int32_t)probe);
+    lc_result_ptr rp = lc_async_ring_create(4);
+    TEST_REQUIRE(lc_ptr_is_ok(rp));
+    lc_async_ring *ring = rp.value;
+
+    static char buf[16];   /* the read may outlive this frame, until the ring goes */
+    TEST_REQUIRE_OK(lc_async_submit_read(ring, fds[0], buf, sizeof buf, 0, 1));
+    lc_result f = lc_async_flush_ex(ring);
+    TEST_ASSERT_EQ(f.value, (int64_t)1);
+    TEST_ASSERT_EQ(f.error, 0);
+    lc_kernel_close_file((int32_t)probe);   /* a stray close of the ring's fd */
+
+    int64_t start = lc_time_now_monotonic();
+    for (int i = 0; i < 5; i++) {
+        lc_async_result r[4];
+        lc_result w = lc_async_wait_ex(ring, r, 4);
+        TEST_ASSERT_EQ(w.error, LC_ERR_BADF);   /* the defect: 0, nothing yet */
+        TEST_ASSERT_EQ(w.value, (int64_t)0);
+    }
+    TEST_ASSERT(lc_time_now_monotonic() - start < 1000000000);
+    lc_async_ring_destroy(ring);
+    lc_kernel_close_file(fds[0]);
+    lc_kernel_close_file(fds[1]);
+}
+
+/* NET-uring-sigpipe: a send through io_uring to a socket whose peer has
+ * gone raised SIGPIPE, as write(2) does, and SIGPIPE's default action ends
+ * the process: one client could end a server. lc_async_submit_send always
+ * adds MSG_NOSIGNAL, so the send completes with -EPIPE instead. In a child,
+ * with SIGPIPE's default action, the client sends a byte, shuts down its
+ * sending side and closes with SO_LINGER 0: the FIN puts the server's end
+ * in CLOSE_WAIT, where the reset makes a send fail with EPIPE, the error
+ * that raises SIGPIPE. The child sends until a send completes with -EPIPE,
+ * and must live: with the defect it dies of SIGPIPE, exit 141 here. */
+
+#define NS_SO_LINGER 13   /* <asm-generic/socket.h>, both arches */
+
+static int32_t send_to_a_reset_peer(void) {
+    (void)lc_signal_reset(LC_SIGPIPE);
+    lc_socket_address addr = lc_socket_address_create(127, 0, 0, 1, 0);
+    lc_result l = lc_socket_listen_on(&addr, 1);
+    if (lc_is_err(l)) return 10;
+    lc_socket_address bound;
+    uint32_t size = sizeof bound;
+    if (lc_kernel_getsockname((int32_t)l.value, &bound, &size) < 0) return 11;
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, lc_network_to_host_16(bound.port));
+    if (lc_is_err(c)) return 12;
+    lc_result a = lc_socket_accept_flags((int32_t)l.value, NULL, NULL, 0);
+    if (lc_is_err(a)) return 13;
+    int32_t client = (int32_t)c.value, server = (int32_t)a.value;
+
+    (void)lc_socket_send(client, "x", 1);
+    (void)lc_socket_shutdown(client, LC_SHUT_WRITE);          /* FIN: the server's end in CLOSE_WAIT */
+    struct { int32_t onoff, seconds; } linger = { 1, 0 };     /* the close resets */
+    (void)lc_socket_set_option(client, LC_SOL_SOCKET, NS_SO_LINGER, &linger, sizeof linger);
+    lc_socket_close(client);
+    lc_time_sleep_milliseconds(50);                            /* the FIN and the reset arrive */
+
+    lc_result_ptr rp = lc_async_ring_create(4);
+    if (lc_ptr_is_err(rp)) return 14;
+    lc_async_ring *ring = rp.value;
+    int32_t sent = 1;
+    for (int i = 0; i < 100 && sent != -LC_ERR_PIPE; i++) {
+        if (lc_is_err(lc_async_submit_send(ring, server, "response\n", 9, 0, 7))) return 15;
+        if (lc_async_flush_ex(ring).error != 0) return 16;
+        lc_async_result r[4];
+        lc_result w = lc_async_wait_ex(ring, r, 4);
+        if (w.error != 0) return 17;
+        for (int64_t j = 0; j < w.value; j++)
+            if (r[j].tag == 7) sent = r[j].result;
+    }
+    return sent == -LC_ERR_PIPE ? 0 : 18;
+}
+
+static void test_async_send_to_a_reset_peer_raises_no_sigpipe(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    TEST_ASSERT_EQ(in_child(send_to_a_reset_peer, 5), 0);   /* the defect: 141, SIGPIPE */
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -693,6 +792,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_async_wait_retries_a_signal);
     TEST_RUN(test_async_ring_fd_close_on_exec);
     TEST_RUN(test_async_ring_not_in_a_forked_child);
+    TEST_RUN(test_async_wait_ex_reports_each_failed_enter);
+    TEST_RUN(test_async_send_to_a_reset_peer_raises_no_sigpipe);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_async_ring_not_made_unless_kept_from_children);
 #endif

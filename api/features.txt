@@ -67,6 +67,7 @@ release 0.2.0-rc1  2026-11-27
 release 0.2.0-rc2  2026-12-01
 release 0.2.0-rc3  2026-12-03
 release 0.2.1      2026-12-04
+release 0.2.2      -
 
 # --- 0.2.0-rc1 ---
 
@@ -210,3 +211,7 @@ LC_HAS_HEAP_TRIM                            0.2.0-rc3  lc_heap_collect lc_heap_t
 LC_HAS_DIGEST                               0.2.1      lc_sha256_start lc_sha256_add lc_sha256_finish lc_sha256 lc_sha256_hex lc_sha256_hex_valid lc_crc32_add lc_sha256_context
 LC_HAS_PARSE_FLOAT                          0.2.1      lc_parse_f64 lc_parse_f32
 LC_HAS_INFLATE                              0.2.1      lc_inflate_start lc_inflate_step lc_inflate_state
+
+# --- 0.2.2 ---
+
+LC_HAS_COROUTINE_CONTEXT                    0.2.2      lc_coroutine_stack_map lc_coroutine_stack_unmap lc_coroutine_context_init lc_coroutine_switch

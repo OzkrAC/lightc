@@ -31,7 +31,11 @@ typedef void (*lio_handler)(lio_stream *stream);
 /* --- Event Loop --- */
 
 /* Create an event loop with its own io_uring ring, and an eventfd by which
- * lio_loop_stop wakes it. Both fds are close-on-exec. */
+ * lio_loop_stop wakes it. Both fds are close-on-exec. Returns NULL when one
+ * cannot be made, as where io_uring is not available. lightio takes one of
+ * the LC_TLS_MAX_KEYS keys of <lightc/thread.h>, for each thread's current
+ * loop, which the first create of the process makes: when every key is
+ * taken by then, no loop can be made, and every create returns NULL. */
 lio_loop *lio_loop_create(void);
 
 /* Create an event loop as lio_loop_create does, and say why one cannot be
@@ -39,7 +43,8 @@ lio_loop *lio_loop_create(void);
  * errno of io_uring_setup: LC_ERR_NOSYS or LC_ERR_PERM where io_uring is
  * not available or not allowed, and LC_ERR_MFILE at the fd limit, as
  * lc_async_ring_create gives them. The eventfd can meet the fd limit too,
- * with LC_ERR_MFILE or LC_ERR_NFILE. */
+ * with LC_ERR_MFILE or LC_ERR_NFILE. It is LC_ERR_AGAIN when lightio's TLS
+ * key could not be made, as every key was taken. */
 [[nodiscard]] lc_result_ptr lio_loop_create_ex(void);
 
 /* Destroy the loop and free what it holds.

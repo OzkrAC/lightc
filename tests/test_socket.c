@@ -486,6 +486,69 @@ static void test_socket_inherit(void) {
     lc_socket_close(listener);
 }
 
+/* NET-no-cloexec: every socket lightc opens or accepts is close-on-exec,
+ * unless LC_SOCK_INHERIT asks otherwise, as test_socket_inherit checks.
+ * lc_socket_tcp6, lc_socket_udp6 and lc_socket_accept6 once passed no
+ * SOCK_CLOEXEC, so a program that exec'd held their sockets open; each
+ * now goes through lc_socket_open or lc_socket_accept_flags, which add it.
+ * FD_CLOEXEC is read back with fcntl for each. (lightio's accepts, the
+ * rest of that defect, are checked by tests/regress/NET-no-cloexec.) */
+static void test_socket_ipv4_sockets_are_close_on_exec(void) {
+    lc_result t = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM, 0);
+    lc_result u = lc_socket_open(LC_AF_INET, LC_SOCK_DGRAM, 0);
+    TEST_REQUIRE_OK(t);
+    TEST_REQUIRE_OK(u);
+    TEST_ASSERT(close_on_exec((int32_t)t.value));
+    TEST_ASSERT(close_on_exec((int32_t)u.value));
+    lc_socket_close((int32_t)t.value);
+    lc_socket_close((int32_t)u.value);
+
+    uint16_t port = 0;
+    int32_t listener = loopback_listener(&port);
+    TEST_REQUIRE(listener >= 0);
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, port);
+    TEST_REQUIRE_OK(c);
+    lc_result a = lc_socket_accept_flags(listener, NULL, NULL, 0);
+    TEST_REQUIRE_OK(a);
+    TEST_ASSERT(close_on_exec(listener));
+    TEST_ASSERT(close_on_exec((int32_t)c.value));
+    TEST_ASSERT(close_on_exec((int32_t)a.value));
+    lc_socket_close((int32_t)a.value);
+    lc_socket_close((int32_t)c.value);
+    lc_socket_close(listener);
+}
+
+/* The IPv6 calls of NET-no-cloexec. The listener is a dual-stack one on
+ * ::, which takes an IPv4 connection as a mapped address, so the host
+ * needs no IPv6 address; it skips only where the kernel has no IPv6. */
+static void test_socket_ipv6_sockets_are_close_on_exec(void) {
+    lc_result t = lc_socket_tcp6();
+    if (t.error == LC_ERR_AFNOSUPPORT) TEST_SKIP("no IPv6");
+    TEST_REQUIRE_OK(t);
+    lc_result u = lc_socket_udp6();
+    TEST_REQUIRE_OK(u);
+    TEST_ASSERT(close_on_exec((int32_t)t.value));   /* the defect: not close-on-exec */
+    TEST_ASSERT(close_on_exec((int32_t)u.value));
+    lc_socket_close((int32_t)u.value);
+
+    int32_t listener = (int32_t)t.value;
+    lc_socket_address6 addr = lc_socket_address6_any(0);
+    TEST_REQUIRE_OK(lc_socket_bind6(listener, &addr));
+    TEST_REQUIRE_OK(lc_socket_listen6(listener, 1));
+    lc_socket_address6 bound;
+    uint32_t size = sizeof bound;
+    TEST_REQUIRE(lc_kernel_getsockname(listener, &bound, &size) == 0);
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, lc_network_to_host_16(bound.port));
+    TEST_REQUIRE_OK(c);
+    lc_socket_address6 peer;
+    lc_result a = lc_socket_accept6(listener, &peer);
+    TEST_REQUIRE_OK(a);
+    TEST_ASSERT(close_on_exec((int32_t)a.value));   /* the defect: not close-on-exec */
+    lc_socket_close((int32_t)a.value);
+    lc_socket_close((int32_t)c.value);
+    lc_socket_close(listener);
+}
+
 /* SO_ERROR through lc_socket_get_option: a UDP socket connected to a port
  * nobody listens on gets ECONNREFUSED from the ICMP reply to its first
  * datagram, and reading the option clears it. */
@@ -554,6 +617,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_socket_open_netlink);
     TEST_RUN(test_socket_accept_flags_nonblocking);
     TEST_RUN(test_socket_inherit);
+    TEST_RUN(test_socket_ipv4_sockets_are_close_on_exec);
+    TEST_RUN(test_socket_ipv6_sockets_are_close_on_exec);
     TEST_RUN(test_socket_so_error_refused);
 
     return test_main();

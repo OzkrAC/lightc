@@ -439,7 +439,14 @@ struct sockaddr {
     X(LC_AT_SYSINFO_EHDR, AT_SYSINFO_EHDR)                                  \
     X(LC_AT_MINSIGSTKSZ, AT_MINSIGSTKSZ)                                    \
     /* src/kernel.h */                                                      \
-    X(SOCK_CLOEXEC, O_CLOEXEC)
+    X(SOCK_CLOEXEC, O_CLOEXEC)                                              \
+    /* src/lightio_kernel.h: lightio's own copies of the io_uring opcodes   \
+     * it submits, enum constants of <linux/io_uring.h>, and of accept4's   \
+     * SOCK_CLOEXEC */                                                      \
+    X(LIO_IORING_OP_TIMEOUT, IORING_OP_TIMEOUT)                             \
+    X(LIO_IORING_OP_ACCEPT, IORING_OP_ACCEPT)                               \
+    X(LIO_IORING_OP_ASYNC_CANCEL, IORING_OP_ASYNC_CANCEL)                   \
+    X(LIO_SOCK_CLOEXEC, O_CLOEXEC)
 
 /*
  * X(name, probe): function-like macros of the UAPI, which must give the
@@ -626,6 +633,8 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_LOG_REOPEN) X(LC_HAS_BPF) X(LC_HAS_HEAP_TRIM)                  \
     /* <lightc/version.h>: 0.2.1's feature macros */                        \
     X(LC_HAS_DIGEST) X(LC_HAS_PARSE_FLOAT) X(LC_HAS_INFLATE)                \
+    /* <lightc/version.h>: 0.2.2's feature macros */                        \
+    X(LC_HAS_COROUTINE_CONTEXT)                                             \
     /* <lightc/digest.h>: the sizes of a SHA-256 digest, in bytes and in    \
      * hex digits */                                                        \
     X(LC_SHA256_BYTES) X(LC_SHA256_HEX)                                     \
@@ -1414,6 +1423,8 @@ enum { AARCH64_HWCAPS(CAPTURE_HWCAP) };
 #include <lightc/socket.h>
 #include <lightc/syscall.h>
 #include <lightc/time.h>
+/* lightio's own kernel values, which go with it */
+#include "../src/lightio_kernel.h"
 
 /* --- Constants --- */
 
@@ -2040,6 +2051,12 @@ SAME_FIELD(io_uring_params, cq_off, struct io_uring_params, cq_off)
 SAME_SIZE(lio_kernel_timespec, struct __kernel_timespec)
 SAME_FIELD(lio_kernel_timespec, tv_sec, struct __kernel_timespec, tv_sec)
 SAME_FIELD(lio_kernel_timespec, tv_nsec, struct __kernel_timespec, tv_nsec)
+
+/* src/lightio_kernel.h: lightio's own copy, which its IORING_OP_TIMEOUTs
+ * read. */
+SAME_SIZE(lio_timespec, struct __kernel_timespec)
+SAME_FIELD(lio_timespec, tv_sec, struct __kernel_timespec, tv_sec)
+SAME_FIELD(lio_timespec, tv_nsec, struct __kernel_timespec, tv_nsec)
 
 /*
  * src/kernel.h: getdents64's records. No UAPI header defines struct

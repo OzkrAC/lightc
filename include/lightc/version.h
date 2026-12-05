@@ -177,4 +177,7 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 #define LC_HAS_PARSE_FLOAT                           20199
 #define LC_HAS_INFLATE                               20199
 
+/* 0.2.2 */
+#define LC_HAS_COROUTINE_CONTEXT                     20299
+
 #endif /* LIGHTC_VERSION_H */

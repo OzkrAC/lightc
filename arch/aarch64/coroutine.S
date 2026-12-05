@@ -18,8 +18,8 @@
  * other's. It is not in the context, whose
  * layout is public. The switch pushes it onto the stack it leaves, so that
  * the saved sp points at it, and pops it off the stack it enters;
- * coroutine_context_init (src/internal.h) puts a new context's there, its
- * creator's. A 16-byte slot keeps sp aligned. It is pushed, not stored
+ * lc_coroutine_context_init (src/coroutine.c) puts a new context's there,
+ * its creator's. A 16-byte slot keeps sp aligned. It is pushed, not stored
  * below sp, as a signal frame starts right below sp here, with no red zone.
  * The exception flags are in FPSR, which a call does not preserve, so they
  * stay the thread's. FPCR is written only when it differs, as Linux's

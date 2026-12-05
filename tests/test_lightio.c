@@ -2,7 +2,7 @@
  * test_lightio.c — tests for the lightio async event loop.
  *
  * lightio needs io_uring (Linux 5.10+); if it is unavailable every test
- * skips, as in test_async. These exercise the accept -> coroutine ->
+ * that runs a loop skips, as in test_async. These exercise the accept -> coroutine ->
  * lio_read/lio_write -> completion -> slot-cleanup path end to end (previously
  * untested), which is exactly the path the H4 submission-handling and
  * slot-rollback fixes touch.
@@ -12,6 +12,7 @@
 #include <lightio/lightio.h>
 #include <lightc/async.h>
 #include <lightc/format.h>
+#include <lightc/heap.h>
 #include <lightc/socket.h>
 #include <lightc/signal.h>
 #include <lightc/string.h>
@@ -19,6 +20,7 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
+#include "uring_fault.h"   /* in_child and the seccomp filter's parts */
 
 /* Set by main's probe; without io_uring each test skips. */
 static bool io_uring_available;
@@ -1072,6 +1074,142 @@ static void test_lightio_handler_fp_mode_is_its_own(void) {
     TEST_ASSERT_EQ(fp_loop_after, (uint64_t)FP_UP);          /* the loop's thread's own */
 }
 
+/* ===== lightio's TLS key =====
+ *
+ * lightio keeps each thread's current loop under a TLS key of its own,
+ * which the first create of the process makes. With every key taken
+ * first, no loop can be made: lio_loop_create returns NULL, and
+ * lio_loop_create_ex LC_ERR_AGAIN, every time, before either allocates or
+ * opens anything. That needs no io_uring, so it runs under qemu-user too.
+ * Each test runs in a child of its own, so taking every key here is safe.
+ */
+
+static void test_lightio_loop_create_with_every_key_taken(void) {
+    static bool before[FD_SCAN];
+    lc_tls_key key;
+    int32_t taken = 0;
+    while (lc_tls_key_create(&key)) taken++;
+    TEST_ASSERT_EQ(taken, LC_TLS_MAX_KEYS);
+
+    open_fds(before);
+    lc_heap_stats heap_before, heap_after;
+    lc_heap_get_stats(&heap_before);
+    for (int round = 0; round < 2; round++) {   /* the second does not try again */
+        TEST_ASSERT_NULL(lio_loop_create());
+        lc_result_ptr created = lio_loop_create_ex();
+        TEST_ASSERT_EQ(created.error, LC_ERR_AGAIN);
+        TEST_ASSERT_NULL(created.value);
+    }
+    lc_heap_get_stats(&heap_after);
+    TEST_ASSERT_EQ(fds_since(before).count, 0);
+    TEST_ASSERT_EQ(heap_after.total_allocations, heap_before.total_allocations);
+    TEST_ASSERT_EQ(heap_after.active_allocations, heap_before.active_allocations);
+}
+
+/* A loop made first takes one key, and the program gets every other: the
+ * program's values stay its own, as a handler sees them and after the
+ * run, which runs on this thread. */
+static lc_tls_key program_keys[LC_TLS_MAX_KEYS];
+static int32_t program_key_count;
+static lio_loop *keys_loop;
+static uint16_t keys_port;
+static _Atomic(int32_t) keys_seen_by_handler;   /* 1 kept, -1 not */
+static _Atomic(int32_t) keys_echoed;            /* 1 echoed, -1 not */
+
+static bool program_keys_kept(void) {
+    for (int32_t i = 0; i < program_key_count; i++)
+        if (lc_tls_get(program_keys[i]) != &program_keys[i]) return false;
+    return true;
+}
+
+static void key_checking_echo(lio_stream *stream) {
+    atomic_store(&keys_seen_by_handler, program_keys_kept() ? 1 : -1);
+    echo_handler(stream);
+}
+
+static int32_t keys_client(void *arg) {
+    (void)arg;
+    atomic_store(&keys_echoed, echo_once(keys_port, "keys", 4) ? 1 : -1);
+    lio_loop_stop(keys_loop);
+    return 0;
+}
+
+static void test_lightio_key_is_not_the_programs(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+
+    keys_loop = lio_loop_create();
+    TEST_REQUIRE_NOT_NULL(keys_loop);
+    lc_tls_key key;
+    while (program_key_count < LC_TLS_MAX_KEYS && lc_tls_key_create(&key)) {
+        program_keys[program_key_count] = key;
+        lc_tls_set(key, &program_keys[program_key_count]);
+        program_key_count++;
+    }
+    TEST_ASSERT_EQ(program_key_count, LC_TLS_MAX_KEYS - 1);   /* lightio took one */
+
+    int32_t listener = next_fd();
+    TEST_REQUIRE(listener >= 0);
+    TEST_REQUIRE_OK(lio_tcp_serve(keys_loop, 0, key_checking_echo));
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    TEST_REQUIRE(lc_kernel_getsockname(listener, &bound, &bound_length) == 0);
+    keys_port = lc_network_to_host_16(bound.port);
+
+    lc_thread client;
+    TEST_REQUIRE_OK(lc_thread_create(&client, keys_client, NULL));
+    lio_loop_run(keys_loop);   /* until the client's stop */
+    lc_thread_join(&client);
+
+    TEST_ASSERT_EQ(atomic_load(&keys_echoed), 1);
+    TEST_ASSERT_EQ(atomic_load(&keys_seen_by_handler), 1);
+    TEST_ASSERT(program_keys_kept());
+    TEST_ASSERT_EQ(lio_loop_error(keys_loop), 0);
+    lio_loop_destroy(keys_loop);
+}
+
+/* ===== A loop where io_uring_setup fails =====
+ *
+ * Moved here from tests/test_probe.c, which checks lc_async_ring_create
+ * there. io_uring_setup fails with ENOSYS where the kernel lacks io_uring
+ * or a filter takes it away, and with EPERM where kernel.io_uring_disabled
+ * forbids it, which a filter stands in for here: lio_loop_create returns
+ * NULL, and lio_loop_create_ex that errno, as lc_async_ring_create gives
+ * it. The filter stays for the life of the process, so each runs in a
+ * child; qemu-user runs no guest's filter, so there the test skips.
+ */
+
+static int32_t refused_setup_error;
+
+static int32_t loop_without_io_uring(void) {
+    static uf_bpf_insn filter[6];
+    static uf_bpf_program program = { 6, filter };
+    uf_bpf_insn f[6] = {
+        { UF_BPF_LD_W_ABS, 0, 0, 4 },                                /* arch */
+        { UF_BPF_JEQ_K, 0, 3, UF_AUDIT_ARCH },
+        { UF_BPF_LD_W_ABS, 0, 0, 0 },                                /* nr */
+        { UF_BPF_JEQ_K, 0, 1, (uint32_t)SYS_io_uring_setup },
+        { UF_BPF_RET_K, 0, 0, UF_SECCOMP_RET_ERRNO | (uint32_t)refused_setup_error },
+        { UF_BPF_RET_K, 0, 0, UF_SECCOMP_RET_ALLOW },
+    };
+    for (int i = 0; i < 6; i++) filter[i] = f[i];
+    (void)lc_kernel_prctl(UF_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (lc_kernel_seccomp(UF_SECCOMP_SET_MODE_FILTER, 0, &program) != 0) return 10;
+    if (lio_loop_create() != NULL) return 11;
+    lc_result_ptr loop = lio_loop_create_ex();
+    if (loop.error != refused_setup_error || loop.value != NULL) return 12;
+    return 0;
+}
+
+static void test_lightio_loop_create_without_io_uring(void) {
+    if (in_child(uf_install_allow_all, 3) != 0)
+        TEST_SKIP("seccomp filters do not work here: qemu-user does not implement them");
+    static const int32_t errors[2] = { LC_ERR_NOSYS, LC_ERR_PERM };
+    for (size_t i = 0; i < 2; i++) {
+        refused_setup_error = errors[i];
+        TEST_ASSERT_EQ(in_child(loop_without_io_uring, 5), 0);   /* 11 or 12 name the check */
+    }
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -1096,6 +1234,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_port_binds_again_after_the_loop);
     TEST_RUN(test_lightio_one_listener_a_loop);
     TEST_RUN(test_lightio_handler_fp_mode_is_its_own);
+    TEST_RUN(test_lightio_loop_create_with_every_key_taken);
+    TEST_RUN(test_lightio_key_is_not_the_programs);
+    TEST_RUN(test_lightio_loop_create_without_io_uring);
 
     return test_main();
 }

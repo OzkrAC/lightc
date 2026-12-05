@@ -108,4 +108,70 @@ void lc_scheduler_run(lc_scheduler *sched);
  * does nothing. */
 void lc_coroutine_yield(void);
 
+/* --- The context underneath, for a library that runs its own coroutines ---
+ *
+ * The scheduler above is built on these: a stack with a guard page below
+ * it, a context that enters a function on such a stack, and the switch
+ * between two contexts. A library that keeps coroutines of its own, in
+ * slots and a loop of its own, uses them directly:
+ *
+ *   size_t total;
+ *   lc_result_ptr stack = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total);
+ *   if (lc_ptr_is_err(stack)) return stack.error;
+ *   lc_coroutine_context_init(&co->context, stack.value, total, co_entry);
+ *   lc_coroutine_switch(&loop->main, &co->context);   // co_entry runs until it switches back
+ *   ...
+ *   lc_coroutine_stack_unmap(stack.value, total);     // once nothing can enter it
+ *
+ * The entry function takes no argument: it finds what it is to run, as the
+ * scheduler's does, in state of the library's own, such as the coroutine
+ * its loop was entering. */
+
+/* Map a stack for a coroutine: `usable` bytes above a PROT_NONE guard of one
+ * page, so that an overflow faults where it starts instead of running into
+ * the mapping below. It returns the mapping's base, where the guard starts,
+ * and sets *total to the size of the whole mapping, which
+ * lc_coroutine_context_init and lc_coroutine_stack_unmap take with the
+ * base: the guard is the kernel's page, lc_runtime_page_size(), and the
+ * usable stack is the `usable` bytes from base + (*total - usable) up to
+ * base + *total. .error is LC_ERR_INVAL for a `usable` of 0, LC_ERR_NOMEM
+ * when `usable` and the guard together do not fit in a size_t, and
+ * otherwise the errno of mmap, or of the mprotect that makes the guard,
+ * after which nothing is left mapped. *total is set only on success. */
+[[nodiscard]] lc_result_ptr lc_coroutine_stack_map(size_t usable, size_t *total);
+
+/* Unmap a stack that lc_coroutine_stack_map mapped, given the base and
+ * *total that call gave. A NULL base unmaps nothing. No context may be
+ * entered on the stack once it is unmapped. */
+void lc_coroutine_stack_unmap(void *base, size_t total);
+
+/* Set `context` so that the first lc_coroutine_switch to it enters `entry`
+ * on the stack mapped at [base, base + total), as lc_coroutine_stack_map
+ * gives them. `entry` runs on that stack with the FP control state that
+ * the code calling this has at this call, as a thread starts with its
+ * creator's: MXCSR's control bits and the x87 control word on x86_64, FPCR
+ * on aarch64. `entry` must never return, as there is nothing to return to:
+ * it leaves by switching away for the last time, and its context is not
+ * entered again. The stack must stay mapped while the context can be
+ * entered. It writes the context and the top of the stack, and makes no
+ * system call. */
+void lc_coroutine_context_init(lc_coroutine_context *context, void *base, size_t total,
+                               void (*entry)(void));
+
+/* Save the calling context into `save` and enter the one in `restore`,
+ * which goes on from where it last called this, or, the first time, enters
+ * the entry of lc_coroutine_context_init. It saves and restores what a
+ * call preserves: the registers rbx, rbp, r12 to r15 and rsp on x86_64,
+ * and x19 to x28, x29, x30, sp and d8 to d15 on aarch64; and the FP control
+ * state, MXCSR's control bits and the x87 control word on x86_64 and FPCR
+ * on aarch64, which it keeps on the stack it leaves, at the saved stack
+ * pointer, so that each context keeps its own rounding mode, flush-to-zero
+ * and exception masks. The exception flags are not saved: MXCSR's status
+ * bits, the x87 status word and FPSR stay the thread's, as a call does not
+ * preserve them either. The call returns when a later switch enters
+ * `save`. `restore` must have been saved by a switch, or set by
+ * lc_coroutine_context_init, on a stack that is still mapped, and must not
+ * be running. It makes no system call. */
+void lc_coroutine_switch(lc_coroutine_context *save, lc_coroutine_context *restore);
+
 #endif /* LIGHTC_COROUTINE_H */

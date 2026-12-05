@@ -55,6 +55,10 @@ Each coroutine gets its own `mmap`'d stack of `LC_COROUTINE_STACK_SIZE` (64 KiB)
 
 A coroutine has no alternate signal stack of its own: a signal handler installed with `SA_ONSTACK`, as the crash handler of [`lc_on_crash`](guide.html#lc_on_crash) is, runs on the alternate stack of the thread that runs the coroutine, as the kernel keeps one per thread. So a coroutine that overflows into its guard page runs the crash handler there: on main's, which `lc_on_crash` maps, or on that of the `lc_thread` that runs the scheduler.
 
+### A library's own coroutines {#context}
+
+The scheduler is built on three functions that `lightc/coroutine.h` also gives a library that runs coroutines of its own, in slots and a loop of its own, as [lightio](async.html#lightio) does: `lc_coroutine_stack_map`, which maps a stack with its guard page and says why one could not be mapped, `lc_coroutine_context_init`, which sets a context up to enter a function on such a stack, and `lc_coroutine_switch`, the switch above, from any context to any other. The function takes no argument and must never return: it finds what it is to run in the library's own state, and leaves by switching away for the last time. It starts with the FP control state of the code that set its context up, and keeps its own from then on, as a coroutine of the scheduler does. How a new context is laid out, where the switch finds its function and its FP control state, stays inside lightc, which owns the switch. `LC_HAS_COROUTINE_CONTEXT` says that a lightc has them.
+
 :::tip
 Coroutines compose with threads: each thread can run its own scheduler (the current one is kept in a per-thread slot reserved for the library, so it takes none of the program's TLS keys), so a pool of event loops is one scheduler per thread — how [`lio_loop_run_threaded`](async.html#lio_loop_run) scales a server across cores.
 :::
@@ -116,6 +120,25 @@ Suspend the current coroutine and hand control to the scheduler, which resumes t
 void lc_scheduler_destroy(lc_scheduler *sched);
 ```
 Unmap every coroutine stack and release the scheduler's storage. Call after `lc_scheduler_run` returns.
+:::
+
+:::member{#lc_coroutine_stack_map}
+```c
+[[nodiscard]] lc_result_ptr lc_coroutine_stack_map(size_t usable, size_t *total);
+void lc_coroutine_stack_unmap(void *base, size_t total);
+void lc_coroutine_context_init(lc_coroutine_context *context, void *base, size_t total,
+                               void (*entry)(void));
+void lc_coroutine_switch(lc_coroutine_context *save, lc_coroutine_context *restore);
+```
+The context under the scheduler, for a library that runs its own coroutines ([above](#context)). `lc_coroutine_stack_map` maps `usable` bytes of stack above a `PROT_NONE` guard of one page of the kernel's, and returns the mapping's base, where the guard starts, with its whole size in `*total`; `lc_coroutine_stack_unmap` takes both back. `lc_coroutine_context_init` sets `context` up so that the first switch to it calls `entry` on that stack, which must stay mapped while the context can be entered. `lc_coroutine_switch` saves what a call preserves, the registers of [the table above](#switch) and the FP control state, into `save`, and enters `restore`, which goes on from its last switch, or calls its `entry`.
+
+| Parameter | |
+|---|---|
+| `usable` | the bytes of stack above the guard, `LC_COROUTINE_STACK_SIZE` as the scheduler's |
+| `base`, `total` | the mapping as `lc_coroutine_stack_map` gives it |
+| `entry` | the function a new context enters, which takes no argument and never returns |
+
+**Returns** — `lc_coroutine_stack_map`: `lc_result_ptr`, the base. `error` is `LC_ERR_INVAL` for a `usable` of 0, `LC_ERR_NOMEM` when it and the guard do not fit in a `size_t`, and otherwise the errno of `mmap`, or of the `mprotect` that makes the guard, after which nothing is left mapped.
 :::
 
 ## Example {#example}

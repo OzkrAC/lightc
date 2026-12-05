@@ -7,8 +7,11 @@
  * of lc_tls_key_create. A program that had taken all 64 keys first left
  * the key at 0, its static initial value, so the scheduler kept its
  * pointer in the program's key 0: in a coroutine, the program read the
- * scheduler there. Both now keep their pointer in a slot of the per-thread
- * block reserved for the library, which no key reaches.
+ * scheduler there. The scheduler now keeps its pointer in a slot of the
+ * per-thread block reserved for the library, which no key reaches. lightio,
+ * which builds on lightc's public headers alone, keeps its loop under a key
+ * of its own, and makes no loop when it cannot get one: test_lightio checks
+ * that.
  *
  * This program takes every key, sets key 0, and runs one coroutine, which
  * reads key 0: it must read the program's value, in the coroutine and

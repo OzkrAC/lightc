@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Behaviour changes
+
+- lightio keeps each thread's current loop under a TLS key of its own, which the first `lio_loop_create` or `lio_loop_create_ex` of the process makes, instead of in a field of the thread's control block, so that it builds on lightc's public headers alone. A program that runs a loop has `LC_TLS_MAX_KEYS` - 1 keys of its own, and where every key is taken before its first loop is made, `lio_loop_create` gives `NULL` and `lio_loop_create_ex` `LC_ERR_AGAIN`, before either allocates or opens anything. The key is set once as a run starts and given its old value back as the run returns, not before each resume of a connection's coroutine.
+
+### Added
+
+- `lc_coroutine_stack_map(usable, &total)`, `[[nodiscard]]`, `lc_coroutine_stack_unmap(base, total)`, `lc_coroutine_context_init(context, base, total, entry)` and `lc_coroutine_switch(save, restore)` in `<lightc/coroutine.h>`, under `LC_HAS_COROUTINE_CONTEXT`: the guarded stack, the setup of a context and the switch that the scheduler is built on, for a library that runs coroutines of its own. A stack has a `PROT_NONE` guard page below it, and its map gives the errno of `mmap`, or of the `mprotect` that makes the guard, with nothing left mapped. A new context enters its entry function with the FP control state of the code that set it up, and the switch keeps each context's own, as the scheduler's has since 0.2.1.
+
 ### Deprecated
 
 - **The containers, sort, the digests, DEFLATE and gzip decoding, and lightio are leaving lightc.** lightc keeps to what a runtime needs: what makes system calls, touches process, thread or signal state or provides what the compiler calls, what those need, and the text and number basics it uses itself. A module that only computes on the bytes it is handed, as a container, a codec, a checksum or a hash does, and a framework built on the runtime, belong in libraries of their own built on lightc. So 0.3.0 removes the containers of `include/lightdata/` (`array.h`, `hashmap.h`, `list.h` and `ringbuf.h`), `sort.h`, `digest.h`, `deflate.h` and lightio (`include/lightio/`). 0.2.x keeps them, changed only to fix them. `AGENTS.md` and `README.md` state the rule; `README.md`, `docs/guide.html`, `docs/async.html` and `docs/index.html` mark each module that is leaving.

@@ -9,10 +9,12 @@
 # named as test_async, a regress program as regress/async-1.
 
 # qemu-user has no io_uring, so every test in these suites skips, one SKIP:
-# line each. Adding a test to either suite adds one here. The job's
-# LIGHTC_TEST_ALLOW_SKIP names both, so tests/run.sh lets them skip every test.
-test_async      15
-test_lightio    14
+# line each, but test_lightio's test of a process whose TLS keys are all
+# taken, which needs none. Adding a test that needs io_uring to either suite
+# adds one here. The job's LIGHTC_TEST_ALLOW_SKIP names both, so tests/run.sh
+# lets them skip every test.
+test_async      17
+test_lightio    16
 
 # The tmpfs mount case: unshare(CLONE_NEWUSER) fails in a threaded process,
 # and qemu-user runs threads of its own. The fchmodat case's check of the
@@ -35,7 +37,7 @@ test_syscall    6
 # cpu.h, whose calls are lc_cpu_count_available's sched_getaffinity, mmap
 # and munmap. The twenty-fifth, that every covered function has a case,
 # needs no filter and runs.
-test_index      24
+test_index      25
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'

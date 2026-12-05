@@ -30,7 +30,6 @@
 #include <lightc/probe.h>
 #include <lightc/syscall.h>
 #include <lightc/thread.h>
-#include <lightio/lightio.h>
 
 /* --- seccomp and BPF, as <linux/seccomp.h> and <linux/filter.h> give them --- */
 
@@ -711,8 +710,8 @@ static void test_faccessat2_without_faccessat2(void) {
  * io_uring_setup fails with ENOSYS where the kernel lacks io_uring or a
  * filter takes it away, and with EPERM where kernel.io_uring_disabled
  * forbids it, which a filter stands in for here. lc_async_ring_create
- * returns that errno, and lio_loop_create returns NULL: there is no other
- * ring to fall back to.
+ * returns that errno: there is no other ring to fall back to.
+ * tests/test_lightio.c checks that lio_loop_create returns NULL then.
  */
 
 static void rings_without_io_uring(const void *arg) {
@@ -723,7 +722,6 @@ static void rings_without_io_uring(const void *arg) {
     lc_result_ptr ring = lc_async_ring_create(4);
     TEST_ASSERT_EQ(ring.error, error);
     TEST_ASSERT_NULL(ring.value);
-    TEST_ASSERT_NULL(lio_loop_create());
 }
 
 static void test_rings_without_io_uring(void) {

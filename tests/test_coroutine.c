@@ -1,5 +1,6 @@
 /*
- * test_coroutine.c — tests for lightc coroutine scheduler.
+ * test_coroutine.c — tests for lightc coroutine scheduler, and for the
+ * stacks, contexts and switch under it.
  */
 
 #include "test.h"
@@ -501,6 +502,258 @@ static void test_coroutine_fp_flags_stay_the_threads(void) {
     TEST_ASSERT_EQ(fp_mode(), (uint64_t)FP_DEFAULT);
 }
 
+/* ===== The context underneath: stacks, contexts and the switch ===== */
+
+/* Reads /proc/self/maps: the number of mappings it lists, or -1 when it
+ * cannot be read, and in *holds whether one of them holds the byte at
+ * `addr`. qemu-user lists the guest's mappings there too. */
+static int64_t scan_maps(uintptr_t addr, bool *holds) {
+    static char maps[1 << 16];
+    *holds = false;
+    lc_sysret fd = lc_kernel_open_file("/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, maps, sizeof maps);
+    lc_kernel_close_file((int32_t)fd);
+    if (n <= 0 || n == (lc_sysret)sizeof maps) return -1;
+    int64_t lines = 0;
+    for (int64_t at = 0; at < n; lines++) {
+        uintptr_t range[2] = { 0, 0 };   /* "start-end " in hex */
+        for (int k = 0; k < 2 && at < n; k++, at++) {
+            for (; at < n && maps[at] != '-' && maps[at] != ' '; at++) {
+                char c = maps[at];
+                range[k] = range[k] * 16 + (uintptr_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+            }
+        }
+        if (addr >= range[0] && addr < range[1]) *holds = true;
+        while (at < n && maps[at] != '\n') at++;
+        at++;
+    }
+    return lines;
+}
+
+static bool is_mapped(const void *addr) {
+    bool holds;
+    return scan_maps((uintptr_t)addr, &holds) > 0 && holds;
+}
+
+/* A stack is `usable` bytes above a guard of one page, all of it one
+ * mapping that starts at the base and that the unmap takes away. */
+static void test_coroutine_stack_map_and_unmap(void) {
+    size_t page = lc_runtime_page_size();
+    const size_t sizes[] = { LC_COROUTINE_STACK_SIZE, 1, 3 * page + 5 };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        size_t usable = sizes[i], total = 0;
+        lc_result_ptr stack = lc_coroutine_stack_map(usable, &total);
+        TEST_REQUIRE_PTR_OK(stack);
+        TEST_ASSERT_EQ(total, usable + page);
+        TEST_ASSERT_EQ((uintptr_t)stack.value % page, (uintptr_t)0);
+        TEST_ASSERT(is_mapped(stack.value));                        /* the guard */
+        TEST_ASSERT(is_mapped((uint8_t *)stack.value + total - 1));
+        volatile uint8_t *low = (uint8_t *)stack.value + (total - usable);
+        low[usable - 1] = 0xa5;     /* the top byte, and the lowest: both writable */
+        TEST_ASSERT_EQ(low[usable - 1], 0xa5);
+        low[0] = 0x5a;
+        TEST_ASSERT_EQ(low[0], 0x5a);
+        lc_coroutine_stack_unmap(stack.value, total);
+        TEST_ASSERT(!is_mapped(stack.value));
+        TEST_ASSERT(!is_mapped((uint8_t *)stack.value + total - 1));
+    }
+    lc_coroutine_stack_unmap(NULL, LC_COROUTINE_STACK_SIZE);   /* nothing to unmap */
+}
+
+/* The page below the usable stack is the guard: a write there, as an
+ * overflow's first, dies of SIGSEGV. */
+static void test_coroutine_stack_guard_faults(void) {
+    size_t total = 0;
+    lc_result_ptr stack = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total);
+    TEST_REQUIRE_PTR_OK(stack);
+    volatile uint8_t *low = (uint8_t *)stack.value + (total - LC_COROUTINE_STACK_SIZE);
+    low[0] = 1;                     /* the lowest usable byte */
+    /* The death leaves no core: not dumpable, for the kernel, and an
+     * RLIMIT_CORE of 0, for qemu-user, which heeds only that. */
+    uint64_t none[2] = { 0, 0 };    /* struct rlimit */
+    (void)lc_syscall4(SYS_prlimit64, 0, 4 /* RLIMIT_CORE */, (int64_t)none, 0);
+    (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    TEST_EXPECT_SIGNAL(LC_SIGSEGV);
+    low[-1] = 1;                    /* the guard's top byte */
+}
+
+/* A size the map cannot give fails with why, sets no *total and leaves no
+ * mapping behind. */
+static void test_coroutine_stack_map_refuses_what_it_cannot_map(void) {
+    size_t page = lc_runtime_page_size();
+    size_t total = 77;
+    lc_result_ptr none = lc_coroutine_stack_map(0, &total);
+    TEST_ASSERT_PTR_ERR(none);
+    TEST_ASSERT_EQ(none.error, LC_ERR_INVAL);
+    lc_result_ptr wraps = lc_coroutine_stack_map(SIZE_MAX - page + 2, &total);
+    TEST_ASSERT_PTR_ERR(wraps);
+    TEST_ASSERT_EQ(wraps.error, LC_ERR_NOMEM);   /* usable + guard wraps */
+
+    bool holds;
+    int64_t before = scan_maps(0, &holds);
+    TEST_REQUIRE(before > 0);
+    lc_result_ptr huge = lc_coroutine_stack_map(SIZE_MAX - 4 * page, &total);
+    TEST_ASSERT_PTR_ERR(huge);
+    TEST_ASSERT_EQ(huge.error, LC_ERR_NOMEM);    /* mmap's: more than the address space */
+    TEST_ASSERT_NULL(huge.value);
+    TEST_ASSERT_EQ(scan_maps(0, &holds), before);
+    TEST_ASSERT_EQ(total, (size_t)77);
+}
+
+/*
+ * A context of lc_coroutine_context_init, entered with lc_coroutine_switch,
+ * runs on its stack, and the two contexts switch back and forth, each
+ * keeping what it holds in callee-saved registers and in memory.
+ *
+ * pin_switch_read loads `want` into callee-saved registers, switches, and
+ * stores those registers into `got` when the switch returns, in one asm
+ * statement, so that only the switch can keep them: rbx and r12 to r14 on
+ * x86_64, with `got` in r15; x19 to x27 on aarch64, with `got` in x28.
+ * Every other register the call may change is an operand or a clobber. The
+ * frame pointer, rbp or x29, is left to the compiler. On x86_64 the asm
+ * steps over the red zone and aligns the stack for its call, which the
+ * compiler cannot see; aarch64 has neither to mind.
+ */
+#define PINNED 9
+#if defined(__x86_64__)
+static void pin_switch_read(const uint64_t *want, uint64_t *got,
+                            lc_coroutine_context *save, lc_coroutine_context *restore) {
+    register uint64_t *g __asm__("r15") = got;
+    __asm__ volatile(
+        "mov  %%rsp, %%rax\n\t"
+        "lea  -128(%%rsp), %%rsp\n\t"
+        "and  $-16, %%rsp\n\t"
+        "push %%rax\n\t"
+        "push %%rax\n\t"
+        "mov  0(%[w]), %%rbx\n\t"
+        "mov  8(%[w]), %%r12\n\t"
+        "mov  16(%[w]), %%r13\n\t"
+        "mov  24(%[w]), %%r14\n\t"
+        "call lc_coroutine_switch\n\t"
+        "mov  %%rbx, 0(%[g])\n\t"
+        "mov  %%r12, 8(%[g])\n\t"
+        "mov  %%r13, 16(%[g])\n\t"
+        "mov  %%r14, 24(%[g])\n\t"
+        "mov  (%%rsp), %%rsp"
+        : [w] "+c"(want), "+D"(save), "+S"(restore)
+        : [g] "r"(g)
+        : "rax", "rdx", "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+          "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+          "cc", "memory");
+    for (int i = 4; i < PINNED; i++) got[i] = want[i];   /* only four pinned */
+}
+#elif defined(__aarch64__)
+static void pin_switch_read(const uint64_t *want, uint64_t *got,
+                            lc_coroutine_context *save, lc_coroutine_context *restore) {
+    register uint64_t *g __asm__("x28") = got;
+    register lc_coroutine_context *x0 __asm__("x0") = save;
+    register lc_coroutine_context *x1 __asm__("x1") = restore;
+    register const uint64_t *w __asm__("x2") = want;
+    __asm__ volatile(
+        "ldp x19, x20, [%[w], #0]\n\t"
+        "ldp x21, x22, [%[w], #16]\n\t"
+        "ldp x23, x24, [%[w], #32]\n\t"
+        "ldp x25, x26, [%[w], #48]\n\t"
+        "ldr x27,      [%[w], #64]\n\t"
+        "bl  lc_coroutine_switch\n\t"
+        "stp x19, x20, [%[g], #0]\n\t"
+        "stp x21, x22, [%[g], #16]\n\t"
+        "stp x23, x24, [%[g], #32]\n\t"
+        "stp x25, x26, [%[g], #48]\n\t"
+        "str x27,      [%[g], #64]"
+        : "+r"(x0), "+r"(x1), [w] "+r"(w)
+        : [g] "r"(g)
+        : "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+          "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22",
+          "x23", "x24", "x25", "x26", "x27", "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory");
+}
+#endif
+
+#define ROUNDS 5
+
+static lc_coroutine_context main_context, co_context;
+static uint64_t main_want[PINNED], main_got[PINNED];
+static uint64_t co_want[PINNED], co_got[PINNED];
+static uintptr_t co_local_at;       /* where a local of the entry was */
+static int32_t co_rounds_kept;      /* rounds whose registers and memory the entry found kept */
+
+static void fill(uint64_t *words, uint64_t base) {
+    for (int i = 0; i < PINNED; i++) words[i] = base + (uint64_t)i * 0x0101010101010101ull;
+}
+
+static bool same_words(const uint64_t *a, const uint64_t *b) {
+    for (int i = 0; i < PINNED; i++)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+/* Never returns: it switches back to main for each round, for ever. */
+static void pinning_entry(void) {
+    volatile uint64_t on_stack[8];
+    for (int i = 0; i < 8; i++) on_stack[i] = 0xc0de0000u + (uint64_t)i;
+    co_local_at = (uintptr_t)&on_stack[0];
+    for (uint64_t round = 0;; round++) {
+        fill(co_want, 0x7700000000000000ull + round);
+        pin_switch_read(co_want, co_got, &co_context, &main_context);
+        bool kept = same_words(co_want, co_got);
+        for (int i = 0; i < 8; i++) kept = kept && on_stack[i] == 0xc0de0000u + (uint64_t)i;
+        if (kept) co_rounds_kept++;
+    }
+}
+
+static void test_coroutine_context_switches_back_and_forth(void) {
+    size_t total = 0;
+    lc_result_ptr stack = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total);
+    TEST_REQUIRE_PTR_OK(stack);
+    lc_coroutine_context_init(&co_context, stack.value, total, pinning_entry);
+
+    int32_t main_rounds_kept = 0;
+    for (uint64_t round = 0; round < ROUNDS; round++) {
+        fill(main_want, 0x1100000000000000ull + round);
+        pin_switch_read(main_want, main_got, &main_context, &co_context);
+        if (same_words(main_want, main_got)) main_rounds_kept++;
+    }
+
+    uintptr_t usable_low = (uintptr_t)stack.value + (total - LC_COROUTINE_STACK_SIZE);
+    TEST_ASSERT(co_local_at >= usable_low && co_local_at < (uintptr_t)stack.value + total);
+    TEST_ASSERT_EQ(main_rounds_kept, ROUNDS);
+    TEST_ASSERT_EQ(co_rounds_kept, ROUNDS - 1);   /* each round the entry came back to */
+    lc_coroutine_stack_unmap(stack.value, total);  /* the entry is never entered again */
+}
+
+/* A context starts with the FP control state its init's caller had at the
+ * init, not at the first switch, and the caller keeps its own. */
+static uint64_t context_started_in;
+
+static void record_mode_and_return(void) {
+    context_started_in = fp_mode();
+    fp_set_mode(FP_DOWN);
+    for (;;) lc_coroutine_switch(&co_context, &main_context);
+}
+
+static void test_coroutine_context_starts_in_its_inits_fp_mode(void) {
+    size_t total = 0;
+    lc_result_ptr stack = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total);
+    TEST_REQUIRE_PTR_OK(stack);
+    fp_set_mode(FP_TOWARD_ZERO);
+    lc_coroutine_context_init(&co_context, stack.value, total, record_mode_and_return);
+    fp_set_mode(FP_UP);
+    lc_coroutine_switch(&main_context, &co_context);
+    uint64_t main_after = fp_mode();
+    fp_set_mode(FP_DEFAULT);
+    lc_coroutine_stack_unmap(stack.value, total);
+
+    TEST_ASSERT_EQ(context_started_in, (uint64_t)FP_TOWARD_ZERO);   /* the init's */
+    TEST_ASSERT_EQ(main_after, (uint64_t)FP_UP);                    /* main's own */
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -543,6 +796,13 @@ int main(int argc, char **argv, char **envp) {
     /* the FP control state: a new coroutine's, and the flags */
     TEST_RUN(test_coroutine_starts_in_its_creators_fp_mode);
     TEST_RUN(test_coroutine_fp_flags_stay_the_threads);
+
+    /* the context underneath: stacks, contexts and the switch */
+    TEST_RUN(test_coroutine_stack_map_and_unmap);
+    TEST_RUN(test_coroutine_stack_guard_faults);
+    TEST_RUN(test_coroutine_stack_map_refuses_what_it_cannot_map);
+    TEST_RUN(test_coroutine_context_switches_back_and_forth);
+    TEST_RUN(test_coroutine_context_starts_in_its_inits_fp_mode);
 
     return test_main();
 }

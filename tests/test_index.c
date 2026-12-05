@@ -36,6 +36,7 @@
 #include "test.h"
 #include <lightc/assert.h>
 #include <lightc/async.h>
+#include <lightc/coroutine.h>
 #include <lightc/event.h>
 #include <lightc/heap.h>
 #include <lightc/io.h>
@@ -1390,6 +1391,46 @@ static void case_lc_heap_trim(void) {
     (void)lc_heap_trim(0);
 }
 
+/* lightc/coroutine.h: only the context functions have cases, so the header
+ * is not in covered below either. The switch's case enters a context on a
+ * stack mapped before enter(), whose entry switches straight back, through
+ * the contexts it finds in coroutine_from and coroutine_to, set before
+ * enter() too: the contexts themselves are on the case's stack. */
+static lc_coroutine_context *coroutine_from, *coroutine_to;
+
+static void coroutine_entry(void) {
+    for (;;) lc_coroutine_switch(coroutine_to, coroutine_from);
+}
+
+static void case_lc_coroutine_stack_map(void) {
+    size_t total;
+    enter();
+    (void)lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total);
+}
+static void case_lc_coroutine_stack_unmap(void) {
+    size_t total = 0;
+    void *base = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total).value;
+    enter();
+    lc_coroutine_stack_unmap(base, total);
+}
+static void case_lc_coroutine_context_init(void) {
+    size_t total = 0;
+    void *base = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total).value;
+    lc_coroutine_context context;
+    enter();
+    lc_coroutine_context_init(&context, base, total, coroutine_entry);
+}
+static void case_lc_coroutine_switch(void) {
+    size_t total = 0;
+    void *base = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total).value;
+    lc_coroutine_context from, to;
+    lc_coroutine_context_init(&to, base, total, coroutine_entry);
+    coroutine_from = &from;
+    coroutine_to = &to;
+    enter();
+    lc_coroutine_switch(&from, &to);
+}
+
 /* --- The table --- */
 
 typedef struct {
@@ -1537,6 +1578,9 @@ static const index_case cases[] = {
     CASE(lc_async_ring_fd),
 
     CASE(lc_heap_collect), CASE(lc_heap_trim),
+
+    CASE(lc_coroutine_stack_map), CASE(lc_coroutine_stack_unmap),
+    CASE(lc_coroutine_context_init), CASE(lc_coroutine_switch),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -1744,6 +1788,9 @@ static void test_async_h(void)    { check_header("lightc/async.h"); }
 /* heap.h, which is not in covered either, has two: lc_heap_collect's and
  * lc_heap_trim's. */
 static void test_heap_h(void)     { check_header("lightc/heap.h"); }
+/* coroutine.h, which is not in covered either, has four: the context
+ * functions'. */
+static void test_coroutine_h(void) { check_header("lightc/coroutine.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1815,5 +1862,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_deflate_h);
     TEST_RUN(test_async_h);
     TEST_RUN(test_heap_h);
+    TEST_RUN(test_coroutine_h);
     return test_main();
 }

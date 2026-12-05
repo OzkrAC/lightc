@@ -75,6 +75,10 @@ lc_condvar_wait	futex	x86_64 aarch64
 lc_coroutine_create	mmap	x86_64 aarch64
 lc_coroutine_create	mprotect	x86_64 aarch64
 lc_coroutine_create	munmap	x86_64 aarch64
+lc_coroutine_stack_map	mmap	x86_64 aarch64
+lc_coroutine_stack_map	mprotect	x86_64 aarch64
+lc_coroutine_stack_map	munmap	x86_64 aarch64
+lc_coroutine_stack_unmap	munmap	x86_64 aarch64
 lc_cpu_count_available	mmap	x86_64 aarch64
 lc_cpu_count_available	munmap	x86_64 aarch64
 lc_cpu_count_available	sched_getaffinity	x86_64 aarch64

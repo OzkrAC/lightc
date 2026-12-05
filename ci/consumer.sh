@@ -1209,8 +1209,9 @@ echo "ok: test_start_data passes with memory.o, no heap.o, and tcb.o only for th
 # program does not link the hook's object: then nothing the hook sets up
 # may be read. Only the hook's own object reads it, or, for the thread
 # pointer, which lc_tcb_bootstrap_main sets, an object whose source
-# includes src/tcb.h and so refers to the hook: heap.o, thread.o,
-# coroutine.o and lightio.o. Wherever nm shows a symbol of such an object
+# includes src/tcb.h and so refers to the hook: heap.o, thread.o and
+# coroutine.o. lightio.o, whose source no longer includes it, stays in the
+# list, as it pulls in thread.o and coroutine.o. Wherever nm shows a symbol of such an object
 # in a program, it must show the hook defined too. The objects' global
 # symbols come from the installed library.
 for object in heap thread tcb coroutine lightio memory; do

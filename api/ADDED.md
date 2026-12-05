@@ -7,11 +7,23 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
+| 0.2.2 | not out yet | 20299 | 1 | 4 | 0 |
 | 0.2.1 | 2026-12-04 | 20199 | 3 | 11 | 2 |
 | 0.2.0-rc3 | 2026-12-03 | 20003 | 12 | 18 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 100 | 235 | 51 |
+| All | | | 101 | 239 | 51 |
+
+## 0.2.2, not out yet
+
+What the tree has added since 0.2.1. Until 0.2.2 is out, its macros may still change.
+
+| Macro | Name | Header | Purpose |
+| --- | --- | --- | --- |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_context_init` | `lightc/coroutine.h` | Set `context` so that the first lc_coroutine_switch to it enters `entry` on the stack mapped at [base, base + total), as lc_coroutine_stack_map gives them. |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_stack_map` | `lightc/coroutine.h` | Map a stack for a coroutine: `usable` bytes above a PROT_NONE guard of one page, so that an overflow faults where it starts instead of running into the mapping below. |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_stack_unmap` | `lightc/coroutine.h` | Unmap a stack that lc_coroutine_stack_map mapped, given the base and *total that call gave. |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_switch` | `lightc/coroutine.h` | Save the calling context into `save` and enter the one in `restore`, which goes on from where it last called this, or, the first time, enters the entry of lc_coroutine_context_init. |
 
 ## 0.2.1, 2026-12-04
 

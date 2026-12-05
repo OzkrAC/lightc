@@ -169,6 +169,8 @@ Create a loop (with its own ring and scheduler), or tear one down. Returns `NULL
 
 A loop holds two fds, both [close-on-exec](contracts.html#fds): its ring's, and an eventfd by which `lio_loop_stop` wakes it. `lio_loop_destroy` closes both.
 
+lightio takes one of the program's `LC_TLS_MAX_KEYS` [TLS keys](threads.html#tls), under which each thread keeps its current loop. The first create of the process makes it; where every key is taken by then, no loop can be made, and each create fails before it allocates or opens anything.
+
 `lio_loop_destroy` leaves nothing of the loop's in flight in the kernel. A request in flight reads into a handler's buffer, which is often on its coroutine's stack, and outlives a close of the ring's fd while another reference holds the ring, as a child of `fork` does: unmapped under it, the stack's pages could be mapped again, and the kernel would write what the socket received into that memory. So its teardown cancels, with `IORING_OP_ASYNC_CANCEL`, the accept that a run leaves armed and each connection's `lio_read`, `lio_write` or `lio_sleep`, and gives `shutdown(2)` to the socket of one that its cancel finds running (`-EALREADY`). It reaps them until none is in flight, then closes each connection's socket, unmaps each stack and destroys the ring, and only then closes the listener, so that the port binds again at once. A handler suspended in one of those calls is not resumed: it never returns, and what it allocated stays allocated. A connection accepted meanwhile is closed unserved.
 
 The wait is bounded: a timeout of 1 s ends a wait that nothing else would. What is still in flight then, or when `io_uring_enter` fails with an error it cannot wait out, gets `shutdown(2)` on its socket, without a wait, and keeps its stack mapped, unused, as the loop keeps its memory while the eventfd's read is among them, so that a late completion writes into memory that nothing else holds. In a child of `fork`, the loop's ring is the parent's, and so are its requests: there the destroy closes the child's copies of the fds, unmaps its copies of the stacks, and cancels nothing. `regress/xm-destroy-inflight-unmap` checks that no data reaches the old stack's address, with a forked child holding the ring, and that a teardown whose `io_uring_enter` fails keeps the stack; `regress/LIO-shutdown-leak` that the process holds the fds and the memory it held before the loop was made.
@@ -180,7 +182,7 @@ The wait is bounded: a timeout of 1 s ends a wait that nothing else would. What 
 ```
 Create a loop as `lio_loop_create` does, and say why one cannot be made.
 
-**Returns** — `lc_result_ptr`: the loop. Where `lio_loop_create` gives `NULL`, `error` says why: `LC_ERR_NOMEM`, or the errno of `io_uring_setup`, as `lc_async_ring_create` gives it, such as `LC_ERR_NOSYS` or `LC_ERR_PERM` where io_uring is not available or not allowed, and `LC_ERR_MFILE` at the fd limit.
+**Returns** — `lc_result_ptr`: the loop. Where `lio_loop_create` gives `NULL`, `error` says why: `LC_ERR_NOMEM`, or the errno of `io_uring_setup`, as `lc_async_ring_create` gives it, such as `LC_ERR_NOSYS` or `LC_ERR_PERM` where io_uring is not available or not allowed, `LC_ERR_MFILE` at the fd limit, and `LC_ERR_AGAIN` when lightio's TLS key could not be made, as every key was taken.
 :::
 
 :::member{#lio_tcp_serve}

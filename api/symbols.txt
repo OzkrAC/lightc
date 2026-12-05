@@ -73,7 +73,10 @@ T lc_close_range
 T lc_condvar_broadcast
 T lc_condvar_signal
 T lc_condvar_wait
+T lc_coroutine_context_init
 T lc_coroutine_create
+T lc_coroutine_stack_map
+T lc_coroutine_stack_unmap
 T lc_coroutine_switch
 T lc_coroutine_yield
 T lc_cosf
