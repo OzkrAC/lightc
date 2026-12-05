@@ -620,6 +620,11 @@ static void test_coroutine_stack_map_refuses_what_it_cannot_map(void) {
 static void pin_switch_read(const uint64_t *want, uint64_t *got,
                             lc_coroutine_context *save, lc_coroutine_context *restore) {
     register uint64_t *g __asm__("r15") = got;
+    /* The switch may change rcx, rdi and rsi, as any call may: it leaves the
+     * x87 control word in ecx. So those operands are in-out, the asm takes
+     * a copy of `want` in rcx, and the copy below reads the caller's `want`,
+     * which the compiler keeps where the switch leaves it alone. */
+    const uint64_t *w = want;
     __asm__ volatile(
         "mov  %%rsp, %%rax\n\t"
         "lea  -128(%%rsp), %%rsp\n\t"
@@ -636,7 +641,7 @@ static void pin_switch_read(const uint64_t *want, uint64_t *got,
         "mov  %%r13, 16(%[g])\n\t"
         "mov  %%r14, 24(%[g])\n\t"
         "mov  (%%rsp), %%rsp"
-        : [w] "+c"(want), "+D"(save), "+S"(restore)
+        : [w] "+c"(w), "+D"(save), "+S"(restore)
         : [g] "r"(g)
         : "rax", "rdx", "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
