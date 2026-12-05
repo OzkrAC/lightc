@@ -686,8 +686,12 @@ static void pin_switch_read(const uint64_t *want, uint64_t *got,
 static lc_coroutine_context main_context, co_context;
 static uint64_t main_want[PINNED], main_got[PINNED];
 static uint64_t co_want[PINNED], co_got[PINNED];
-static uintptr_t co_local_at;       /* where a local of the entry was */
-static int32_t co_rounds_kept;      /* rounds whose registers and memory the entry found kept */
+/* What the entry tells the test. Both are volatile: the entry never
+ * returns, and all it calls is pin_switch_read, whose switch the asm hides,
+ * so to GCC nothing reads them after the entry writes them, and at -O1 and
+ * above it drops plain stores to them. */
+static volatile uintptr_t co_local_at;   /* where a local of the entry was */
+static volatile int32_t co_rounds_kept;  /* rounds whose registers and memory the entry found kept */
 
 static void fill(uint64_t *words, uint64_t base) {
     for (int i = 0; i < PINNED; i++) words[i] = base + (uint64_t)i * 0x0101010101010101ull;
