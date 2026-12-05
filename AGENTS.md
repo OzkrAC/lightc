@@ -14,7 +14,11 @@ The one exception is the hosted lane, `./configure hosted`, which builds nothing
 
 `api/features.txt` lists the `LC_HAS_` macros of `<lightc/version.h>`, one line each: the macro, the release that added it and the functions and types it covers, for every one added since 0.1.1. A program that must build against an older lightc keeps its own copy of a call under `#ifndef LC_HAS_PIDFD` and deletes it once its lightc defines the macro.
 
-When lightc lacks something general, add it to lightc rather than to the program that needs it.
+## What belongs in lightc
+
+lightc is a runtime. A module belongs in it if it makes system calls, touches process, thread or signal state, provides what the compiler calls, or is needed by a module that does, and so do the text and number basics the runtime uses itself: string, format, print, parse, path and log, and the math and CPU features of `<lightc/math.h>` and `<lightc/cpu.h>`. When lightc lacks something of that kind, add it to lightc rather than to the program that needs it.
+
+A module that only computes on the bytes it is handed, as a container, a codec, a checksum, a hash or a cipher does, and a framework built on the runtime, belong in libraries of their own built on lightc, not in lightc. Those lightc has are leaving: the containers of `include/lightdata/`, `<lightc/sort.h>`, `<lightc/digest.h>`, `<lightc/deflate.h>` and lightio, in `include/lightio/`. 0.2.x keeps them and changes them only to fix them, and 0.3.0 removes them, so add nothing to them.
 
 ## Conventions
 

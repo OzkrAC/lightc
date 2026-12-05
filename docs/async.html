@@ -145,6 +145,10 @@ lc_async_ring_destroy(ring);
 
 ## lightio {#lightio}
 
+:::note
+**Leaving lightc: 0.3.0 removes lightio, `include/lightio/`.** lightc keeps to what a runtime needs, and an event loop for servers is a framework built on the runtime, so it belongs in a library of its own built on lightc. 0.2.x keeps it, changed only to fix it. The io_uring ring of `async.h` stays.
+:::
+
 lightio restores straight-line control flow over io_uring. Its loop owns a ring and a [coroutine](coroutines.html) scheduler; each accepted connection runs the handler in its own coroutine. When the handler calls `lio_read` or `lio_write`, that coroutine submits the operation and yields; the loop drives other connections and resumes it when the completion arrives. The handler reads as if blocking; the loop never does.
 
 :::member{#lio_handler}

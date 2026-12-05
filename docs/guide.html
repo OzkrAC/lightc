@@ -426,6 +426,10 @@ Headers: `include/lightc/parse.h`, `string.h`. Source: `src/parse.c`, `src/strin
 
 ## Sorting {#sort}
 
+:::note
+**Leaving lightc: 0.3.0 removes `sort.h`.** lightc keeps to what a runtime needs, and a sort only computes on the bytes it is handed, so it belongs in a library of its own built on lightc. 0.2.x keeps it, changed only to fix it.
+:::
+
 `sort.h`'s `lc_sort(base, count, size, compare, context)` sorts an array in place: the `count` elements of `size` bytes at `base`, into the order `compare` gives. `compare(a, b, context)` returns a negative number when `a` goes before `b`, a positive one when it goes after, and 0 when either order will do, as `lc_string_compare` and `lc_bytes_compare` do; `context` is passed to it untouched, for what the comparison needs, such as the text that elements holding offsets point into.
 
 It is a heapsort: at most 2 n log2 n + 2 n comparisons for n elements, whatever their order, about n log2 n for most arrays, and about 3 n when all the elements are equal. It swaps elements where they lie, eight bytes at a time and then the bytes left, so an element may be of any size and at any alignment; it allocates nothing, uses no recursion and makes no system call, so a signal handler and the child of a raw clone can call it. With `count` 0 or 1, or `size` 0, there is nothing to order: it reads and writes nothing, never calls `compare`, and `base` may be `NULL`.
@@ -452,6 +456,10 @@ lc_sort(entries, count, sizeof entries[0], by_name, (void *)text);   /* text is 
 Header: `include/lightc/sort.h`. Source: `src/sort.c`.
 
 ## Digests {#digest}
+
+:::note
+**Leaving lightc: 0.3.0 removes `digest.h`, SHA-256 and CRC-32 both.** lightc keeps to what a runtime needs, and a digest only computes on the bytes it is handed, so it belongs in a library of its own built on lightc. 0.2.x keeps it, changed only to fix it.
+:::
 
 `digest.h` has two digests of bytes. SHA-256, as FIPS 180-4 gives it, names content: the digest of a file, a blob or a layer, which a content-addressed store keeps it under and a reader checks it against. CRC-32, as gzip computes it, catches a corrupt or cut-short copy, as gzip, zip and PNG use it; it is no defence against bytes changed on purpose, which SHA-256 is. None of the calls makes a system call, allocates, keeps state of its own or fails, so they return plain values, not `lc_result`, and a signal handler, the child of a raw clone and threads at once, each with a context of its own, can call them.
 
@@ -490,6 +498,10 @@ Each reads the bytes it is given and none before or after them, a byte at a time
 Header: `include/lightc/digest.h`. Source: `src/sha256.c`, `src/crc32.c`.
 
 ## Decompression {#inflate}
+
+:::note
+**Leaving lightc: 0.3.0 removes `deflate.h`.** lightc keeps to what a runtime needs, and a codec only computes on the bytes it is handed, so it belongs in a library of its own built on lightc. 0.2.x keeps it, changed only to fix it.
+:::
 
 `deflate.h` decodes DEFLATE, as RFC 1951 gives it, and gzip, as RFC 1952 wraps it: the compression of `.gz` files, of an image's gzip layers, of zip and PNG. It is a stream decoder in a state the caller owns, an `lc_inflate_state` of 39,792 bytes with nothing to free, the 32 KiB window of past output and the block's Huffman tables in it. It makes no system call, allocates nothing and keeps no state of its own, so a process whose seccomp filter allows little more than `read` and `write` can unpack with it, and so can a signal handler, the child of a raw clone and threads at once, each with a state of its own.
 

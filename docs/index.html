@@ -66,7 +66,7 @@ Each module is one public header. Linked modules have a reference page; the rest
 `async.h`, `lightio/lightio.h` — the `io_uring` submission/completion ring, and an event loop that runs one coroutine per connection.
 +++
 ### Further modules
-`socket.h`, `io.h`, `format.h`, `print.h`, `log.h`, `time.h`, `library.h`, `signal.h`, and the `lightdata/` containers are documented at their headers; reference pages follow.
+`socket.h`, `io.h`, `format.h`, `print.h`, `log.h`, `time.h`, `library.h`, `signal.h`, and the `lightdata/` containers are documented at their headers; reference pages follow. The `lightdata/` containers, `sort.h`, `digest.h`, `deflate.h` and lightio are leaving lightc, which keeps to what a runtime needs: 0.3.0 removes them, for libraries of their own built on lightc.
 :::
 
 ## Conventions {#conventions}
